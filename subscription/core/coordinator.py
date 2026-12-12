@@ -25,6 +25,9 @@ class InputError(ValueError):
 # Shared limit for newly submitted Claude and Grok tasks. Existing requests
 # created under the former character-based limit remain replayable.
 MAX_TASK_UTF8_BYTES = 100_000
+PAIR_PROVIDERS = ("claude", "grok")
+REVIEWABLE = frozenset({"succeeded", "failed", "cancelled", "timed_out", "blocked",
+                        "incomplete", "refused", "not_submitted", "rate_limited"})
 
 
 # Adapter diagnostics are selected from fixed public machine-readable codes.
@@ -35,7 +38,7 @@ SUBMIT_REASONS = frozenset({
     "provider_busy", "invalid_task", "invalid_task_id", "cli_or_profile_unavailable",
     "task_id_conflict", "worker_unavailable", "already_submitted",
     "state_unavailable", "state_write_failed", "dispatch_interrupted", "session_evidence_unavailable",
-    "session_evidence_model_invalid", "worker_start_unconfirmed",
+    "session_evidence_model_invalid", "worker_start_unconfirmed", "rate_limited", "quota_exceeded",
 })
 POLL_ERRORS = frozenset({
     "login_required", "provider_busy", "provider_error", "adapter_error", "timed_out",
@@ -49,7 +52,7 @@ POLL_ERRORS = frozenset({
     "session_evidence_unavailable",
     "worker_identity_unconfirmed", "worker_start_unconfirmed",
     "worker_request_invalid", "dispatch_interrupted", "state_write_failed",
-    "operator_released",
+    "operator_released", "rate_limited", "quota_exceeded",
 })
 # Errors that say a local client exit was NOT observed. The ledgers keep their
 # own copies because each must run standalone; test_shared_constants.py fails
@@ -167,6 +170,7 @@ class Coordinator:
         self._setup_issues = {name: code for name, code in dict(setup_issues or {}).items()
                               if name in ("claude", "grok") and isinstance(code, str) and code in SETUP_ISSUES}
         self._status_slots = {name: threading.BoundedSemaphore(1) for name in ("claude", "grok")}
+        self._pair_slots = {name: threading.BoundedSemaphore(2) for name in PAIR_PROVIDERS}
         self._initialise()
 
     def _connect(self) -> sqlite3.Connection:
@@ -193,6 +197,13 @@ class Coordinator:
                 status TEXT NOT NULL,
                 job_id TEXT,
                 reason TEXT
+            )""")
+            # Leave the original requests schema intact for existing clients.
+            # References are opaque random receipts, not hashes of answers.
+            conn.execute("""CREATE TABLE IF NOT EXISTS pair_members (
+                batch_id TEXT NOT NULL, provider TEXT NOT NULL,
+                request_key TEXT NOT NULL UNIQUE, review_ref TEXT, decision TEXT,
+                PRIMARY KEY(batch_id, provider)
             )""")
 
     def status(self) -> dict:
@@ -264,7 +275,8 @@ class Coordinator:
             result["status"] = "submission_uncertain"
         return result
 
-    def submit(self, provider: str, task: str, request_key: str) -> dict:
+    @staticmethod
+    def _validate(provider: str, task: str, request_key: str) -> tuple[int, str]:
         if provider not in ("claude", "grok"):
             raise InputError("unsupported provider")
         if not isinstance(task, str) or not task.strip() or len(task) > 100_000:
@@ -272,10 +284,15 @@ class Coordinator:
         if not isinstance(request_key, str) or not request_key.strip() or len(request_key) > 200:
             raise InputError("invalid request_key")
         try:
+            request_key.encode("utf-8", errors="strict")
             task_bytes = task.encode("utf-8", errors="strict")
             digest = hashlib.sha256(_canonical({"provider": provider, "task": task}).encode("utf-8")).hexdigest()
         except UnicodeError:
             raise InputError("invalid task") from None
+        return len(task_bytes), digest
+
+    def submit(self, provider: str, task: str, request_key: str) -> dict:
+        size, digest = self._validate(provider, task, request_key)
         task_id = uuid.uuid4().hex
         with self._db() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -292,10 +309,13 @@ class Coordinator:
             # The shared byte limit is checked only after matching an existing
             # request key, so previously accepted long UTF-8 tasks can still
             # replay their original receipt without starting new work.
-            if len(task_bytes) > MAX_TASK_UTF8_BYTES:
+            if size > MAX_TASK_UTF8_BYTES:
                 raise InputError("task exceeds UTF-8 byte limit")
             conn.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'dispatching', NULL, NULL)",
                          (request_key, digest, task_id, provider))
+        return self._dispatch(provider, task, request_key, task_id)
+
+    def _dispatch(self, provider: str, task: str, request_key: str, task_id: str) -> dict:
         adapter = self.adapters.get(provider)
         if adapter is None:
             result = {"status": "not_submitted", "reason": "adapter_unavailable"}
@@ -331,6 +351,140 @@ class Coordinator:
             conn.execute("UPDATE requests SET status = ?, job_id = ?, reason = ? WHERE request_key = ? AND status = 'dispatching'",
                          (status, job_id, reason, request_key))
         return {"task_id": task_id, "provider": provider, "status": status, "job_id": job_id, "reason": reason, "replayed": False}
+
+    def submit_pair(self, claude_task: str, grok_task: str, request_key: str,
+                    independent: bool, *, slots=None) -> dict:
+        """Commit both reservations together. Only the creator may start either leg."""
+        if independent is not True:
+            raise InputError("independent tasks required")
+        tasks = {"claude": claude_task, "grok": grok_task}
+        validated = {p: self._validate(p, tasks[p], request_key) for p in PAIR_PROVIDERS}
+        if any(size > MAX_TASK_UTF8_BYTES for size, _ in validated.values()):
+            raise InputError("task exceeds UTF-8 byte limit")
+        digest = hashlib.sha256(_canonical({p: validated[p][1] for p in PAIR_PROVIDERS}).encode()).hexdigest()
+        jobs = {}
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            old = conn.execute("SELECT digest,provider FROM requests WHERE request_key=?", (request_key,)).fetchone()
+            if old:
+                if old["provider"] != "pair" or old["digest"] != digest:
+                    raise InputError("request_key conflict")
+            else:
+                # The parent occupies the ordinary request namespace too. A
+                # previous single-submit client cannot spend the same key again.
+                batch = uuid.uuid4().hex
+                conn.execute("INSERT INTO requests VALUES (?,?,?,'pair','pair_registered',NULL,NULL)",
+                             (request_key, digest, batch))
+                for p in PAIR_PROVIDERS:
+                    key, ident = f"pair-{batch}-{p}", uuid.uuid4().hex
+                    conn.execute("INSERT INTO requests VALUES (?,?,?,?,'dispatching',NULL,NULL)",
+                                 (key, validated[p][1], ident, p))
+                    conn.execute("INSERT INTO pair_members(batch_id,provider,request_key) VALUES(?,?,?)",
+                                 (batch, p, key))
+                    jobs[p] = (key, ident)
+        if jobs:
+            self._start_pair(tasks, jobs, self._pair_slots if slots is None else slots)
+        return {**self.snapshot(request_key), "replayed": old is not None}
+
+    def _start_pair(self, tasks, jobs, slots):
+        def run(provider, key, ident, slot):
+            try:
+                self._dispatch(provider, tasks[provider], key, ident)
+            except Exception:
+                # A lost receipt is uncertain. Never infer a local refusal.
+                pass
+            finally:
+                slot.release()
+
+        workers = []
+        busy = []
+        for provider, (key, ident) in jobs.items():
+            slot = slots[provider]
+            if not slot.acquire(blocking=False):
+                busy.append((key, ident))
+                continue
+            try:
+                worker = threading.Thread(target=run, args=(provider, key, ident, slot), daemon=True)
+                worker.start()
+            except Exception:
+                slot.release()
+                # Do not retry this reservation, even if no receipt is available.
+                continue
+            workers.append(worker)
+        if busy:
+            with self._db() as conn:
+                conn.executemany("UPDATE requests SET status='not_submitted', reason='provider_busy' "
+                                 "WHERE request_key=? AND task_id=? AND status='dispatching'", busy)
+        # Leave time for the stdio server to flush a partial receipt at EOF.
+        # A slow adapter retains its own slot and is not cancelled.
+        deadline = time.monotonic() + 0.5
+        for worker in workers:
+            worker.join(max(0.0, deadline - time.monotonic()))
+
+    @staticmethod
+    def _batch_rows(conn, request_key):
+        if not isinstance(request_key, str) or not request_key.strip() or len(request_key) > 200:
+            raise InputError("invalid pair key")
+        parent = conn.execute("SELECT task_id,status FROM requests WHERE provider='pair' AND request_key=?",
+                              (request_key,)).fetchone()
+        if not parent:
+            raise InputError("unknown pair")
+        rows = conn.execute("""SELECT r.request_key,r.task_id,r.provider,r.status,r.reason,
+                                      m.review_ref,m.decision
+                               FROM pair_members m JOIN requests r ON m.request_key=r.request_key
+                               AND m.provider=r.provider WHERE m.batch_id=?""", (parent["task_id"],)).fetchall()
+        members = {r["provider"]: dict(r) for r in rows}
+        if set(members) != set(PAIR_PROVIDERS):
+            raise InputError("invalid pair")
+        return parent["status"], members
+
+    def snapshot(self, request_key: str) -> dict:
+        """Read only the last saved receipts, without adapter calls or output."""
+        uri = Path(self.path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            state, members = self._batch_rows(conn, request_key)
+        finally:
+            conn.close()
+        for item in members.values():
+            item.pop("review_ref")
+            if item["status"] == "dispatching":
+                item["status"] = "submission_uncertain"
+        return {"status": state, "members": members, "refreshed": False}
+
+    def review_and_finish(self, request_key: str, claude_decision: str, grok_decision: str,
+                          claude_ref=None, grok_ref=None) -> dict:
+        """Record the caller's explicit content decisions, not a provider attestation."""
+        reviews = {"claude": (claude_decision, claude_ref), "grok": (grok_decision, grok_ref)}
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            state, members = self._batch_rows(conn, request_key)
+            if "accepted" not in (claude_decision, grok_decision):
+                raise InputError("no accepted content")
+            for provider, (decision, ref) in reviews.items():
+                item = members[provider]
+                if item["status"] not in REVIEWABLE or decision not in ("accepted", "rejected"):
+                    raise InputError("unfinished or invalid review")
+                if decision == "accepted":
+                    if (item["status"] != "succeeded" or not isinstance(ref, str)
+                            or not ref or ref != item["review_ref"]):
+                        raise InputError("missing or stale result reference")
+                elif ref is not None:
+                    raise InputError("unexpected result reference")
+                if state == "completed" and item["decision"] != decision:
+                    raise InputError("conflicting review")
+            if state == "pair_registered":
+                for p, (decision, _) in reviews.items():
+                    conn.execute("UPDATE pair_members SET decision=? WHERE request_key=?",
+                                 (decision, members[p]["request_key"]))
+                conn.execute("UPDATE requests SET status='completed' WHERE request_key=?", (request_key,))
+            elif state != "completed":
+                raise InputError("invalid pair")
+        return {"status": "completed", "replayed": state == "completed", "scope": "content_only",
+                "decisions": {p: decision for p, (decision, _) in reviews.items()}}
 
     def result(self, provider: str, request_key: str) -> dict:
         """Query the original job without resubmitting and return available text.
@@ -371,12 +525,20 @@ class Coordinator:
                     current = self.get(request_key)
         if not current.get("job_id"):
             return current
+        def unavailable(reason):
+            # A previous receipt must not authorize a new review after a bad read.
+            with self._db() as conn:
+                conn.execute("UPDATE pair_members SET review_ref=NULL WHERE request_key=? "
+                             "AND decision IS NULL AND review_ref IS NOT NULL", (request_key,))
+            return _result_unavailable(current, reason)
+
         poll = getattr(adapter, "poll", None) if adapter is not None else None
         if not callable(poll):
-            return _result_unavailable(current, "adapter_unavailable")
+            return unavailable("adapter_unavailable")
+        reason = "adapter_error"
         try:
             response = poll(current["job_id"])
-            valid = {"queued", "running", "succeeded", "failed", "cancelled", "timed_out", "blocked", "submission_uncertain", "not_submitted", "incomplete", "refused"}
+            valid = REVIEWABLE | {"queued", "running", "submission_uncertain"}
             if not isinstance(response, dict) or response.get("status") not in valid:
                 raise ValueError("invalid response")
             observed = response["status"]
@@ -388,7 +550,8 @@ class Coordinator:
                 else:
                     observed = "submission_uncertain"
             if observed == "succeeded" and not isinstance(response.get("output"), str):
-                return _result_unavailable(current, "incomplete_result")
+                reason = "incomplete_result"
+                raise ValueError("missing output")
             if "output" in response and not isinstance(response["output"], str):
                 raise ValueError("invalid output")
             if "truncated" in response and type(response["truncated"]) is not bool:
@@ -400,8 +563,8 @@ class Coordinator:
                 observed = "incomplete"
         except Exception:
             # Never expose exception text (which might contain credentials).
-            return _result_unavailable(current, "adapter_error")
-        terminals = {"succeeded", "failed", "cancelled", "timed_out", "blocked", "incomplete", "refused", "not_submitted"}
+            return unavailable(reason)
+        terminals = REVIEWABLE
         with self._db() as conn:
             # A late stale poll must not overwrite any terminal result.
             conn.execute("UPDATE requests SET status = ?, reason = CASE WHEN ? THEN 'truncated_output' "
@@ -413,6 +576,19 @@ class Coordinator:
             persisted = conn.execute("SELECT status, reason FROM requests WHERE request_key = ?", (request_key,)).fetchone()
             actual = persisted["status"]
             was_truncated = actual == "incomplete" and persisted["reason"] == "truncated_output"
+            # Only a fresh complete result can mint a content-review reference.
+            # Never expose the reference in submission or snapshot responses.
+            review_ref = None
+            if (actual == observed == "succeeded" and response["output"].strip()
+                    and response.get("local_exit_confirmed") is True
+                    and response.get("error") in (None, "") and response.get("release_basis") != "operator_confirmed"):
+                ticket = uuid.uuid4().hex
+                if conn.execute("UPDATE pair_members SET review_ref=? WHERE request_key=? AND decision IS NULL",
+                                (ticket, request_key)).rowcount:
+                    review_ref = ticket
+            elif actual == "succeeded":
+                conn.execute("UPDATE pair_members SET review_ref=NULL WHERE request_key=? AND decision IS NULL",
+                             (request_key,))
         if actual != observed and actual in terminals:
             if actual == "succeeded":
                 return _result_unavailable({**current, "status": actual}, "provider_state_inconsistent")
@@ -420,6 +596,8 @@ class Coordinator:
                 return _result_unavailable({**current, "status": actual, "execution_status": "succeeded", "truncated": True}, "provider_state_inconsistent")
             return {**current, "status": actual, "poll_error": "provider_state_inconsistent"}
         result = {**current, "status": actual}
+        if review_ref is not None:
+            result["review_ref"] = review_ref
         if was_truncated:
             result.update(reason="truncated_output", execution_status="succeeded", truncated=True)
         elif response.get("truncated") is True:

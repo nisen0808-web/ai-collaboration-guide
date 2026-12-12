@@ -7,8 +7,9 @@ The unit tests use fake adapters; they do not prove live provider connectivity,
 permissions, model identity, subscriptions, or billing.
 
 The isolated core offers a SQLite at-most-once reservation and a minimal MCP
-stdio front end. The database stores request-key hashes, task IDs, provider,
-status and adapter job IDs. It does not persist task text or response text.
+stdio front end. The database stores request keys, input hashes, task IDs,
+providers, status, adapter job IDs, pair membership, random review references
+and content decisions. It does not persist task text or response text.
 Users must choose the database path; its directory permissions and lifecycle
 are their responsibility. Request keys and adapter job IDs can themselves
 contain sensitive information, so do not place secrets or private text in
@@ -47,8 +48,25 @@ worker capacity is exhausted, without processing that call.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
+## Independent pairs (MCP 0.2.0)
+
+* `collab_submit_pair` requires a unique `request_key`, `independent: true`,
+  `claude_task` and `grok_task`. The parent and both child reservations commit
+  together before any dispatch. Delivery is independent. Matching replays
+  return existing receipts, even after an interrupted dispatch. A pair shares
+  the same per-provider submission slots as single calls in the stdio server.
+* `collab_snapshot` reads the pair key without polling or updating the ledger.
+  Pass each member's provider and child key to `collab_result` for live reads.
+  Before closure, a successful complete nonblank result with observed local
+  exit can issue a fresh `review_ref`. A subsequent bad read invalidates it.
+* `collab_review_and_finish` records both explicit decisions atomically. Both
+  jobs must be settled and at least one accepted. Supply the current reference
+  only for each accepted member. Matching replays are safe. The caller must
+  review the content. A receipt alone does not prove review, accuracy, model
+  identity, reasoning effort or billing. Original job statuses remain visible.
+
 Run the offline checks from this directory:
 
 ```sh
-python -m unittest -v test_coordinator test_mcp_stdio
+python -m unittest -v test_coordinator test_mcp_stdio test_pairs test_pair_transport
 ```

@@ -18,6 +18,8 @@ Codex 任务可以按所选规则尝试协作，但是否调用仍取决于所�
 
 ## 官方客户端登录协作（开发候选）
 
+两个任务互不依赖时，Codex 可以一次分别派给 Claude 和 Grok，随后只读查看进度，核对实际回答后合并验收和结项。详见[双家协作流程](subscription/README.md#双家协作流程)。这能减少分步操作，具体审批次数仍由使用的客户端决定。
+
 如果希望让 Codex 通过各自的官方客户端协调 Claude 和 Grok，请看 [客户端协作候选](subscription/README.md)。这一部分仍在开发：Claude 和 Grok 的简短真实任务各得到过正确结果，具体测试版本与限制见候选文档。Windows 用户可选择让工具核对 Claude 官方客户端的本机会话记录；这些记录不等于对服务端实际思考强度的独立证明。跨平台和异常恢复未完全验证。下面的 API 示例独立保留。
 
 [![离线测试](../../actions/workflows/ci.yml/badge.svg?branch=main&event=push)](../../actions/workflows/ci.yml)

@@ -121,6 +121,27 @@ python legacy_reconcile.py release <账本路径> <私有对账单路径> --atte
 
 某一家没有启动时，状态接口的 `setup_issue` 会给出固定原因码：`cli_not_found`（找不到客户端）、`invalid_configuration`（模型、思考强度等参数不合法）、`local_state_unavailable`（本地目录或数据库不可用）或 `session_evidence_model_invalid`。原因码不含路径和错误原文。
 
+## 双家协作流程
+
+MCP 0.2.0 保留原有单家工具。两项工作互不依赖、两家都可用时，主控可以用以下流程。若第二项要用第一项的结果，仍须分步提交。
+
+1. 调用 `collab_submit_pair`。每家只收到自己对应的任务，每份最多 100,000 个 UTF-8 字节。下面是示例参数，实际新任务请换用唯一、不含私人信息的批次标识。
+
+   ```json
+   {
+     "request_key": "example-check-001",
+     "independent": true,
+     "claude_task": "计算 13、21、8、5 的中位数，给出排序过程。",
+     "grok_task": "独立计算 13、21、8、5 的中位数，给出排序过程。"
+   }
+   ```
+
+2. 用批次标识调用 `collab_snapshot`。它只读本机已存状态，不向供应商查询，可能滞后。`pair_registered` 只表示已登记，须分开看 `members.claude` 和 `members.grok`。若派单回执丢失，仍查原批次，不要拆开补发。
+3. 分别用成员的 `provider` 和子请求 `request_key` 调用 `collab_result`。从实际回答核对结果，示例排序为 5、8、13、21，中位数为 10.5。成功取得完整非空回答且确认本机客户端退出时，尚未结项的成员会返回 `review_ref`。重新读取后只用最新回执，读取失败时先查清原因。
+4. 两家状态均已确定且至少采纳一份回答后，调用 `collab_review_and_finish`，传入批次 `request_key`、`claude_decision` 和 `grok_decision`。采纳填 `accepted`，同时传入对应的 `claude_ref` 或 `grok_ref`。不采纳填 `rejected` 并省略对应回执。两项决定一起保存，不能用另一家的回执，也不能把未确认的任务结项。
+
+一家失败时可以继续使用另一家的结果，必须说明哪家缺席。批次的 `completed` 仅表示内容取舍已记录，各家原状态仍保留。它不证明两家都成功、模型与强度已核验或费用已确认。合并操作不改变宿主的权限设置，不能保证只弹一次审批。
+
 ## 状态与结果
 
 | 状态 | 含义 | 后续操作 |
