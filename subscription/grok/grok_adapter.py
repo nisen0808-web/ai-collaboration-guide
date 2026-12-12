@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 import threading
@@ -18,9 +17,11 @@ import uuid
 
 if __package__:
     from .inspect_policy import INSPECTION_REASONS, inspect_report_diagnostics
+    from .model_rules import valid_effort, valid_model
     from . import session_evidence
 else:
     from inspect_policy import INSPECTION_REASONS, inspect_report_diagnostics
+    from model_rules import valid_effort, valid_model
     import session_evidence
 
 
@@ -29,20 +30,8 @@ _NETWORK_ENV_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                       "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR")
 _ENV_NAMES = ("PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "NO_COLOR", *_NETWORK_ENV_NAMES)
 _INSPECT_KEYS = ("hooks", "plugins", "mcpServers", "skills", "lspServers", "projectInstructions")
-_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
-_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 _MAX_TASK_BYTES = 100_000
 _MAX_RESULT_BYTES = 256_000
-
-
-def valid_model(model: object) -> bool:
-    """The same syntax rule the adapter constructor enforces."""
-    return isinstance(model, str) and bool(_MODEL.fullmatch(model))
-
-
-def valid_effort(effort: object) -> bool:
-    """The same effort set the adapter constructor enforces."""
-    return isinstance(effort, str) and effort in _EFFORTS
 
 
 class GrokAdapter:

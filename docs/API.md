@@ -8,7 +8,7 @@
 
 ## 先看一遍离线输出
 
-在仓库根目录用 Python 3.10 或更高版本运行以下命令。只使用标准库。Windows 若找不到可用的 Python，请先做[解释器自检](../README.md#第二步准备环境)。
+在仓库根目录用 Python 3.11 或更高版本运行以下命令。只使用标准库。Windows 若找不到可用的 Python，请先做[解释器自检](../README.md#第二步准备环境)。
 
 ```sh
 python demo_offline.py
@@ -27,9 +27,20 @@ python demo_offline.py
 
 ## 准备真实请求
 
-1. 分别确认 API 账号、可用模型和费用设置。聊天订阅不保证包含 API 额度。可参考 [Anthropic API](https://platform.claude.com/docs/en/api/overview)、[Claude 定价](https://platform.claude.com/docs/en/about-claude/pricing)、[xAI API](https://docs.x.ai/developers/quickstart)、[Grok 模型](https://docs.x.ai/developers/models)和 [xAI 定价](https://docs.x.ai/developers/pricing)。
-2. 只使用允许发给两家的文字。脚本对 xAI 设置 `store: false`，关闭后续检索存储。默认审计保留仍可能持续 30 天，零保留另有条件。见[文本请求存储](https://docs.x.ai/developers/model-capabilities/text/generate-text)和[安全说明](https://docs.x.ai/developers/faq/security)。
+1. 分别确认 API 账号、可用模型和费用设置。聊天订阅不保证包含 API 额度。可参考 [Anthropic API](https://platform.claude.com/docs/en/api/overview)、[Claude 定价](https://platform.claude.com/docs/en/about-claude/pricing)、[xAI API](https://docs.grok.com/developers/quickstart)、[Grok 模型](https://docs.grok.com/developers/models)和 [xAI 定价](https://docs.grok.com/developers/pricing)。
+2. 只使用允许发给两家的文字。脚本对 xAI 设置 `store: false`，关闭后续检索存储。默认审计保留仍可能持续 30 天，零保留另有条件。见[文本请求存储](https://docs.grok.com/developers/model-capabilities/text/generate-text)和[安全说明](https://docs.grok.com/developers/faq/security)。
 3. 请本人在可信、独立的交互终端运行。不要把密钥发到聊天、命令历史、截图或仓库。有终端权限的程序、同系统账号或管理员仍可能访问进程或环境中的数据。需要更强保护时请使用隔离环境。
+
+## 提交前选好输出上限
+
+| API | 默认上限 | 要改哪个参数 |
+| --- | --- | --- |
+| Claude Messages | 4096 个 token，含思考和正文 | `--claude-max-tokens` |
+| Grok Responses | 512 个可见输出 token，推理另计 | `--grok-max-tokens` |
+
+**Claude 旧默认值为 512，升级后允许更长的输出，实际费用可能增加。** 保留旧的 token 上限可用 `--max-tokens 512`。两家分别设置时，例如 `--claude-max-tokens 8192 --grok-max-tokens 1024`，把参数加到下方同一条命令，别多跑一次。单独设置一家时另一家用默认值。统一参数不能和分家参数混用。三个参数只接受 1–16000 的整数，各模型可能还有更低的上限。
+
+Claude 采用 [Messages API 2026-10-21](https://platform.claude.com/docs/en/api/migration-2026-10-21) 的纯文本请求。思考可能先耗尽上限，调高后仍可能截断。Grok 的 `max_output_tokens` 不限制推理费用。两种上限都不能保证花费金额。[Claude 截断排查](https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting) · [Grok Responses 参数](https://docs.grok.com/developers/rest-api-reference/inference/responses.md) · [推理计费](https://docs.grok.com/developers/model-capabilities/text/reasoning)
 
 ## 如何输入密钥和任务
 
@@ -57,7 +68,7 @@ python3 collaborate.py --ask-keys --confirm-paid
 <summary>使用环境变量、Windows 管道与发送前检查</summary>
 
 - 自动化脚本可用 `COLLAB_ANTHROPIC_KEY` 和 `COLLAB_XAI_KEY` 代替 `--ask-keys`。模型变量仍为 `CLAUDE_MODEL` 和 `GROK_MODEL`。在私有环境中设置，注意子进程可继承这些变量。
-- 示例不读取 `ANTHROPIC_API_KEY` 或 `XAI_API_KEY`。专用变量名能减少与其他客户端的冲突，但不能隔离密钥。若日常终端中已设置 `ANTHROPIC_API_KEY`，启动 Claude Code 时还要核对认证选择与 `/status`，防止误用按量计费。见 [Claude Code 认证说明](https://code.claude.com/docs/en/authentication)。
+- 示例不读取 `ANTHROPIC_API_KEY` 或 `XAI_API_KEY`。专用变量名能减少与其他客户端的冲突，但不能隔离密钥。日常 Claude Code 还可能优先使用云平台配置、令牌或 `apiKeyHelper`。请在本机核对 [认证顺序](https://code.claude.com/docs/en/authentication#authentication-precedence) 和 `/status`，不要把配置贴进聊天。
 - 发送前检查两家的配置和密钥格式。任一方配置缺失或无效、识别出两家常见密钥前缀填反、任务含任一已配置的完整密钥时，两家都不发。此前缀检查仅识别 `sk-ant-` 和 `xai-`，无法确认凭据归属、模型权限或额度。
 - Windows 默认拒绝管道输入，避免上游将中文变成问号。确认整条管道正确传递 UTF-8 后才使用 `--stdin-utf8`。若连续 `??` 是原文，可再指定 `--allow-suspect-question-marks`。程序无法修复上游已经发生的乱码，优先使用文件。
 
@@ -74,8 +85,8 @@ python3 collaborate.py --ask-keys --confirm-paid
 | `failed` | 收到明确失败响应。 |
 | `submission_uncertain` | 无法确认远端执行情况，可能已经计费。不要自动重试。 |
 
-- **返回字段**包括供应商提供且符合格式检查的 `response_id`、`request_id`、`usage` 等。缺失不等于零。xAI 的 `cost_in_usd_ticks` 每 100 亿单位对应 1 美元，最终以账单为准。思考强度缺证据时显示 `not_verified`。[用量与费用](https://docs.x.ai/developers/cost-tracking) · [Claude 停止原因](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)
-- **输出上限**用 `--max-tokens` 设置，默认每家 512，可选 1–4096。xAI 的 `max_output_tokens` 仅限制可见输出，推理 token 仍可能计费。[Responses 参数](https://docs.x.ai/developers/rest-api-reference/inference/responses.md) · [推理计费](https://docs.x.ai/developers/model-capabilities/text/reasoning)
+- **返回字段**包括供应商提供且符合格式检查的 `response_id`、`request_id`、`usage` 等。缺失不等于零。xAI 的 `cost_in_usd_ticks` 每 100 亿单位对应 1 美元，最终以账单为准。思考强度缺证据时显示 `not_verified`。[用量与费用](https://docs.grok.com/developers/cost-tracking) · [Claude 停止原因](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)
+- **Claude 截断且没有正文**时，输出保留 `status=truncated` 和 `reason=max_tokens`，并标记 `diagnostic=token_limit_reached_before_text`、`retry=not_attempted`。若收到有效的 `usage.output_tokens_details.thinking_tokens`，只保留计数。缺失计数时无法判断思考消耗了多少。脚本不会自动加预算或重发。
 - **网络超时**用 `--timeout` 设置，默认 60 秒，可选 1–300 秒。它限制单次网络操作，整个任务可能更久。每家最多请求一次。HTTP 408、5xx 和网络中断按提交情况不明处理。HTTP 400 只在条件允许时输出白名单内的 `error_type`，不回显错误正文。
 - **中断**时，按一次 Ctrl+C 会尽力保留已记录的结果，未完成项标为 `submission_uncertain`，退出码为 130。远端可能仍在执行，强制退出、重复中断或迟到的结果仍可能丢失。详见 [Windows 键盘测试](WINDOWS_KEYBOARD_TEST.md)。
 - **分享前**先解析脚本的 ASCII 兼容 JSON，再检查内容。中文和表情符号可还原。程序对已知完整密钥的遮盖无法识别所有变形、片段或其他敏感资料。

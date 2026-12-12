@@ -16,9 +16,12 @@ class InstallationRulesTests(unittest.TestCase):
                      ("claude", "claude-synthetic", "xhigh", True),
                      ("claude", "bad model", "medium", False),
                      ("claude", "claude-synthetic", "extreme", False),
-                     ("grok", "grok-synthetic", "xhigh", True),
+                     *(("grok", "grok-synthetic", effort, True)
+                       for effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max")),
                      ("grok", "bad model", "medium", False),
-                     ("grok", "grok-synthetic", "max", False))
+                     ("grok", "grok-synthetic", "MAX", False),
+                     ("grok", "grok-synthetic", "max ", False),
+                     ("grok", "grok-synthetic", "extreme", False))
             for provider, model, effort, accepted in pairs:
                 with self.subTest(provider=provider, model=model, effort=effort):
                     args = ai_team.parser().parse_args(["install", "--grok-model", "grok-synthetic", f"--{provider}-model", model,

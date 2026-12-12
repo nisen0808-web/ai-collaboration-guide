@@ -555,6 +555,15 @@ Coordinator(sys.argv[1], {"grok": blocked}).submit("grok", "task", "key")
         self.assertNotIn("synthetic-secret", repr(quality))
         self.assertNotIn("synthetic-private", repr(quality))
 
+    def test_grok_additional_efforts_survive_projection(self):
+        for effort in ("none", "minimal", "max"):
+            with self.subTest(effort=effort):
+                evidence = self.grok_session_quality(observed_effort=effort)
+                quality = self.grok_result_with_quality(evidence, "grok-" + effort)["quality_verification"]
+                self.assertTrue(quality["client_record_verified"])
+                self.assertEqual(quality["observed_effort"], effort)
+                self.assertFalse(quality["server_effort_verified"])
+
     def test_grok_consistent_client_record_mismatch_is_not_a_match(self):
         evidence = self.grok_session_quality(client_evidence_status="mismatch",
                                              client_model_matches_requested=False,
@@ -742,6 +751,8 @@ Coordinator(sys.argv[1], {"grok": blocked}).submit("grok", "task", "key")
                                                           "model-example", "medium", enabled=True)
             c = Coordinator(self.db, {"claude": adapter})
             for index, error in enumerate(("worker_unavailable", "worker_setup_failed", "input_too_large",
+                                           "claude_version_too_old", "claude_version_unavailable",
+                                           "claude_print_mode_unverified",
                                            "synthetic-private")):
                 with self.subTest(error=error):
                     job_id, key = "job-" + str(index), "key-" + str(index)

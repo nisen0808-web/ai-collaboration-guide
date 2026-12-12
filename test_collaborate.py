@@ -53,7 +53,9 @@ class OfflineTests(unittest.TestCase):
         g = mvp.build_request("grok", "sample", "test-model", "fake-grok", 10)
         self.assertEqual(c[0], "https://api.anthropic.com/v1/messages")
         self.assertEqual(c[1]["x-api-key"], "fake-claude")
-        self.assertIn("anthropic-version", c[1])
+        self.assertEqual(c[1]["anthropic-version"], "2026-10-21")
+        self.assertEqual(c[2], {"model": "test-model", "max_tokens": 10,
+                                "messages": [{"role": "user", "content": "sample"}]})
         self.assertEqual(g[0], "https://api.x.ai/v1/responses")
         self.assertEqual(g[1]["Authorization"], "Bearer fake-grok")
         self.assertFalse(g[2]["store"])

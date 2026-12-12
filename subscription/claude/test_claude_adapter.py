@@ -16,6 +16,9 @@ from claude_adapter import ClaudeAdapter, child_environment, _NETWORK_ENV_NAMES,
 
 class ClaudeAdapterTests(unittest.TestCase):
     def setUp(self):
+        # These tests exercise auth, dispatch and recovery after the client
+        # probe. test_client_compatibility covers the complete probe sequence.
+        self.enterContext(patch("claude_adapter.check_client", return_value=("2.1.285", None)))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         base = Path(self.tmp.name)
@@ -37,6 +40,9 @@ class ClaudeAdapterTests(unittest.TestCase):
 
     def test_no_api_environment_is_inherited(self):
         source = {"PATH": "synthetic-path", "ANTHROPIC_API_KEY": "synthetic-secret",
+                  "ANTHROPIC_AUTH_TOKEN": "synthetic-secret", "ANTHROPIC_PROFILE": "synthetic-secret",
+                  "CLAUDE_CODE_SIMPLE": "1", "CLAUDE_CODE_RETRY_WATCHDOG": "1",
+                  "CLAUDE_CODE_USE_VERTEX": "1", "CLAUDE_CODE_USE_FOUNDRY": "1",
                   "CLAUDE_CODE_OAUTH_TOKEN": "synthetic-secret", "AWS_SECRET_ACCESS_KEY": "synthetic-secret",
                   "CLAUDE_CODE_USE_BEDROCK": "1", "XAI_API_KEY": "synthetic-secret"}
         result = child_environment(source, self.profile, self.work)

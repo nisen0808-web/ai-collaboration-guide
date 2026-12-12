@@ -96,6 +96,11 @@ class EndToEndTests(unittest.TestCase):
                 env = kwargs.get("env", {})
                 self.assertNotIn("ANTHROPIC_API_KEY", env)
                 self.assertNotIn("XAI_API_KEY", env)
+                if argv == [str(claude_cli), "--version"]:
+                    return subprocess.CompletedProcess(argv, 0, "2.1.285 (Claude Code)", "")
+                if argv == [str(claude_cli), "--help"]:
+                    return subprocess.CompletedProcess(argv, 0,
+                        "--bare Minimal mode\n-p, --print Print response\n--permission-prompts <target> host or none", "")
                 if argv[0] == str(claude_cli) and argv[1:3] == ["auth", "status"]:
                     return subprocess.CompletedProcess(argv, 0, json.dumps({
                         "loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro"}), "")

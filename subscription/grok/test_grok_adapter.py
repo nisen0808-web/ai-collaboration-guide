@@ -89,6 +89,21 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(self.instance.submit("different", "task-1")["reason"], "task_id_conflict")
             self.assertEqual(len(seen), 2)
 
+    def test_cli_receives_each_new_canonical_effort_unchanged(self):
+        for effort in ("none", "minimal", "max"):
+            with self.subTest(effort=effort), \
+                 mock.patch.object(subject.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(self.report).encode())), \
+                 mock.patch.object(subject.subprocess, "Popen", side_effect=FakeChild) as started, \
+                 mock.patch.object(subject.session_evidence, "preflight", return_value=False):
+                self.instance = subject.GrokAdapter(str(self.cli), "grok-synthetic", effort, str(self.profile), 2)
+                receipt = self.instance.submit("synthetic", f"effort-{effort}")
+                self.available(2)
+                self.assertEqual(self.instance.poll(receipt["job_id"])["status"], "succeeded")
+                started.assert_called_once()
+                argv = started.call_args.args[0]
+                self.assertEqual(argv[argv.index("--model") + 1], "grok-synthetic")
+                self.assertEqual(argv[argv.index("--reasoning-effort") + 1], effort)
+
     def test_client_evidence_updates_after_success_without_resubmitting(self):
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)

@@ -41,6 +41,59 @@ class ProjectionTests(unittest.TestCase):
         self.assertNotIn("SYNTHETIC PRIVATE CONTENT", repr(out))
         self.assertNotIn(self.session, repr(out))
 
+    def test_exact_other_model_and_each_canonical_effort(self):
+        self.model = "grok-synthetic.v2"
+        usage = {"session": {"primaryModelId": self.model,
+                             "modelUsage": {self.model: {"totalTokens": 2}}}}
+        for effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+            with self.subTest(effort=effort):
+                self.effort = effort
+                summary = dict(self.summary, current_model_id=self.model, reasoning_effort=effort)
+                out = self.project(summary, usage)
+                self.assertEqual(out["client_evidence_status"], "matched")
+                self.assertEqual(out["observed_model"], self.model)
+                self.assertEqual(out["observed_effort"], effort)
+                self.assertFalse(out["server_effort_verified"])
+                other = "minimal" if effort == "none" else "none"
+                mismatch = self.project(dict(summary, reasoning_effort=other), usage)
+                self.assertEqual(mismatch["client_evidence_status"], "mismatch")
+                self.assertFalse(mismatch["client_effort_matches_requested"])
+
+    def test_unknown_aliases_and_reverse_alias_do_not_match(self):
+        for requested, other in (("grok-synthetic", "grok-synthetic-build"),
+                                 ("grok-synthetic", "Grok-synthetic"),
+                                 ("grok-synthetic", "grok-synthetic-v2"),
+                                 ("grok-4.7-build", "grok-4.7")):
+            self.model = requested
+            for observed, used in ((requested, other), (other, requested)):
+                with self.subTest(requested=requested, observed=observed, used=used):
+                    summary = dict(self.summary, current_model_id=observed)
+                    usage = {"modelUsage": {used: {"outputTokens": 3}}}
+                    out = self.project(summary, usage)
+                    self.assertEqual(out["client_evidence_status"], "mismatch")
+                    self.assertFalse(out["client_model_matches_requested"])
+                    if observed != requested:
+                        self.assertIsNone(out["observed_model"])
+
+    def test_none_requires_an_explicit_string_and_real_usage(self):
+        model = "grok-synthetic"
+        summary = dict(self.summary, current_model_id=model)
+        del summary["reasoning_effort"]
+        usage = {"modelUsage": {model: {"inputTokens": 1}}}
+        for record, counts in ((summary, usage), (dict(summary, reasoning_effort=None), usage),
+                               (dict(summary, reasoning_effort="none"), {}),
+                               (dict(summary, current_model_id="grok-other", reasoning_effort="none"), {})):
+            reader = SimpleNamespace(read_records=lambda *args, **kwargs:
+                                     (json.dumps(record).encode(), json.dumps(counts).encode()))
+            with self.subTest(record=record, counts=counts), \
+                 patch.object(evidence, "os", SimpleNamespace(name="posix", path=os.path)), \
+                 patch.object(evidence, "_posix_reader", return_value=reader):
+                out = evidence.collect(str(self.work), str(self.work), self.session, model, "none",
+                                       preflight_ok=True, process_exit_confirmed=True)
+                self.assertEqual(out["client_evidence_status"], "unavailable")
+                self.assertIsNone(out["client_effort_matches_requested"])
+                self.assertIsNone(out["client_model_matches_requested"])
+
     def test_summary_and_usage_conflicts_report_mismatch(self):
         for usage in ({"modelUsage": {"grok-other": {"inputTokens": 2}}},
                       {"modelId": self.model, "modelUsage": {self.model: {"inputTokens": 2}},

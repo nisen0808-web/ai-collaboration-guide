@@ -21,11 +21,11 @@ import time
 import uuid
 
 if __package__:
-    from .claude_adapter import ClaudeAdapter, child_environment, _absolute, _stored_model_quality, _stored_session_quality
+    from .claude_adapter import ClaudeAdapter, PRELAUNCH_ERRORS, child_environment, _absolute, _stored_model_quality, _stored_session_quality
 else:
     # Detached execution uses this file as a script; Python then adds its
     # containing directory rather than the package parent to sys.path.
-    from claude_adapter import ClaudeAdapter, child_environment, _absolute, _stored_model_quality, _stored_session_quality
+    from claude_adapter import ClaudeAdapter, PRELAUNCH_ERRORS, child_environment, _absolute, _stored_model_quality, _stored_session_quality
 
 _TASK_ID = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
 _WORKER_SCRIPT = str(Path(__file__).resolve())
@@ -634,7 +634,7 @@ def _run_worker(state_dir: str, job_id: str) -> None:
                 # An explicit pre-launch failure has not started a model CLI.
                 # Any other failure only releases the slot with verified exit.
                 error = result.get("error")
-                prelaunch = (error in {"subscription_login_unavailable", "preflight_error", "session_evidence_unavailable"}
+                prelaunch = (error in PRELAUNCH_ERRORS
                              and result.get("release_basis") != "operator_confirmed")
                 update("failed" if prelaunch or _confirmed_exit(result) else "submission_uncertain", error)
                 return

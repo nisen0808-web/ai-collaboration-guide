@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 
 ROOT = Path(__file__).resolve().parent
@@ -69,10 +70,12 @@ def executable(name: str) -> str | None:
     return _cli_path(path) if path.is_file() else None
 
 
+_MIN_PYTHON = (3, 11)
+_PYTHON_REQUIREMENT = "Python " + ".".join(map(str, _MIN_PYTHON)) + "+"
 _PYTHON_PROBE_OUTPUT = b"ai-team-python-supported\n"
 _PYTHON_PROBE = (
     "import sys; "
-    "sys.exit(1) if sys.version_info < (3, 10) else "
+    f"sys.exit(1) if sys.version_info < {_MIN_PYTHON!r} else "
     "sys.stdout.buffer.write(b'ai-team-python-supported\\n')"
 )
 
@@ -86,7 +89,7 @@ def installation_python(selected: str | None) -> str | None:
     """
     try:
         if selected is None:
-            if not sys.executable or sys.version_info < (3, 10):
+            if not sys.executable or sys.version_info < _MIN_PYTHON:
                 return None
             found = sys.executable
         else:
@@ -320,11 +323,12 @@ def parser() -> argparse.ArgumentParser:
     modes = result.add_subparsers(dest="mode", required=True)
     modes.add_parser("serve", parents=[common], help="Start the local MCP server")
     install = modes.add_parser("install", parents=[common], help="Add this service to Codex without changing existing entries")
-    install.add_argument("--python-cli", help="Python 3.10+ launcher path or command for this installation; defaults to the running interpreter")
+    install.add_argument("--python-cli", help=f"{_PYTHON_REQUIREMENT} launcher path or command for this installation; defaults to the running interpreter")
     models = modes.add_parser("models", parents=[common],
                               help="Ask the official Grok client which models this tool's profile can select")
     models.add_argument("provider", choices=("grok",))
     modes.add_parser("setup-check", parents=[common], help="Check local prerequisites without logging in or changing configuration")
+    modes.add_parser("check-claude", parents=[common], help="Check Claude Code version and print options without login or a model request")
     login = modes.add_parser("login", parents=[common], help="Run a provider's official login")
     login.add_argument("provider", choices=("claude", "grok"))
     recon = modes.add_parser("reconcile", parents=[common], help="List or carefully release stuck jobs")
@@ -336,6 +340,9 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    if args.mode in ("serve", "login", "models", "check-claude") and sys.version_info < _MIN_PYTHON:
+        print(f"{_PYTHON_REQUIREMENT} required. No client was started.", file=sys.stderr)
+        return 1
     if not 30 <= args.timeout <= 900:
         parser().error("--timeout must be between 30 and 900 seconds")
     invalid_claude = args.claude_session_evidence and not valid_session_evidence_model(args.claude_model)
@@ -349,18 +356,28 @@ def main(argv: list[str] | None = None) -> int:
         if rejected:
             print("Nothing was installed or recorded. Not accepted: " + ", ".join(rejected) + ". "
                   "For a new installation, choose an account-supported model with --grok-model. "
-                  "Claude effort: low, medium, high, xhigh or max. Grok effort: low, medium, high or xhigh.",
+                  "Claude effort: low, medium, high, xhigh or max. Grok effort: none, minimal, low, medium, high, xhigh or max.",
                   file=sys.stderr)
             return 1
     if args.mode == "serve" and invalid_claude:
         print("Claude session evidence requires an explicit full claude-* model ID; new Claude tasks are disabled.", file=sys.stderr)
     try:
+        if args.mode == "check-claude":
+            cli = executable(args.claude_cli)
+            version, issue = None, "cli_not_found"
+            if cli:
+                with tempfile.TemporaryDirectory() as work:
+                    env = claude_rules.child_environment(os.environ, work, work)
+                    version, issue = claude_rules.check_client(cli, work, env)
+            print(json.dumps({"version": version, "minimum": ".".join(map(str, claude_rules.MIN_CLAUDE_VERSION)),
+                              "issue": issue, "login_checked": False, "provider_requests_sent": False}))
+            return int(issue is not None)
         if args.mode == "setup-check":
             # A presence check is not proof of login, account entitlement,
             # MCP registration, rule loading or a successful model request.
             codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
             report = {
-                "python_supported": sys.version_info >= (3, 10),
+                "python_supported": sys.version_info >= _MIN_PYTHON,
                 "clients_found": {"codex": executable(args.codex_cli) is not None,
                                   "claude": executable(args.claude_cli) is not None,
                                   "grok": executable(args.grok_cli) is not None},
@@ -374,7 +391,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.mode == "install":
             python_cli = installation_python(args.python_cli)
             if python_cli is None:
-                print("Nothing was installed or recorded. Could not validate a runnable Python 3.10+ interpreter; "
+                print(f"Nothing was installed or recorded. Could not validate a runnable {_PYTHON_REQUIREMENT} interpreter; "
                       "check --python-cli or the running interpreter.", file=sys.stderr)
                 return 1
             codex_cli = executable(args.codex_cli)
@@ -524,6 +541,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         # Do not echo local paths, credentials, or exception text in MCP logs.
         message = {
+            "check-claude": "Unable to check Claude Code. Check the executable and temporary directory.",
             "setup-check": "Unable to check local prerequisites. Check your Codex home and permissions.",
             "install": "Unable to complete installation. Check Codex and the installation markers before trying again.",
             "login": "Unable to prepare official login. Check local configuration or permissions.",

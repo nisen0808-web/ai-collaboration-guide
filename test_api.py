@@ -12,6 +12,14 @@ from unittest import mock
 import collaborate as mod
 
 class APITests(unittest.TestCase):
+    def test_library_invalid_limit_never_contacts_a_provider(self):
+        with mock.patch.object(mod, "request_json") as send:
+            for provider in ("claude", "grok"):
+                for limit in (0, 16001, True, 1.5, "10", None):
+                    result = mod.run_provider(provider, "test", "model", "key", 1, limit)
+                    self.assertEqual(result, {"status": "not_submitted", "reason": "invalid_token_limit"})
+            send.assert_not_called()
+
     def run_response(self, provider, response):
         with mock.patch.object(mod, "request_json", return_value=response):
             return mod.run_provider(provider, "test", "valid-model", "key", 1, 10)
@@ -20,6 +28,35 @@ class APITests(unittest.TestCase):
         result = self.run_response("claude", ({"id": "msg_1", "stop_reason": "max_tokens", "content": [{"type": "text", "text": "partial"}], "usage": {"input_tokens": 5, "output_tokens": 10, "unknown": "secret"}}, "req_1"))
         self.assertEqual((result["status"], result["output"], result["response_id"], result["request_id"]), ("truncated", "partial", "msg_1", "req_1"))
         self.assertEqual(result["usage"], {"input_tokens": 5, "output_tokens": 10})
+        self.assertNotIn("diagnostic", result)
+
+    def test_claude_max_tokens_without_visible_text_keeps_only_usage_and_metadata(self):
+        response = {"id": "msg_1", "stop_reason": "max_tokens",
+                    "content": [{"type": "thinking", "thinking": "private"},
+                                {"type": "text", "text": "  "}],
+                    "usage": {"output_tokens": 512,
+                              "output_tokens_details": {"thinking_tokens": 512, "private": 20}}}
+        with mock.patch.object(mod, "request_json", return_value=(response, "req_1")) as request:
+            result = mod.run_provider("claude", "task", "model", "fake-key", 5, 512)
+        request.assert_called_once()
+        self.assertEqual((result["status"], result["reason"]), ("truncated", "max_tokens"))
+        self.assertEqual(result["diagnostic"], "token_limit_reached_before_text")
+        self.assertEqual(result["retry"], "not_attempted")
+        self.assertEqual((result["request_id"], result["response_id"]), ("req_1", "msg_1"))
+        self.assertEqual(result["usage"], {"output_tokens": 512, "output_tokens_details": {"thinking_tokens": 512}})
+        self.assertNotIn("output", result)
+        self.assertNotIn("private", json.dumps(result))
+
+    def test_thinking_tokens_only_preserve_bounded_output_detail_integers(self):
+        for value in (True, -1, 1.5, 2**63, "private", {}, None):
+            with self.subTest(value=value):
+                self.assertIsNone(mod.sanitized_usage({"output_tokens_details": {"thinking_tokens": value}}))
+        self.assertIsNone(mod.sanitized_usage({"thinking_tokens": 2, "input_tokens_details": {"thinking_tokens": 1}}))
+        usage = {"output_tokens_details": {"thinking_tokens": 0, "text_tokens": 12}}
+        self.assertEqual(mod.sanitized_usage(usage), usage)
+        result = self.run_response("claude", {"stop_reason": "max_tokens", "content": []})
+        self.assertIsNone(result["usage"])
+        self.assertEqual(result["diagnostic"], "token_limit_reached_before_text")
 
     def test_claude_refusal_and_missing_status(self):
         result = self.run_response("claude", {"stop_reason": "refusal", "content": [{"type": "text", "text": "cannot"}]})
@@ -77,8 +114,24 @@ class APITests(unittest.TestCase):
             def readline(self, *args): raise AssertionError("stdin was read")
         with mock.patch.object(mod.sys, "stdin", NoRead("unused")), \
              mock.patch.object(mod, "request_json") as request, \
-             contextlib.redirect_stderr(io.StringIO()):
+             contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(mod.main([]), 2)
+        request.assert_not_called()
+        help_text = " ".join(err.getvalue().split())
+        self.assertIn("Claude output limit including thinking (1-16000, default 4096)", help_text)
+        self.assertIn("Grok visible output limit (1-16000, default 512)", help_text)
+        self.assertIn("may cost more", help_text)
+
+    def test_python_310_stops_before_task_credentials_and_network(self):
+        with mock.patch.object(mod.sys, "version_info", (3, 10, 19)), \
+             mock.patch.object(mod, "read_task") as read, mock.patch.object(mod, "ask_keys") as ask, \
+             mock.patch.object(mod, "request_json") as request, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(mod.main(["--confirm-paid", "--ask-keys"]), 2)
+            result = mod.run_provider("claude", "task", "model", "fake-key", 5, 512)
+        self.assertIn("Python 3.11", err.getvalue())
+        self.assertEqual(result, {"status": "not_submitted", "reason": "unsupported_python_version"})
+        read.assert_not_called()
+        ask.assert_not_called()
         request.assert_not_called()
 
     def test_too_long_task_never_reaches_network(self):
@@ -155,17 +208,47 @@ class APITests(unittest.TestCase):
         self.assertEqual(received, [expected, expected])
         self.assertTrue(all(x["status"] == "complete_unreviewed" for x in json.loads(output.getvalue())["providers"].values()))
 
+    def test_cli_default_shared_and_provider_token_limits_reach_request_payloads(self):
+        env = {"COLLAB_ANTHROPIC_KEY": "fake-a", "COLLAB_XAI_KEY": "fake-b",
+               "CLAUDE_MODEL": "mock-model", "GROK_MODEL": "mock-model"}
+        def fake_request(url, headers, payload, timeout):
+            if "anthropic" in url:
+                return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}]}
+            return {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]}
+        for flags, claude, grok in (([], 4096, 512),
+                                    (["--max-tokens", "1"], 1, 1),
+                                    (["--max-tokens", "1000"], 1000, 1000),
+                                    (["--max-tokens", "16000"], 16000, 16000),
+                                    (["--claude-max-tokens", "1"], 1, 512),
+                                    (["--claude-max-tokens", "16000"], 16000, 512),
+                                    (["--grok-max-tokens", "1"], 4096, 1),
+                                    (["--grok-max-tokens", "16000"], 4096, 16000),
+                                    (["--claude-max-tokens", "2000", "--grok-max-tokens", "300"], 2000, 300)):
+            with self.subTest(flags=flags), mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(mod.sys, "stdin", io.StringIO("example")), \
+                 mock.patch.object(mod, "request_json", side_effect=fake_request) as request, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mod.main(["--confirm-paid", "--stdin-utf8", *flags]), 0)
+                self.assertEqual(request.call_count, 2)
+                payloads = {call.args[0]: call.args[2] for call in request.call_args_list}
+                self.assertEqual(payloads["https://api.anthropic.com/v1/messages"]["max_tokens"], claude)
+                self.assertEqual(payloads["https://api.x.ai/v1/responses"]["max_output_tokens"], grok)
+
     def test_invalid_timeout_and_token_limits_never_read_or_submit(self):
         class NoRead(io.StringIO):
             def read(self, *args): raise AssertionError("stdin was read")
             def readline(self, *args): raise AssertionError("stdin was read")
-        for flag, value in (("--timeout", "0"), ("--timeout", "301"),
-                            ("--max-tokens", "0"), ("--max-tokens", "4097")):
-            with self.subTest(flag=flag, value=value), \
+        cases = [["--timeout", "0"], ["--timeout", "301"]]
+        for flag in ("--max-tokens", "--claude-max-tokens", "--grok-max-tokens"):
+            cases.extend([[flag, "0"], [flag, "16001"]])
+        cases.extend([["--max-tokens", "100", "--claude-max-tokens", "200"],
+                      ["--grok-max-tokens", "300", "--max-tokens", "400"]])
+        for flags in cases:
+            with self.subTest(flags=flags), \
                  mock.patch.object(mod.sys, "stdin", NoRead("unused")), \
                  mock.patch.object(mod, "request_json") as request, \
                  contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(mod.main(["--confirm-paid", flag, value]), 2)
+                self.assertEqual(mod.main(["--confirm-paid", *flags]), 2)
                 request.assert_not_called()
 
     def test_oversized_response_preserves_request_id_without_body(self):

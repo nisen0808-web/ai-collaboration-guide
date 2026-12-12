@@ -46,22 +46,27 @@
 | 需要什么 | 如何检查 |
 | --- | --- |
 | Windows 或 Linux | 目前在这两个平台做开发验证。macOS 尚无受支持的卡槽恢复流程，暂不建议安装为长期服务。 |
-| Python 3.10 或更高版本 | 先执行 `python --version`，确认有版本号输出。本项目的 Python 代码只用标准库。 |
+| [Python 3.11 或更高版本](https://devguide.python.org/versions/) | 先执行 `python --version`，确认有版本号输出。只用标准库，Python 3.10 已结束维护。 |
 | [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) | 用 `codex --version` 确认命令可用。安装器会调用它注册本机协作服务（MCP）。 |
-| [Claude Code](https://code.claude.com/docs/en/quickstart) 和 [Grok Build](https://docs.x.ai/build/overview) | 需要本人可用的两个账号和官方命令行客户端。Claude Code 需支持 `--permission-prompts`。 |
+| [Claude Code](https://code.claude.com/docs/en/quickstart) 和 [Grok Build](https://docs.grok.com/build/overview) | 需要本人可用的两个账号和官方命令行客户端。先用 `claude --version` 确认 Claude Code 至少为 **2.1.285**。 |
 
 Windows 上如果 `python` 没有输出或打开了应用商店，请用真实解释器的完整路径。在 PowerShell 中先试 `& "实际路径\python.exe" --version`，后面的 `python` 也换成同一个启动器。Linux 上可用 `python3`，同样先核对版本。
 
-将完整仓库放到能长期保留的目录。打开仓库根目录的终端，执行下面两行。此后安装和排查命令都在 `subscription` 目录运行。
+将完整仓库放到能长期保留的目录。打开仓库根目录的终端，执行下面的命令。此后安装和排查命令都在 `subscription` 目录运行。
 
 ```sh
 cd subscription
 python -B ai_team.py setup-check
+python -B ai_team.py check-claude
 ```
 
-检查 `python_supported` 以及 `clients_found` 下的 `codex`、`claude`、`grok` 是否都为 `true`。缺项时先补齐软件或指定正确路径。这个检查不登录、不派单，也不会确认规则已经加载。
+`setup-check` 只做本机初查。确认 `python_supported` 和 `clients_found` 下的 `codex`、`claude`、`grok` 都为 `true`。
+
+`check-claude` 在临时目录执行 `--version` 和 `--help`，`issue` 为 `null` 才通过。版本过旧、找不到客户端或启动参数有变化时，先看[排查说明](subscription/README.md#claude-启动检查)。两条检查都不登录、不发题，也不验证账号额度。
 
 ### 第三步：本人登录并选模型
+
+**先核对登录来源。** 常规 Claude Code 会依次优先考虑已启用的云平台凭据、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_API_KEY`、`apiKeyHelper`、`CLAUDE_CODE_OAUTH_TOKEN`、显式 `ANTHROPIC_PROFILE` 或联合身份凭据，之后才是 `/login` 的订阅登录。未显式指定的本地 `ant` 配置优先级更低。适配器限制子进程环境并在每次发题前核对订阅状态，托管设置仍可能影响实际计费。只在本机核对，别粘贴配置或凭据。详见 [Claude Code 认证顺序](https://code.claude.com/docs/en/authentication#authentication-precedence)。
 
 请自己打开一个不会把输入和输出回传到聊天的终端，在仓库的 `subscription` 目录逐条执行。完成一家再进行下一家。**验证码只在官方页面和对应客户端之间传递，不要发给 Codex。**
 
@@ -89,7 +94,7 @@ python ai_team.py install --grok-model "<Grok 模型 ID>"
 | 选项 | 用法 |
 | --- | --- |
 | `--claude-model`、`--grok-model` | Claude 可选模型名或别名。新安装必须指定 Grok 模型。 |
-| `--claude-effort`、`--grok-effort` | 两家均接受 `low`、`medium`、`high`、`xhigh`，Claude 还接受 `max`。具体模型可能只支持部分选项。 |
+| `--claude-effort`、`--grok-effort` | 默认均为 `medium`。Claude 可填 `low`、`medium`、`high`、`xhigh`、`max`。Grok 还可填 `none`、`minimal`。以账号和模型支持的档位为准，例如 [Grok 4.7](https://docs.grok.com/build/agents-window/models/grok-4-7) 只列 `low` 到 `xhigh` 四档。 |
 | `--timeout` | 默认 600 秒，可设 30–900 秒。达到等待阈值后，原任务仍可能在运行。 |
 | `--data-dir`、`--claude-profile`、`--grok-profile` | 选择私有数据目录或明确指定的客户端配置。不要复制登录文件。 |
 | `--claude-cli`、`--grok-cli`、`--codex-cli`、`--python-cli` | 找不到命令或默认解释器路径不稳定时，指定相应的可执行文件。 |
@@ -164,6 +169,8 @@ python ai_team.py install --grok-model "<Grok 模型 ID>"
 
 只想用脚本并行询问两家时，根目录的 [collaborate.py](collaborate.py) 提供独立示例。它需要两家 API 凭据，可能产生按量费用，没有美元硬上限。使用官方客户端协作时无需运行它。详见[密钥、输入、计费和输出示例](docs/API.md)。
 
+**旧脚本用户请留意费用变化。** Claude 的 API 默认输出上限由 512 提高到 **4096**，思考也占用这部分额度，可能产生更高费用。Grok 默认仍为 512 个可见输出 token，推理另计。可分别用 `--claude-max-tokens` 和 `--grok-max-tokens` 设置，或用 `--max-tokens 512` 保留两家原来的上限。这些选项仅影响 API 示例。
+
 ## 离线验证与许可
 
 在仓库根目录运行以下命令。它们不向供应商派单。
@@ -173,6 +180,6 @@ python subscription/run_offline_tests.py
 python -m unittest -v test_collaborate test_preflight test_api test_errors test_interrupt test_windows_keyboard_interrupt
 ```
 
-首页徽章反映离线测试。早期版本在 Windows 上分别完成过真实的 Claude 和 Grok 简短任务。新版双家批次流程目前有模拟测试覆盖，未完成真实账号下的全流程与审批次数验证。详见[验证记录](subscription/EVIDENCE.md)和 [Windows 键盘中断测试](docs/WINDOWS_KEYBOARD_TEST.md)。
+首页徽章反映离线测试。两套工作流都覆盖 Ubuntu 的 Python 3.11–3.15 和 Windows 的 3.11、3.12、3.15。早期版本在 Windows 上分别完成过真实的 Claude 和 Grok 简短任务。新版双家批次流程目前有模拟测试覆盖，未完成真实账号下的全流程与审批次数验证。详见[验证记录](subscription/EVIDENCE.md)和 [Windows 键盘中断测试](docs/WINDOWS_KEYBOARD_TEST.md)。
 
 代码按 [MIT 许可证](LICENSE) 发布。

@@ -174,6 +174,9 @@ class ConfirmedExitTests(unittest.TestCase):
             ({"status": "failed", "error": "provider_reported_error"}, "submission_uncertain", 1),
             ({"status": "failed", "error": "process_exit_unconfirmed", "local_exit_confirmed": True}, "submission_uncertain", 1),
             ({"status": "failed", "error": "preflight_error"}, "failed", 0),
+            ({"status": "failed", "error": "claude_version_unavailable"}, "failed", 0),
+            ({"status": "failed", "error": "claude_version_too_old"}, "failed", 0),
+            ({"status": "failed", "error": "claude_print_mode_unverified"}, "failed", 0),
             ({"status": "failed", "error": "preflight_error", "release_basis": "operator_confirmed"}, "submission_uncertain", 1),
         )
         for evidence, expected, slots in cases:
@@ -185,6 +188,7 @@ class ConfirmedExitTests(unittest.TestCase):
                     con.execute("DELETE FROM worker_claims")
                     con.execute("DELETE FROM jobs")
 
+    @patch.object(claude_adapter, "check_client", lambda *a: ("2.1.285", None))
     def test_successful_result_includes_local_exit_evidence(self):
         auth = subprocess.CompletedProcess([], 0, json.dumps({"loggedIn": True, "authMethod": "claude.ai",
                                                                "subscriptionType": "max"}), "")
@@ -201,6 +205,7 @@ class ConfirmedExitTests(unittest.TestCase):
         self.assertEqual(adapter.poll("job-1")["status"], "succeeded")
         self.assertTrue(adapter.poll("job-1")["local_exit_confirmed"])
 
+    @patch.object(claude_adapter, "check_client", lambda *a: ("2.1.285", None))
     def test_only_completed_cli_sets_exit_evidence(self):
         auth = subprocess.CompletedProcess([], 0, json.dumps({"loggedIn": True, "authMethod": "claude.ai",
                                                                "subscriptionType": "max"}), "")

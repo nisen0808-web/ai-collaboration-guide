@@ -15,8 +15,14 @@ import sys
 from urllib.parse import quote
 import uuid
 
-_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
-_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+if __package__:
+    from .model_rules import valid_effort, valid_model
+else:
+    from model_rules import valid_effort, valid_model
+
+# Exact requested IDs always match themselves. Only add directional aliases
+# confirmed in client records. Never infer an alias from a matching suffix.
+_OBSERVED_ALIASES = {"grok-4.7": ("grok-4.7-build",)}
 _MAX_BYTES = 1_000_000
 
 
@@ -53,7 +59,7 @@ def _usage_models(usage):
             raise ValueError("invalid usage")
         for key in ("modelId", "primaryModelId"):
             if key in obj:
-                if not isinstance(obj[key], str) or not _MODEL.fullmatch(obj[key]):
+                if not valid_model(obj[key]):
                     raise ValueError("invalid model")
                 models.append(obj[key])
         if "modelUsage" in obj:
@@ -61,7 +67,7 @@ def _usage_models(usage):
             if not isinstance(data, dict) or not data:
                 raise ValueError("invalid usage")
             for model, counters in data.items():
-                if not isinstance(model, str) or not _MODEL.fullmatch(model) or not isinstance(counters, dict):
+                if not valid_model(model) or not isinstance(counters, dict):
                     raise ValueError("invalid usage")
                 values = [counters[key] for key in ("inputTokens", "outputTokens", "totalTokens") if key in counters]
                 if any(type(value) is not int or value < 0 for value in values):
@@ -73,7 +79,7 @@ def _usage_models(usage):
         raise ValueError("invalid usage")
     if "modelsUsed" in signals:
         value = signals["modelsUsed"]
-        if not isinstance(value, list) or not value or not all(isinstance(x, str) and _MODEL.fullmatch(x) for x in value):
+        if not isinstance(value, list) or not value or not all(map(valid_model, value)):
             raise ValueError("invalid usage")
         models.extend(value)
     if not models or not used_record_present:
@@ -94,12 +100,11 @@ def _projection(summary_raw, usage_raw, session_id, work, expected_model, expect
     if isinstance(session_usage, dict) and "sessionId" in session_usage and session_usage["sessionId"] != session_id:
         raise ValueError("usage binding mismatch")
     observed, effort = summary.get("current_model_id"), summary.get("reasoning_effort")
-    if not isinstance(observed, str) or not _MODEL.fullmatch(observed) or effort not in _EFFORTS:
+    if not valid_model(observed) or not valid_effort(effort):
         raise ValueError("metadata unavailable")
-    allowed = {expected_model}
-    if expected_model == "grok-4.7":
-        allowed.add("grok-4.7-build")  # Only this previously observed exact alias.
-    model_matches = observed in allowed and all(item in allowed for item in _usage_models(usage))
+    allowed = {expected_model, *_OBSERVED_ALIASES.get(expected_model, ())}
+    used_models = _usage_models(usage)
+    model_matches = observed in allowed and all(item in allowed for item in used_models)
     effort_matches = effort == expected_effort
     out = _empty("matched" if model_matches and effort_matches else "mismatch")
     out.update(client_model_matches_requested=model_matches,
@@ -261,7 +266,7 @@ def collect(profile_dir, work_dir, session_id, expected_model, expected_effort,
         return out
     opened, handles, ce = [], None, None
     try:
-        if not isinstance(expected_model, str) or not _MODEL.fullmatch(expected_model) or expected_effort not in _EFFORTS:
+        if not valid_model(expected_model) or not valid_effort(expected_effort):
             return out
         profile, work, group = _inputs(profile_dir, work_dir, session_id)
         if os.name != "nt":

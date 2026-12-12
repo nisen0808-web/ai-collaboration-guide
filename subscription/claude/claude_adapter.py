@@ -21,6 +21,11 @@ _EVIDENCE_MODEL = re.compile(r"claude-[A-Za-z0-9][A-Za-z0-9._-]{0,89}\Z")
 _MODEL_SOURCE = "cli_result_model_usage"
 _TASK_ID = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
 _EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+MIN_CLAUDE_VERSION = (2, 1, 285)
+PRELAUNCH_ERRORS = frozenset({
+    "claude_version_unavailable", "claude_version_too_old", "claude_print_mode_unverified",
+    "subscription_login_unavailable", "preflight_error", "session_evidence_unavailable",
+})
 _NETWORK_ENV_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                       "http_proxy", "https_proxy", "all_proxy", "no_proxy",
                       "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR")
@@ -72,7 +77,8 @@ def child_environment(source: Mapping, profile_dir: str, work_dir: str) -> dict[
             env[name] = value
     env.update({"CLAUDE_CONFIG_DIR": profile, "HOME": work, "USERPROFILE": work,
                 "TEMP": work, "TMP": work, "DISABLE_AUTOUPDATER": "1",
-                "CLAUDE_CODE_MAX_RETRIES": "0", "CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES": "0"})
+                "CLAUDE_CODE_MAX_RETRIES": "0", "CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES": "0",
+                "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1"})
     # Keep the profile's own customizations out of a collaboration task:
     # documented safe mode skips CLAUDE.md, skills, plugins, hooks, MCP
     # servers and auto memory while login keeps working. The two narrower
@@ -82,6 +88,56 @@ def child_environment(source: Mapping, profile_dir: str, work_dir: str) -> dict[
     env.update({"CLAUDE_CODE_SAFE_MODE": "1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
                 "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"})
     return env
+
+
+def _print_options_compatible(help_text: str) -> bool:
+    """Detect advertised CLI changes only. Help cannot prove the billing route."""
+    # The normal help includes unrelated defaults and mentions of --bare in
+    # other options. Inspect only the wrapped print and bare option entries.
+    entries = re.split(r"(?m)^[ \t]{0,8}(?=-[A-Za-z],\s+--|--[A-Za-z])", help_text)
+    options = [" ".join(item.split()) for item in entries]
+    bare = [s for s in options if s.startswith("--bare ")]
+    prints = [s for s in options if re.match(r"-p,\s*--print ", s)]
+    prompts = [s for s in options if s.startswith("--permission-prompts ")]
+    if (len(bare) != 1 or len(prints) != 1 or
+            len(prompts) != 1 or any(re.match(r"(?:-[a-zA-Z],\s*)?--no-bare\b", s) for s in options)):
+        return False
+    choices = re.search(r"choices:\s*([^)]+)", prompts[0], re.I)
+    if not re.search(r"\bnone\b", choices[1] if choices else prompts[0]):
+        return False
+    # Treat ambiguous or changed defaults as incompatible until reviewed.
+    description = re.sub(r"default:\s*(?:false|off)\b", "", bare[0].lower())
+    print_help = prints[0].lower()
+    return (not re.search(r"default|(?<!\S)-p\b|--print\b|automatically enabled", description)
+            and "bare" not in print_help and "claude_code_simple" not in print_help)
+
+
+def check_client(cli_path: str, work_dir: str, env: dict[str, str]) -> tuple[str | None, str | None]:
+    """Return a numeric version and a fixed problem code. No prompt or login."""
+    def probe(option: str) -> str:
+        result = subprocess.run([cli_path, option], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                cwd=work_dir, env=env, timeout=10, shell=False,
+                                text=True, encoding="utf-8", errors="replace",
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    try:
+        match = re.fullmatch(r"v?([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})(?: \(Claude Code\))?",
+                             probe("--version"))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        match = None
+    if match is None:
+        return None, "claude_version_unavailable"
+    version = match[1]
+    if tuple(map(int, version.split("."))) < MIN_CLAUDE_VERSION:
+        return version, "claude_version_too_old"
+    try:
+        if "CLAUDE_CODE_SIMPLE" not in env and _print_options_compatible(probe("--help")):
+            return version, None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return version, "claude_print_mode_unverified"
 
 
 def _subscription_login(payload: object) -> bool:
@@ -304,8 +360,7 @@ class ClaudeAdapter:
         finally:
             with self._lock:
                 job = self._jobs[job_id]
-                known_prelaunch_failure = (job.get("status") == "failed" and job.get("error") in
-                                           {"subscription_login_unavailable", "preflight_error", "session_evidence_unavailable"})
+                known_prelaunch_failure = job.get("status") == "failed" and job.get("error") in PRELAUNCH_ERRORS
                 # Never free a slot merely because the local worker stopped:
                 # a child may still exist after a spawn or communicate error.
                 if known_prelaunch_failure or job.get("local_exit_confirmed") is True:
@@ -315,6 +370,10 @@ class ClaudeAdapter:
         try:
             self._update(job_id, status="running")
             env = child_environment(os.environ, self.profile_dir, self.work_dir)
+            _, issue = check_client(self.cli_path, self.work_dir, env)
+            if issue:
+                self._update(job_id, status="failed", error=issue)
+                return
             auth = subprocess.run([self.cli_path, "auth", "status"], stdin=subprocess.DEVNULL,
                                   capture_output=True, cwd=self.work_dir, env=env, timeout=20,
                                   shell=False, text=True, encoding="utf-8", errors="replace",

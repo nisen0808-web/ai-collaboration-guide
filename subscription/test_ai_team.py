@@ -684,7 +684,7 @@ class EntryPointTests(unittest.TestCase):
         self.assertEqual(ai_team.rejected_install_options(explicit), [])
 
     def test_install_rejects_unusable_options_before_any_marker_or_codex_call(self):
-        cases = (["--grok-effort", "max"], ["--claude-effort", "extreme"],
+        cases = (["--grok-effort", "extreme"], ["--claude-effort", "extreme"],
                  ["--grok-model", "bad model"], ["--claude-model", ""])
         for extra in cases:
             with self.subTest(option=extra[0]), tempfile.TemporaryDirectory() as tmp:
@@ -703,7 +703,7 @@ class EntryPointTests(unittest.TestCase):
         self.assertEqual(ai_team.rejected_install_options(args), [])
         args = ai_team.parser().parse_args(["install", "--grok-model", "grok-synthetic", "--claude-effort", "max", "--grok-effort", "xhigh"])
         self.assertEqual(ai_team.rejected_install_options(args), [])
-        args = ai_team.parser().parse_args(["install", "--grok-model", "grok-synthetic", "--grok-effort", "max", "--claude-model", "a b"])
+        args = ai_team.parser().parse_args(["install", "--grok-model", "grok-synthetic", "--grok-effort", "extreme", "--claude-model", "a b"])
         self.assertEqual(ai_team.rejected_install_options(args), ["--claude-model", "--grok-effort"])
 
     def test_unexpected_install_error_reports_installation_without_details(self):

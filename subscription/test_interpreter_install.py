@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -180,7 +181,7 @@ class InterpreterInstallTests(unittest.TestCase):
 
     def test_unavailable_or_unsupported_default_creates_nothing(self):
         for selected, version in (("", (3, 11)), (str(self.root / "missing.exe"), (3, 11)),
-                                  (sys.executable, (3, 9))):
+                                  (sys.executable, (3, 9)), (sys.executable, (3, 10, 19))):
             with self.subTest(selected=selected, version=version), \
                  patch.object(ai_team.sys, "executable", selected), \
                  patch.object(ai_team.sys, "version_info", version), \
@@ -188,6 +189,53 @@ class InterpreterInstallTests(unittest.TestCase):
                 self.assertEqual(self.install(), 1)
                 run.assert_not_called()
                 self.assert_no_installation()
+                self.assertIn("Python 3.11+", self.stderr.getvalue())
+
+    def test_unsupported_interpreter_does_not_start_clients(self):
+        with patch.object(sys, "version_info", (3, 10, 19)), redirect_stderr(self.stderr), \
+             patch.object(ai_team, "executable") as find, patch.object(ai_team, "build_adapters") as build:
+            for args in (["serve"], ["login", "claude"], ["check-claude"], ["models", "grok"]):
+                self.assertEqual(ai_team.main(args), 1)
+            find.assert_not_called()
+            build.assert_not_called()
+
+    def test_check_claude_uses_ephemeral_profile_and_reports_only_version_and_issue(self):
+        for issue in (None, "claude_print_mode_unverified"):
+            output = io.StringIO()
+            with patch.object(ai_team, "executable", return_value=str(self.root / "fake-cli")), \
+                 patch.object(ai_team.claude_rules, "check_client", return_value=("2.1.285", issue)) as check, \
+                 redirect_stdout(output):
+                code = ai_team.main(["check-claude", "--claude-profile", str(self.root / "private-profile")])
+            self.assertEqual(code, int(issue is not None))
+            self.assertEqual(json.loads(output.getvalue()), {
+                "version": "2.1.285", "minimum": "2.1.285", "issue": issue,
+                "login_checked": False, "provider_requests_sent": False})
+            _, work, env = check.call_args.args
+            self.assertEqual(env["CLAUDE_CONFIG_DIR"], work)
+            self.assertFalse(Path(work).exists())
+            self.assertNotIn("private-profile", work)
+
+    def test_client_check_missing_executable_does_not_read_login(self):
+        with patch.object(ai_team, "executable", return_value=None), \
+             patch.object(ai_team.claude_rules, "check_client") as check, redirect_stdout(self.stdout):
+            self.assertEqual(ai_team.main(["check-claude"]), 1)
+        check.assert_not_called()
+        self.assertEqual(json.loads(self.stdout.getvalue())["issue"], "cli_not_found")
+
+    def test_setup_default_and_explicit_probe_agree_on_minimum_python(self):
+        for version, supported in (((3, 10, 19), False), ((3, 11, 0), True)):
+            with self.subTest(version=version):
+                report = io.StringIO()
+                with patch.object(sys, "version_info", version), redirect_stdout(report):
+                    self.assertEqual(ai_team.main(["setup-check"]), 0)
+                    self.assertEqual(ai_team.installation_python(None) is not None, supported)
+                self.assertEqual(json.loads(report.getvalue())["python_supported"], supported)
+                # Exercise the actual isolated probe with a simulated interpreter version.
+                probe = f"import sys; sys.version_info = {version!r}; " + ai_team._PYTHON_PROBE
+                result = subprocess.run([sys.executable, "-I", "-S", "-c", probe],
+                                        capture_output=True, timeout=10, check=False)
+                self.assertEqual(result.returncode, 0 if supported else 1, result.stderr)
+                self.assertEqual(result.stdout, ai_team._PYTHON_PROBE_OUTPUT if supported else b"")
 
     @unittest.skipIf(os.name == "nt", "POSIX launcher links")
     def test_default_symlink_launcher_is_not_replaced_with_its_target(self):

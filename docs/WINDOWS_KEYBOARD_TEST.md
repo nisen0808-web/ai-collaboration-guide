@@ -4,7 +4,7 @@
 它使用合成工作线程，不登录客户端、不发送供应商请求、不使用真实密钥。
 它不验证订阅客户端的取消行为，也不能证明远端已停止或没有产生费用。
 
-需要 Windows 和 Python 3.10 或更新版本。在仓库根目录运行：
+需要 Windows 和 Python 3.11 或更新版本。在仓库根目录运行：
 
 ```powershell
 python -B tools/windows_keyboard_interrupt.py --scenario normal

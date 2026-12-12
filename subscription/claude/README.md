@@ -1,11 +1,19 @@
 # Claude Code text adapter: local development candidate
 
-This unpublished candidate launches the user's installed, unmodified official
+This candidate launches the user's installed, unmodified official
 Claude Code CLI only after explicit enablement and an official account-status
 check. Users sign in using the CLI itself and choose their own model and effort.
 The adapter does not ask for, read or supply API keys, and does not copy login
 credentials. It removes API environment variables from child processes; it does
 not modify existing shell settings or the original collaboration system.
+
+Claude Code 2.1.285 or later is required. Run `python -B ai_team.py check-claude`
+from the parent directory to check the selected executable without a prompt or login.
+Before sending a task, the worker checks the version, print-mode help and login.
+It excludes `CLAUDE_CODE_SIMPLE` and requests zero normal and non-streaming timeout
+retries with non-streaming fallback disabled. The help check can flag advertised
+changes to [bare mode](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode).
+It cannot detect silent changes in a future client. See the [error codes](../README.md#claude-启动检查).
 
 Account, subscription and billing settings remain under the user's control.
 Login status does not prove the eventual billing route or rule out extra usage

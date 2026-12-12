@@ -44,6 +44,7 @@ POLL_ERRORS = frozenset({
     "login_required", "provider_busy", "provider_error", "adapter_error", "timed_out",
     "cancelled", "process_exit_unconfirmed", "invalid_model", "result_unavailable",
     "subscription_unavailable", "unknown_job", "subscription_login_unavailable",
+    "claude_version_unavailable", "claude_version_too_old", "claude_print_mode_unverified",
     "preflight_error", "provider_process_failed", "invalid_provider_response",
     "provider_reported_error", "provider_slow", "provider_result_unavailable",
     "inspection_unavailable", "unexpected_or_unknown_extensions", "process_still_running",
@@ -132,7 +133,7 @@ def _grok_client_quality_projection(quality: dict, *, complete_success: bool) ->
     withheld_mismatch = status == "mismatch" and model_match is False and model is None
     if (status not in ("matched", "mismatch") or type(model_match) is not bool or
             type(effort_match) is not bool or not (safe_model or withheld_mismatch) or
-            effort not in ("low", "medium", "high", "xhigh")):
+            effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max")):
         return safe
     # A valid-looking model string still must not contain a recognized token
     # format. Raw session data, paths and diagnostics are never projected.

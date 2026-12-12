@@ -5,13 +5,13 @@
 
 让主控 AI 先处理任务，再分别邀请使用者自己的 Claude 和 Grok 协作，并检查各自结果。每个人使用自己的官方客户端和账号；程序不要求使用者生成或向主控提供 API 密钥。
 
-**当前是开发候选，跨平台及异常恢复尚未完成验收，请勿当成正式发布版使用。** 当前客户端运行代码分别用官方客户端完成过 Claude 和 Grok 简短真实任务，结果正确；样本、代码版本和证据边界见[验证记录](EVIDENCE.md)。其他测试包括模拟客户端，不能把模拟通过当成真实连接成功，也不能将单次任务结果推广到所有环境。
+**当前是开发候选。** 早期版本在 Windows 上完成过两家的简短真实任务。当前版本的测试范围和限制见[验证记录](EVIDENCE.md)。离线测试不能证明真实账号可用，跨平台与异常恢复也未完整验收。
 
 ## 使用方式（待真实验收）
 
-准备 Python 3.10 或更新版本、Codex，以及官方 Claude Code 和 Grok Build 命令行客户端。由使用者自行完成各客户端的账号登录，不向聊天发送密码、验证码、令牌或 API 密钥。
+准备 Python 3.11 或更新版本、Codex，以及官方 Claude Code 2.1.285 或更新版本及 Grok Build 命令行客户端。由使用者自行完成各客户端的账号登录，不向聊天发送密码、验证码、令牌或 API 密钥。
 
-Windows 请先运行 `python --version`，确认明确输出 Python 3.10 或更新版本；没有输出时，改用真实解释器的完整路径。在 `subscription` 目录中，PowerShell 写法为 `& "实际路径\python.exe" ai_team.py --help`，看到帮助文字后再继续。以下 `python ...` 均可作同样替换；详见[Python 入口自检](../README.md#第二步准备环境)。
+Windows 请先运行 `python --version`，确认明确输出 Python 3.11 或更新版本；没有输出时，改用真实解释器的完整路径。在 `subscription` 目录中，PowerShell 写法为 `& "实际路径\python.exe" ai_team.py --help`，看到帮助文字后再继续。以下 `python ...` 均可作同样替换；详见[Python 入口自检](../README.md#第二步准备环境)。
 
 当前以 Windows 和 Linux 为开发验证平台。**macOS 尚无受支持的卡槽恢复路径**：不确定任务占满并发位后，本工具不能释放；因此暂不推荐在 macOS 安装持久协作服务，不要通过删除账本来绕过。
 
@@ -19,7 +19,7 @@ Windows 请先运行 `python --version`，确认明确输出 Python 3.10 或更�
 
 > 请阅读本仓库的 README，检查我的系统是否安装 Claude Code 和 Grok Build，指导我分别使用官方登录流程，随后按文档将本仓库的 MCP 服务接入 Codex。保留我现有的其他服务和任务；不要读取、索取或复制我的密钥、验证码与登录令牌。完成后用一个简单问题检验两家的实际结果，并分别报告未完成项。
 
-先在终端进入仓库内的 `subscription` 目录，再运行：
+先在终端进入仓库内的 `subscription` 目录。运行 `python -B ai_team.py setup-check` 检查软件是否存在，再运行 `python -B ai_team.py check-claude` 检查版本与启动选项。确认 `issue` 为 `null` 后，由本人在终端登录。
 
 ```text
 python ai_team.py login claude
@@ -48,7 +48,7 @@ python /absolute/path/to/ai_team.py serve
 
 模型和思考强度可通过 `--claude-model`、`--grok-model`、`--claude-effort` 和 `--grok-effort` 调整；默认值只是通用起点，实际可用性以各自账号与客户端为准。两家服务的用量、订阅和可能产生的费用由使用者自己的账号管理。
 
-安装前请用官方客户端列出当前账号可用模型；新安装必须在 `install` 命令中通过 `--grok-model` 显式选择其中一个。已安装连接及其他命令的默认行为不变。[官方设置示例](https://docs.x.ai/build/settings)使用 `grok-build` 作为默认名称，但一次只读检查的模型列表没有列出这个名称；这不能证明它无效，也不能证明其他账号可用相同模型。模型出现在列表中不等于已通过真实任务测试。
+安装前请用官方客户端列出当前账号可用模型；新安装必须在 `install` 命令中通过 `--grok-model` 显式选择其中一个。已安装连接及其他命令的默认行为不变。[官方设置示例](https://docs.grok.com/build/settings)使用 `grok-build` 作为默认名称，但一次只读检查的模型列表没有列出这个名称；这不能证明它无效，也不能证明其他账号可用相同模型。模型出现在列表中不等于已通过真实任务测试。
 
 官方客户端的默认配置和本工具的专用配置可能不同；直接运行 `grok models` 可能使用其他配置，不能证明本工具使用的账号或模型可用；用 `python ai_team.py models grok` 则按本工具的专用配置和隔离环境查询（自定义过数据目录、profile 或客户端路径时带上相同参数）。配置引导中的[模型选择步骤](CODEX_SETUP.md#3-选择模型并接入-codex)说明如何避免混用；将下面的 `可用模型名` 替换为使用者选择的名称后安装：
 
@@ -60,7 +60,29 @@ python ai_team.py install --grok-model 可用模型名
 
 本工具启动 Claude 客户端时会设置官方的安全模式环境变量，请求不加载所选配置中的 CLAUDE.md、技能、插件、钩子、MCP 服务和自动记忆；官方文档表示认证仍可正常使用。Windows 专用测试配置曾在设置这些变量后完成一次真实简短任务，见[验证记录](EVIDENCE.md)。这不是对实际加载内容的证明：旧版客户端可能忽略该变量，组织托管策略仍然生效。[环境变量说明](https://code.claude.com/docs/en/env-vars)
 
-Claude Code 需支持 `--permission-prompts`（官方说明为 2.1.259 或更新版本）；使用前请先检查版本。官方还提示未来可能调整 `-p` 的默认启动模式，届时需重新验证已登录账号的兼容性。本机已核对 Grok 1.0.52 的实际帮助中包含本工具使用的命令参数，不代表其他版本已验证。[Claude CLI 参考](https://code.claude.com/docs/en/cli-reference) · [Claude 程序化运行](https://code.claude.com/docs/en/headless) · [Grok CLI 参考](https://docs.x.ai/build/cli/reference)
+### Claude 启动检查
+
+`python -B ai_team.py check-claude` 只在临时目录运行 `claude --version` 和 `claude --help`。指定路径时加 `--claude-cli "客户端完整路径"`。每次 Claude 新任务也会在提交正文前用选定的客户端和隔离环境重做检查，再执行 `auth status`。失败会释放本次本地占位，Grok 可继续。旧请求不会自动补发。
+
+| `issue` 或任务错误码 | 如何处理 |
+| --- | --- |
+| `cli_not_found` | 检查安装和路径，必要时指定 `--claude-cli`。 |
+| `claude_version_unavailable` | 版本查询失败或输出不符合预期。只在本机核对 `claude --version`。 |
+| `claude_version_too_old` | 更新至 2.1.285 或更高，再重做兼容性检查。 |
+| `claude_print_mode_unverified` | 帮助读取失败、关键选项缺失或提示默认模式可能变化。核对 `--help` 和[官方说明](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode)，确认适配器兼容后再使用。 |
+| `subscription_login_unavailable` | 任务启动前未确认订阅登录，核对专用配置及[认证顺序](https://code.claude.com/docs/en/authentication#authentication-precedence)。 |
+
+`--permission-prompts` 只解决权限提示。最低版本取决于 `CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES=0`，从 2.1.285 起生效。适配器还设置 `CLAUDE_CODE_MAX_RETRIES=0` 和 `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1`，限制常规重试并禁止流式失败后改用非流式请求。以上设置不能证明每笔费用。见[环境变量说明](https://code.claude.com/docs/en/env-vars)。
+
+`--bare` 不使用订阅登录，官方已预告未来可能将其设为 `-p` 的默认模式。适配器不传 `--bare`，也不继承 `CLAUDE_CODE_SIMPLE`。检查会拦截帮助中可识别的变化。客户端未在帮助中披露的行为、托管策略或实际账单仍需另行核实。
+
+### Grok 模型和思考强度
+
+[官方 CLI 指南](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md)列出的通用档位为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。安装器校验拼写，适配器按原值传参。具体选项取决于客户端、模型与账号。[Grok 4.7](https://docs.grok.com/build/agents-window/models/grok-4-7) 只列 `low`、`medium`、`high` 和 `xhigh`。
+
+核验时比对请求、会话摘要与用量记录中的模型 ID，并检查实际记录的强度。仅保留[历史样本](EVIDENCE.md)支持的单向别名 `grok-4.7` → `grok-4.7-build`。其他模型要求完整 ID 相同，不按后缀猜测。字段缺失时不算通过。客户端记录匹配不能独立证明服务端思考强度。
+
+### 任务执行与恢复
 
 服务向主控暴露任务提交、状态和结果查询接口。主控负责理解任务、独立执行、向两家分工、核实结果并向用户说明不可用或未完成的部分。一家较慢或不可用时，另一家仍应能继续。提交是否成功无法确认时不自动重投。慢任务达到等待阈值后标记为未确认，后台可继续等待原进程并回收结果；服务重启后可以按原任务查询，但进程被系统终止或结果丢失时无法保证恢复。
 
@@ -179,4 +201,4 @@ Windows 使用者可明确选择 `--claude-session-evidence`，让新任务尝�
 
 ## 开发验证
 
-运行 `python run_offline_tests.py` 可执行当前本机模拟测试；该命令不会向供应商提交任务。公开发布前还需完成真实官方客户端连接、不同操作系统、任务中断恢复、隐私清理和供应商独立审查。客户端版本与可用订阅可能变化，请参照 [Claude Code](https://code.claude.com/docs/en/overview) 和 [Grok Build](https://docs.x.ai/build/overview) 官方说明。
+运行 `python run_offline_tests.py` 可执行当前本机模拟测试；该命令不会向供应商提交任务。公开发布前还需完成真实官方客户端连接、不同操作系统、任务中断恢复、隐私清理和供应商独立审查。客户端版本与可用订阅可能变化，请参照 [Claude Code](https://code.claude.com/docs/en/overview) 和 [Grok Build](https://docs.grok.com/build/overview) 官方说明。

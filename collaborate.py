@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small, opt-in, API-billed Claude/Grok pair. Python >= 3.10; no dependencies.
+"""Small, opt-in, API-billed Claude/Grok pair. Python >= 3.11; no dependencies.
 
 Set COLLAB_ANTHROPIC_KEY, COLLAB_XAI_KEY, CLAUDE_MODEL and GROK_MODEL privately.
 Alternatively pass --ask-keys to enter both keys in an interactive terminal.
@@ -19,9 +19,12 @@ import urllib.request
 import warnings
 from pathlib import Path
 
+MIN_PYTHON = (3, 11)
 MAX_TASK_CHARS = 20000
 MAX_RESPONSE_BYTES = 2097152
 MAX_ERROR_BYTES = 16384
+DEFAULT_MAX_TOKENS = {"claude": 4096, "grok": 512}
+MAX_OUTPUT_TOKENS = 16_000
 MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
@@ -62,6 +65,8 @@ def sanitized_usage(value):
         if isinstance(details, dict):
             filtered = {field: details[field] for field in ("cached_tokens", "reasoning_tokens", "text_tokens", "audio_tokens", "image_tokens")
                         if valid_number(details.get(field))}
+            if key == "output_tokens_details" and valid_number(details.get("thinking_tokens")):
+                filtered["thinking_tokens"] = details["thinking_tokens"]
             if filtered:
                 result[key] = filtered
     return result or None
@@ -175,7 +180,7 @@ def build_request(provider, prompt, model, key, max_tokens):
     common = {"Content-Type": "application/json"}
     if provider == "claude":
         return ("https://api.anthropic.com/v1/messages",
-                {**common, "x-api-key": key, "anthropic-version": "2023-06-01"},
+                {**common, "x-api-key": key, "anthropic-version": "2026-10-21"},
                 {"model": model, "max_tokens": max_tokens,
                  "messages": [{"role": "user", "content": prompt}]})
     if provider == "grok":
@@ -243,6 +248,9 @@ def classify_response(provider, data):
         result["reason"] = "missing_status"
     if texts or refusal_texts:
         result["output"] = "\n".join(texts + refusal_texts)
+    elif provider == "claude" and stop == "max_tokens":
+        # Missing visible text alone does not establish how many tokens went to thinking.
+        result.update(diagnostic="token_limit_reached_before_text", retry="not_attempted")
     if status in ("truncated", "refused", "incomplete"):
         result["reason"] = safe_identifier(stop) or "unknown"
         if provider == "grok" and safe_identifier(reason):
@@ -284,8 +292,12 @@ def safe_http_error_type(error, provider):
 
 
 def run_provider(provider, prompt, model, key, timeout, max_tokens):
+    if sys.version_info < MIN_PYTHON:
+        return {"status": "not_submitted", "reason": "unsupported_python_version"}
     if provider not in ("claude", "grok"):
         return {"status": "not_submitted", "reason": "invalid_provider"}
+    if type(max_tokens) is not int or not 1 <= max_tokens <= MAX_OUTPUT_TOKENS:
+        return {"status": "not_submitted", "reason": "invalid_token_limit"}
     if not key or not model:
         return {"status": "not_submitted", "reason": "missing_credential_or_model"}
     if not isinstance(model, str) or not MODEL.fullmatch(model):
@@ -337,20 +349,40 @@ def _wait_for_workers(workers):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Independent Claude and Grok API calls; may incur charges.")
+    parser = argparse.ArgumentParser(description="Independent Claude and Grok API calls may incur charges. "
+                                                 "Requires Python 3.11 or later.")
     parser.add_argument("--confirm-paid", action="store_true", help="Confirm sending the task to both paid API services")
     parser.add_argument("--ask-keys", action="store_true", help="Read keys with hidden input from an interactive terminal")
     parser.add_argument("--task-file", help="Read the task from a UTF-8 file")
     parser.add_argument("--stdin-utf8", action="store_true", help="On Windows, assert that piped input is UTF-8 and was not converted by the shell")
     parser.add_argument("--allow-suspect-question-marks", action="store_true", help="Allow intentional consecutive question marks in a Windows pipe after verifying its original text")
-    parser.add_argument("--timeout", type=int, default=60, help="Per-socket network timeout in seconds (1–300)")
-    parser.add_argument("--max-tokens", type=int, default=512, help="Maximum output tokens per service (1–4096)")
+    parser.add_argument("--timeout", type=int, default=60, help="Per-socket network timeout in seconds (1-300)")
+    parser.add_argument("--max-tokens", type=int, metavar="N",
+                        help=f"Set both limits to N (1-{MAX_OUTPUT_TOKENS}). Cannot be combined with provider-specific limits.")
+    parser.add_argument("--claude-max-tokens", type=int, metavar="N",
+                        help=f"Claude output limit including thinking (1-{MAX_OUTPUT_TOKENS}, default {DEFAULT_MAX_TOKENS['claude']}). "
+                             "This higher default may cost more than the previous 512.")
+    parser.add_argument("--grok-max-tokens", type=int, metavar="N",
+                        help=f"Grok visible output limit (1-{MAX_OUTPUT_TOKENS}, default {DEFAULT_MAX_TOKENS['grok']}). "
+                             "Reasoning may cost extra.")
     args = parser.parse_args(argv)
+    if sys.version_info < MIN_PYTHON:
+        print("Python 3.11 or later is required. No requests sent.", file=sys.stderr)
+        return 2
     if not args.confirm_paid:
         parser.print_help(sys.stderr)
         print("No requests sent. Read the README and add --confirm-paid when ready.", file=sys.stderr)
         return 2
-    if not 1 <= args.timeout <= 300 or not 1 <= args.max_tokens <= 4096:
+    limits = {"claude": args.claude_max_tokens, "grok": args.grok_max_tokens}
+    if args.max_tokens is not None:
+        if any(limit is not None for limit in limits.values()):
+            print("Cannot combine --max-tokens with provider-specific limits. No requests sent.", file=sys.stderr)
+            return 2
+        limits = dict.fromkeys(limits, args.max_tokens)
+    for name, limit in limits.items():
+        if limit is None:
+            limits[name] = DEFAULT_MAX_TOKENS[name]
+    if not 1 <= args.timeout <= 300 or not all(1 <= limit <= MAX_OUTPUT_TOKENS for limit in limits.values()):
         print("Invalid timeout or token limit; no requests sent.", file=sys.stderr)
         return 2
     try:
@@ -411,7 +443,7 @@ def main(argv=None):
 
     def run_and_record(name, model, key):
         try:
-            value = run_provider(name, task, model, key, args.timeout, args.max_tokens)
+            value = run_provider(name, task, model, key, args.timeout, limits[name])
         except BaseException:
             # No traceback or exception text: it may contain credentials.
             value = {"status": "submission_uncertain", "reason": "worker_error", "retry": "not_attempted"}

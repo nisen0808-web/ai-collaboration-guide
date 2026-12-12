@@ -209,6 +209,16 @@ using System.Text.RegularExpressions;
 class SyntheticCli {
     static int Main(string[] args) {
         Console.OutputEncoding = new UTF8Encoding(false);
+        if (args.Length == 1 && args[0] == "--version") {
+            Console.Write("2.1.285 (Claude Code)");
+            return 0;
+        }
+        if (args.Length == 1 && args[0] == "--help") {
+            Console.WriteLine("--bare Minimal mode");
+            Console.WriteLine("-p, --print Print response");
+            Console.WriteLine("--permission-prompts <target> choices: host, none");
+            return 0;
+        }
         if (args.Length == 2 && args[0] == "auth" && args[1] == "status") {
             Console.Write("{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\"}");
             return 0;
