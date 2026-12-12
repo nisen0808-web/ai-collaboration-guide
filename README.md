@@ -1,160 +1,178 @@
-# AI 多模型协作：最小参考实现
+# Codex + Claude + Grok 本机协作
 
-## 把链接交给 Codex 配置
+[![客户端离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml)
+[![API 示例离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml)
 
-如果希望在自己的电脑上使用 Claude Code 和 Grok Build 官方客户端，
-将仓库链接发给自己的 Codex，并告诉它：
+把任务交给你电脑上的 Codex。它负责执行和核验，也能把两份独立的文字任务分别交给 Claude 和 Grok，收回回答、核对分歧，再给你一份结论。
 
-> 请阅读 `subscription/CODEX_SETUP.md`，按步骤协助我登录自己的官方
-> 客户端、接入 Codex，并在我选择的范围内设置后续协作规则。保留我现有
-> 的配置和任务，不要索取密码、验证码或密钥。最后分别测试两家，并报告
-> 哪些环节实际成功、哪些仍未验证。
+例如，改完一段代码后，Codex 可以在本地跑测试，让 Claude 检查边界条件，让 Grok 独立找反例。本工具只分发任务文字。两家能审查你允许分享的代码和测试输出，实际运行和验证仍由 Codex 负责。
 
-也可以直接查看 [首次配置指南](subscription/CODEX_SETUP.md) 和
-[通用协作规则模板](subscription/CODEX_GLOBAL_RULES.md)。粘贴链接不会
-自动完成安装和登录；该客户端方案仍是开发候选。配置完成后，新的本机
-Codex 任务可以按所选规则尝试协作，但是否调用仍取决于所加载指令、
-连接、账号权限和本次任务。其他设备和已有聊天不会因此自动改变。
+**推荐从官方客户端登录开始。** 使用你自己的 Claude Code 和 Grok Build，无需为本工具生成 API 密钥。三家账号的额度相互独立，实际费用以各家账单为准。客户端方案仍在开发验证中，支持情况见[验证记录](subscription/EVIDENCE.md)。
 
-## 官方客户端登录协作（开发候选）
+## 直接交给你的 Codex
 
-两个任务互不依赖时，Codex 可以一次分别派给 Claude 和 Grok，随后只读查看进度，核对实际回答后合并验收和结项。详见[双家协作流程](subscription/README.md#双家协作流程)。这能减少分步操作，具体审批次数仍由使用的客户端决定。
-
-如果希望让 Codex 通过各自的官方客户端协调 Claude 和 Grok，请看 [客户端协作候选](subscription/README.md)。这一部分仍在开发：Claude 和 Grok 的简短真实任务各得到过正确结果，具体测试版本与限制见候选文档。Windows 用户可选择让工具核对 Claude 官方客户端的本机会话记录；这些记录不等于对服务端实际思考强度的独立证明。跨平台和异常恢复未完全验证。下面的 API 示例独立保留。
-
-[![离线测试](../../actions/workflows/ci.yml/badge.svg?branch=main&event=push)](../../actions/workflows/ci.yml)
-
-徽章显示主分支最近一次推送的 API 示例离线测试状态；它不覆盖客户端协作候选，也不代表真实 API 连接已经验证。
-
-Windows 键盘中断可按 [独立窗口测试说明](docs/WINDOWS_KEYBOARD_TEST.md) 验证。
-测试使用合成工作线程，不读取真实密钥、不调用供应商；自动测试不等于本人按键验证。
-
-把一个问题分别交给 Claude 和 Grok，再由你或主控 AI 对照、核验结果。程序只依赖 Python 标准库；任何具备终端执行能力的 AI 都可以帮助使用。
-
-这份示例适合**会使用终端、愿意自行开通 API 的人**。它不是插件或一键安装包，也不会合并不同公司的订阅或额度。普通网页聊天不能仅凭仓库链接自动调用本机程序。
+把下面整段复制到能访问本机终端的 Codex。你只需按提示完成官方登录、选择模型和规则范围，并决定是否发送测试题。已经装过的用户请先看[升级与停用](#升级与停用)。
 
 ```text
-使用者 → 主控 AI（自己分析、负责核验）
-                    ↓ 相同问题，各自独立
-               Claude API       xAI API
-                    ↓              ↓
-                各自结果 → 主控对照与交付
+请在这台电脑上帮我配置 Codex、Claude 和 Grok 协作。
+仓库 https://github.com/nisen0808-web/ai-collaboration-guide
+
+先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
+先检查已有协作服务、在途任务和规则。如已有服务，先核对版本，不要重复注册。
+将完整源码放在我同意长期保留的目录，不要覆盖正在使用的版本。
+缺少软件时，请从官方渠道指导我安装。
+请指导我在自己的终端登录，别向我索要密钥、验证码或登录截图，不要切换到付费 API。
+让我选择模型、思考强度，以及只在当前项目使用，还是在本机后续项目和聊天中默认协作。
+保留原设置。经我确认后配置连接、合并规则，再在新聊天里用一道不含私人信息的小题各测一次。
+告诉我两家各自返回了什么、哪些证据可核对、哪些没完成。遇到超时或提交不明不要重发。
 ```
 
-## 第一步：费用与隐私
+**给收到链接的 Codex**　先读[仓库指引](AGENTS.md)和[首次配置指南](subscription/CODEX_SETUP.md)。用户只发了链接、没说明用途时，先确认是否要安装。链接本身不会改变电脑设置。
 
-示例使用 **Anthropic API 和 xAI API，可能产生按量费用**。已有的 Claude、Grok、ChatGPT 订阅不保证包含 API；请在各自账户确认模型、计费及额度。此示例不会复用订阅登录，也没有美元硬预算。
+[首次配置](#首次配置) · [验证是否跑通](#验证是否跑通) · [日常用法](#日常用法) · [常见问题](#常见问题) · [可选的 API 示例](docs/API.md)
 
-**密钥不要发送到聊天，也不要交给 AI、提交仓库或录入截图。** 有终端权限的 AI 可能读取同一进程、环境变量或同账户可访问的数据。把变量改名只避免特定计费冲突，**不是隔离**。如果不希望主控 AI 接触密钥，请本人在可信、独立的终端手动运行本程序，审查输出后再把需要的内容交给 AI；同一操作系统用户或管理员仍可能拥有访问能力，高安全要求需使用实际隔离环境。
+## 首次配置
 
-程序使用专用名称 `COLLAB_ANTHROPIC_KEY` 和 `COLLAB_XAI_KEY`，不读取 `ANTHROPIC_API_KEY` 或 `XAI_API_KEY`。这避免本示例使用标准变量名触发 Claude Code 的认证优先级；但如果环境里本来已设置 `ANTHROPIC_API_KEY`，Claude Code 仍可能走 API 计费。请在启动 Claude Code 前自行确认其环境和 `/status`；不要在已设置标准 API 密钥的终端误启动订阅版 Claude Code。[官方说明](https://code.claude.com/docs/en/authentication)
+下面的步骤也可以手动完成。Codex 已经做过的部分不用重复。
 
-发送任务即向所选供应商传输内容，请先确认有权分享。程序给 xAI Responses 请求传递 `store:false`，以关闭后续检索存储；这**不等于服务端零保留**。xAI 文档说明默认请求和响应仍可能为审计保存 30 天；零数据保留取决于单独条件与配置。[文本生成](https://docs.x.ai/developers/model-capabilities/text/generate-text) · [安全 FAQ](https://docs.x.ai/developers/faq/security)
+### 第一步：检查已有服务
 
-## 第二步：准备环境
+让 Codex 在本机检查 `codex mcp list`、服务启动命令、在途任务和生效的 `AGENTS.md` 或 `AGENTS.override.md`。无需把完整配置贴到聊天。
 
-需要 Python 3.10 或更新版本、网络、两家 API 的本人凭据，以及各自账号支持的模型 ID。无需安装额外 Python 包：
+安装器只按名称识别 `ai_team` 和 `ai_team_` 开头的服务。其他名字的旧协作服务可能仍在接单。先决定保留、停用还是替换，确保同一任务只有一个派单入口。旧任务运行期间不要停服务、覆盖源码或改用另一本账本。
 
-Windows 上先运行 `python --version`，确认有明确的 Python 3.10 或更新版本输出。没有输出、打开商店或命令不存在时，改用已安装的真实解释器完整路径；`py` 也不一定存在。例如在 PowerShell 运行 `& "C:\path\to\python.exe" --version`（替换为自己的实际路径）。确认版本后，后面的 `python ...` 命令统一换成 `& "实际路径\python.exe" ...`。Codex 自带解释器也可作为候选，但位置依安装而异，须先确认文件存在并实际输出版本号。
+### 第二步：准备环境
 
-- [Anthropic API](https://platform.claude.com/docs/en/api/overview) · [定价](https://platform.claude.com/docs/en/about-claude/pricing)
-- [xAI 快速开始](https://docs.x.ai/developers/quickstart) · [模型](https://docs.x.ai/developers/models) · [定价](https://docs.x.ai/developers/pricing)
+| 需要什么 | 如何检查 |
+| --- | --- |
+| Windows 或 Linux | 目前在这两个平台做开发验证。macOS 尚无受支持的卡槽恢复流程，暂不建议安装为长期服务。 |
+| Python 3.10 或更高版本 | 先执行 `python --version`，确认有版本号输出。本项目的 Python 代码只用标准库。 |
+| [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) | 用 `codex --version` 确认命令可用。安装器会调用它注册本机协作服务（MCP）。 |
+| [Claude Code](https://code.claude.com/docs/en/quickstart) 和 [Grok Build](https://docs.x.ai/build/overview) | 需要本人可用的两个账号和官方命令行客户端。Claude Code 需支持 `--permission-prompts`。 |
 
-下载仓库，在其目录打开**本人控制的可信终端**。选择下面一种密钥方式，模型 ID 从各厂商官方列表和自己的账户确认。不要把真实密钥放进命令历史或交给主控 AI。
+Windows 上如果 `python` 没有输出或打开了应用商店，请用真实解释器的完整路径。在 PowerShell 中先试 `& "实际路径\python.exe" --version`，后面的 `python` 也换成同一个启动器。Linux 上可用 `python3`，同样先核对版本。
 
-### 方式 A：本人交互输入（优先）
-
-程序通过隐藏输入读取密钥，只在当前进程内使用，不持久化；无可用交互终端时会停止。模型名不是秘密，可设置在本终端中。
-
-Windows PowerShell：
-
-```powershell
-$env:CLAUDE_MODEL = '<自己账户支持的模型 ID>'
-$env:GROK_MODEL = '<自己账户支持的模型 ID>'
-python collaborate.py --ask-keys --confirm-paid
-```
-
-macOS / Linux（Bash）：
-
-```bash
-export CLAUDE_MODEL='<自己账户支持的模型 ID>'
-export GROK_MODEL='<自己账户支持的模型 ID>'
-python3 collaborate.py --ask-keys --confirm-paid
-```
-
-程序会提示输入任务和密钥。请使用上面实际验证过的 Python 入口，在提示时输入简短、无敏感信息的问题。
-
-### 方式 B：专用会话变量
-
-如需由脚本使用环境变量，使用 `COLLAB_ANTHROPIC_KEY`、`COLLAB_XAI_KEY`、`CLAUDE_MODEL` 和 `GROK_MODEL`，由本人在可信终端或受保护的密钥管理器设置；不要将密钥直接写入命令或 shell 历史。**同一进程及其子进程能读取这些变量**，所以若 AI 同样拥有终端访问权限，不能向使用者保证它无法读取密钥。
-
-### 输入任务：交互输入或 UTF-8 文件
-
-交互方式运行时，在提示后输入一行任务。较长的任务也可以先由本人用文本编辑器保存为 UTF-8 文件，然后指定该文件：
+将完整仓库放到能长期保留的目录。打开仓库根目录的终端，执行下面两行。此后安装和排查命令都在 `subscription` 目录运行。
 
 ```sh
-python collaborate.py --task-file task.txt --ask-keys --confirm-paid
+cd subscription
+python -B ai_team.py setup-check
 ```
 
-`task.txt` 只是示例文件名；请勿将私密任务文件提交到公开仓库。程序严格按 UTF-8 读取，支持 UTF-8 BOM。任务最多 20,000 个字符；空任务、不能按 UTF-8 解码或超出上限时不发送请求。
+检查 `python_supported` 以及 `clients_found` 下的 `codex`、`claude`、`grok` 是否都为 `true`。缺项时先补齐软件或指定正确路径。这个检查不登录、不派单，也不会确认规则已经加载。
 
-Windows PowerShell 的管道可能在程序收到内容之前改变编码，PowerShell 5.1 尤其可能把中文替换成问号；一旦替换，程序无法恢复原文。Windows 下默认拒绝管道输入，优先使用交互输入或 `--task-file`。`--stdin-utf8` 仅供能独立确认整个管道已正确传递 UTF-8 原文的使用者显式声明；它不会检查或修复上游已经发生的替换。其他系统的管道也必须确保上游编码正确。 Windows 管道里若出现连续 `??`，程序会在读取密钥和发送前停止，因为这可能是上游替换导致的；如果原文本确实含连续问号，已核对原文后可额外指定 `--allow-suspect-question-marks`。这一启发式会误报，也会漏掉其他乱码，不能证明输入正确。
+### 第三步：本人登录并选模型
 
-`--confirm-paid` 用于防止误触，**不是授权机制**：有命令执行能力的程序仍可自行添加该参数。只有在使用者已明确选择 API 及同意费用后，主控 AI 才能调用。发送前会同时检查两家的模型名及凭据格式；任一方本地配置缺失或格式无效时，两家均不发送。如果某一家的密钥带有另一家的常见前缀（`sk-ant-` 或 `xai-`），程序视为填反，两家均不发送，避免把一家的密钥交给另一家；不带这两种前缀的密钥不受此检查影响。本地格式检查无法证明模型可用、密钥有效或账户有额度。
-
-## 第三步：结果、超时与核验
-
-每家最多发一次请求，无自动重试。默认 `--max-tokens 512`，可指定 `1–4096`；默认 `--timeout 60` 秒，可指定 `1–300`，例如 `--timeout 180`。这是网络操作超时而非整个任务的硬截止，也不是流式输出。慢响应有可能已计费而未收到结果；HTTP 408、5xx（包括 504）和网络中断都不能证明服务端没有执行，程序会标记 `submission_uncertain`，不要盲目重投。两家并行请求，正常等待结束后一次性输出。收到一次 Ctrl+C 时程序会尽力输出当时已记录的结果，未完成的请求标记为 `submission_uncertain`，退出码为 130；这不代表远端任务已取消或不会计费。进程被强制关闭、重复中断或结果在快照之后到达时仍可能丢失；作为库调用时，未完成的后台线程可能继续运行至网络操作结束或超时。
-
-`--max-tokens` 是请求中的输出 token 参数，**不是美元预算或总费用上限**。xAI 的推理 token 可能不计入可见输出限制，但仍可能计费；较低的输出限制也可能截断答案。实际计费以各自官方账单和账户为准。[xAI 文本模型建议](https://docs.x.ai/developers/model-capabilities/text/best-practices) · [xAI 用量与费用](https://docs.x.ai/developers/cost-tracking)
-
-Claude 请求使用 Messages API，版本头 `anthropic-version: 2023-06-01`；xAI 使用 Responses API。每家可能返回的状态包括：
-
-- `complete_unreviewed`：收到完整文本，尚须主控核验。
-- `truncated`：识别到输出被截断，保留供应商已返回的文本和可用编号，但不能当成完整答案。
-- `refused`：供应商拒绝，可能包含返回的说明；`incomplete`：其他尚未完成或不确定的响应。
-- `invalid_response`：响应格式无效或不能解释；`not_submitted`：本地预检未通过，未发出请求。
-- `failed`：供应商返回明确的失败响应；`submission_uncertain`：是否执行或计费无法确定。
-
-HTTP 400 响应仅在错误体符合大小限制且包含已知类型时报告 `error_type`，不会输出错误正文。错误类型可能对应多个原因，不能据此断定是模型、参数还是账户限制。
-
-可用时，输出会包含响应正文中的 `response_id`、HTTP 头中的 `request_id` 和供应商实际返回且符合格式检查的 `usage` 字段；缺失的数据不会被当成零。`cost_in_usd_ticks` 是 xAI 返回的原始单位，100 亿 ticks 等于 1 美元；不是所有响应都会提供，也不是最终账单。返回的模型名可用于核对，思考强度无法确认则标记 `not_verified`。[Claude 停止原因](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)
-
-程序使用 ASCII 兼容的 JSON 输出，解析后可还原中文，避免旧版 Windows 输出编码无法表示的字符导致打印失败。对已知完整密钥的遮盖不能识别所有变形或部分片段；分享任何输出之前，请自行检查其中是否包含密钥、任务原文或其他敏感内容。
-
-**示例输出**：运行 `python demo_offline.py` 可用假凭据和模拟网络复现，不调用真实供应商，也不是实测账单或真实作业记录。示例模拟一家成功、一家失败，因此进程退出码为 1：
-
-```json
-{
-  "providers": {
-    "claude": {"status": "complete_unreviewed", "output": "17 * 23 = 391", "effort": "not_verified"},
-    "grok": {"status": "submission_uncertain", "reason": "transport_error", "retry": "not_attempted"}
-  }
-}
-```
-
-为便于阅读，此处只展示关键字段；完整 JSON 含程序实际返回的其他字段。第二家没有得到可核验结果，不能称为双家验证。
-
-主控 AI 可使用这个核验指令：
-
-> 请先独立完成原问题，再分别检查两份结果及其依据。逐条标注“三方一致”“有分歧”或“无法验证”，核对可查的原始来源与计算，解释分歧，并给出自己的结论与仍未解决的缺口。不得把模型自报或模拟结果当作真实来源。
-
-## 不计费的离线测试
+请自己打开一个不会把输入和输出回传到聊天的终端，在仓库的 `subscription` 目录逐条执行。完成一家再进行下一家。**验证码只在官方页面和对应客户端之间传递，不要发给 Codex。**
 
 ```sh
-python -m unittest -v test_collaborate test_preflight test_api test_errors
+python ai_team.py login claude
+python ai_team.py login grok
+python ai_team.py models grok
 ```
 
-测试使用模拟响应、假密钥和本机回环地址（用于测试重定向），不请求真实供应商。通过表示覆盖的本机逻辑通过；账号、模型权限、真实网络、真实输出和计费仍需使用者授权后实测。仓库的 GitHub Actions 配置会在支持的 Python 版本上运行相同的离线测试；以 Actions 的实际运行结果为准。
+默认使用独立配置，日常客户端已经登录也可能需要再验证一次。最后一条命令尝试用相同配置查询 Grok 模型，不发送任务。这条命令还没有真实客户端的验证记录。若查询失败，请用官方客户端核对当前账号可选的模型。Claude 的模型也由你根据账号选择。
 
-## 必须做到与进阶
+### 第四步：注册连接并设置使用范围
 
-**必须：** 只发送必要资料；不分享凭据；独立输入；不自动重试提交不明或失败的请求；如实报告缺失结果、输出截断和不可验证的信息。实际模型能力、权限、额度和费用以本人账户及官方记录为准。
+首次安装前，将下面引号内的占位文字（包括尖括号）换成账号实际支持的 Grok 模型名。示例使用默认路径，Claude 默认别名为 `sonnet`，两家的默认思考强度均为 `medium`。
 
-**进阶：** 可在 API 示例基础上自行增加 MCP、任务持久化或其他模型；这些不属于 API 示例。仓库另有独立的[客户端协作候选](subscription/README.md)。Codex 仍可作为**客户端**连接外部 MCP 服务。旧的 `codex mcp-server` 则已被移除；迁移路径是 Codex app server，它不是 MCP 的直接替代，并且官方称其目前为实验性方案。[Codex MCP 客户端](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) · [移除与迁移说明](https://learn.chatgpt.com/docs/mcp-server)
+```sh
+python ai_team.py install --grok-model "<Grok 模型 ID>"
+```
 
-Claude Code 和 Grok Build 均有官方非交互客户端，但账号权益、自动化与第三方产品条款需分别核验；本节的 API 示例不使用订阅 CLI，另见客户端协作候选。[Claude Code 条款](https://code.claude.com/docs/en/legal-and-compliance) · [Grok Build](https://docs.x.ai/build/overview)
+<details>
+<summary>想自选模型、思考强度、等待时间或配置目录？</summary>
 
-## 删除与许可
+在上面同一条安装命令中追加所需选项。不要为调整参数重复运行安装命令。
 
-关闭本终端可清除仅在会话中设置的变量；删除仓库文件即可移除本程序。已发送至供应商的数据按各自政策处理。代码采用 [MIT License](LICENSE)。
+| 选项 | 用法 |
+| --- | --- |
+| `--claude-model`、`--grok-model` | Claude 可选模型名或别名。新安装必须指定 Grok 模型。 |
+| `--claude-effort`、`--grok-effort` | 两家均接受 `low`、`medium`、`high`、`xhigh`，Claude 还接受 `max`。具体模型可能只支持部分选项。 |
+| `--timeout` | 默认 600 秒，可设 30–900 秒。达到等待阈值后，原任务仍可能在运行。 |
+| `--data-dir`、`--claude-profile`、`--grok-profile` | 选择私有数据目录或明确指定的客户端配置。不要复制登录文件。 |
+| `--claude-cli`、`--grok-cli`、`--codex-cli`、`--python-cli` | 找不到命令或默认解释器路径不稳定时，指定相应的可执行文件。 |
+
+使用自定义路径时，从登录、查询到安装和排查，相关参数都应指向同一组绝对路径。登录终端与 Codex 应使用同一个系统账号。详见[配置参数与安装保护](subscription/CODEX_SETUP.md#3-选择模型并接入-codex)。
+
+</details>
+
+安装完成后，按 Codex 提示加载名称以 `ai_team_` 开头的连接。**注册连接和设置默认协作是两步。** `install` 不会自动改写你的指令文件。让 Codex 根据你的选择合并[通用规则模板](subscription/CODEX_GLOBAL_RULES.md)，保留已有内容。
+
+- 若**只在当前项目使用**，把规则合并到该项目实际生效的指令文件中。
+- 若要在**本机后续项目和聊天中默认协作**，先检查 Codex 用户目录中的 `AGENTS.override.md` 和 `AGENTS.md`，再合并到生效的文件。项目规则仍可能改变行为。[Codex 指令加载顺序](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
+
+## 验证是否跑通
+
+在选定范围内开一个新的本机 Codex 聊天。若配置时已经测过，请直接查看那次结果。以下是真实测试，会使用两个账号的额度。
+
+> 请先检查协作工具和登录状态，再自己计算，并让 Claude 和 Grok 分别独立算出 13、21、8、5 的中位数。每家只发一次，不提供参考答案。分别取回原回答，核对后告诉我三方结果、能验证的模型信息和未完成项。
+
+排序后是 5、8、13、21，中位数为 **10.5**。还要看 Codex 能否提供以下记录。
+
+1. 新聊天能列出**协作工具**，并能查看两家的配置状态。
+2. Claude 和 Grok **各有一条原任务记录和一份完整回答**。只返回一家，就说明另一家缺席的原因。仅显示已登录、排队或运行中都不算完成。
+3. Codex 能分别说明**模型和思考强度的证据**。客户端记录匹配不代表服务端独立认证，缺少证据时标为未验证。见[结果与隐私](subscription/README.md#结果与隐私)。
+
+## 日常用法
+
+设置完成后，在聊天里直接说要做什么，无需手写工具调用。
+
+| 场景 | 可以这样交代 Codex |
+| --- | --- |
+| 代码复核 | “先跑项目测试。把允许分享的改动分别给 Claude 查边界条件、给 Grok 找反例。你复现问题后再改。” |
+| 核对计算 | “你和另外两家独立计算这组数，列出分歧，检查分母和单位，最后给出可复算的步骤。” |
+| 有先后顺序 | “先让 Claude 根据这段材料列出假设，你核对后再让 Grok 检查假设是否成立。” |
+| 只查进度 | “查看刚才那批任务，告诉我哪家已完成，只查原记录，不重新发送。” |
+
+### 新版如何减少重复操作
+
+本仓库的 MCP 服务从 0.2.0 版起，能用一次调用给两家分别派单，也能用一次调用记录两家的验收决定并结项。**审批次数由客户端决定**，无法保证点一次“始终允许”就覆盖所有工具或新聊天。
+
+| 工具 | 主控何时用 |
+| --- | --- |
+| `collab_status` | 检查两家配置、可用状态和本机占用。 |
+| `collab_submit_pair` | 两项任务独立且都获准分享时，用一个批次标识派单。每家只接收自己的任务，每份最多 100,000 个 UTF-8 字节。 |
+| `collab_submit` | 只需要一家，或第二项依赖第一项的结果时，分别提交。 |
+| `collab_snapshot`、`collab_check` | 前者只读批次快照，后者查看单个请求的已存状态。两者都可能滞后。 |
+| `collab_result` | 按供应商和子请求标识取回原任务的最新结果，不重新派单。 |
+| `collab_review_and_finish` | 两项任务都有明确的最终状态，且核对后至少采纳一份回答时，凭最新回执合并记录两项决定。原失败状态仍保留。 |
+
+在同一本账本中，重复提交同一标识和相同内容只返回已有记录。提交情况不明时，只查原批次，不要换标识重投，也不要拆成单家补发。参数示例和回执用法见[双家协作流程](subscription/README.md#双家协作流程)。
+
+## 常见问题
+
+| 现象 | 怎么处理 |
+| --- | --- |
+| 新聊天没调用两家 | 先看新聊天是否加载了连接和规则，再检查项目覆盖文件。普通网页聊天、手机或其他电脑不会仅靠仓库链接获得本机权限。 |
+| 一家卡住、限流或登录失败 | 继续完成能做的部分，保留另一家的结果，标出缺席方。`submission_uncertain` 表示仍无法确认，不代表请求没发出去。 |
+| 持续显示 `provider_busy` | 在 `subscription` 运行 `python ai_team.py reconcile claude` 或 `python ai_team.py reconcile grok` 查看本地占位。按[恢复说明](subscription/README.md#释放卡住的并发位)核对，不要删账本或强行释放。 |
+| Grok 因技能或扩展停下 | 先看 `inspection_reason`。仅在确认配置独占并获得授权后处理相关技能，不改日常共享配置。 |
+| 安装提示已经尝试过 | 先核对已有服务、原安装结果和标记。标记只说明尝试过安装，不要自动删除或反复执行 `install`。 |
+
+## 升级与停用
+
+- **升级前**，先在独立目录检查新版。等在途任务安全结束，备份现有配置，核对服务指向的代码、模型参数、数据目录与规则，再更新原连接并重载。保留原账本，避免两套服务同时派单。
+- **停用前**，等在途任务结束。只移除自己选择添加的协作规则，再在 Codex 中停用对应的 MCP 连接。保留其他服务和指令。注册仍指向源码目录时不要直接删除目录。[Codex MCP 管理](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
+
+## 隐私与本机记录
+
+只发送必要且获准分享的内容。不要把密码、密钥、验证码、完整聊天记录、客户端配置或账本上传到仓库。主账本不保存任务和回答正文，但供应商适配器和官方客户端可能在本机留存这些内容。Windows 下的 Claude 会话核验为可选项，启用前请看[记录范围与清理限制](subscription/README.md#结果与隐私)。
+
+## 可选的 API 示例
+
+只想用脚本并行询问两家时，根目录的 [collaborate.py](collaborate.py) 提供独立示例。它需要两家 API 凭据，可能产生按量费用，没有美元硬上限。使用官方客户端协作时无需运行它。详见[密钥、输入、计费和输出示例](docs/API.md)。
+
+## 离线验证与许可
+
+在仓库根目录运行以下命令。它们不向供应商派单。
+
+```sh
+python subscription/run_offline_tests.py
+python -m unittest -v test_collaborate test_preflight test_api test_errors test_interrupt test_windows_keyboard_interrupt
+```
+
+首页徽章反映离线测试。早期版本在 Windows 上分别完成过真实的 Claude 和 Grok 简短任务。新版双家批次流程目前有模拟测试覆盖，未完成真实账号下的全流程与审批次数验证。详见[验证记录](subscription/EVIDENCE.md)和 [Windows 键盘中断测试](docs/WINDOWS_KEYBOARD_TEST.md)。
+
+代码按 [MIT 许可证](LICENSE) 发布。
