@@ -550,6 +550,12 @@ class LegacyRecoveryTests(unittest.TestCase):
             self.assertNotEqual(new["job_id"], job_id)
             spawn.assert_called_once()
 
+    def test_abbreviations_do_not_attest_a_restart(self):
+        with mock.patch.object(lr, "release") as release, redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            lr.main(["release", "ledger", "ticket", "--attest-same", "--attest-dispatchers",
+                     "--attest-full", "--attest-cli", "--attest-new"])
+        release.assert_not_called()
+
     def test_release_error_reports_unconfirmed_without_retry(self):
         error_output = io.StringIO()
         argv = ["release", "ledger", "ticket", "--attest-same-machine-local",

@@ -153,7 +153,9 @@ class LedgerTests(unittest.TestCase):
             # Only the built-in adapter's versioned, task-bound evidence can
             # reconcile the original receipt after local storage recovers.
             self.assertEqual(adapter.status()["local_available_slots"], 1)
-            self.assertEqual(coordinator.result("grok", "request-key")["status"], "not_submitted")
+            recovered = coordinator.result("grok", "request-key")
+            self.assertEqual(recovered["status"], "not_submitted")
+            self.assertEqual(recovered["reason"], "state_write_failed")
             self.assertEqual(coordinator.get("request-key")["reason"], "state_write_failed")
             self.assertEqual(coordinator.get("request-key")["job_id"], result["job_id"])
         finally:
@@ -415,6 +417,51 @@ Coordinator(sys.argv[1], {"grok": blocked}).submit("grok", "task", "key")
         c = Coordinator(self.db, {"claude": lambda **kw: {}})
         self.assertFalse(c.status()["providers"]["claude"]["ready"])
         self.assertEqual(c.status()["providers"]["claude"]["verification"], "not_verified")
+
+    def test_status_probe_start_failure_does_not_leak_slot_or_skip_peer(self):
+        adapters = {"claude": Mock(), "grok": Mock()}
+        for provider in adapters.values():
+            provider.status.return_value = {"ready": True}
+        c = Coordinator(self.db, adapters)
+        original = threading.Thread
+        def start_probe(**kwargs):
+            if not rejected.is_set():
+                rejected.set()
+                raise RuntimeError("synthetic-private")
+            return original(**kwargs)
+        rejected = threading.Event()
+        with patch("coordinator.threading.Thread", side_effect=start_probe):
+            providers = c.status()["providers"]
+        self.assertIsNone(providers["claude"]["ready"])
+        self.assertTrue(providers["grok"]["ready"])
+        self.assertNotIn("synthetic-private", repr(providers))
+        self.assertTrue(c.status()["providers"]["claude"]["ready"])
+
+    def test_failed_or_partial_claude_answer_cannot_verify_quality_or_expose_keys(self):
+        evidence = {"model_usage_matches_requested": True, "recorded_model": "claude-example",
+                    "evidence_source": "cli_result_model_usage", "client_evidence_status": "matched",
+                    "client_model_matches_requested": True, "client_effort_matches_requested": True,
+                    "session_cleanup": "deletion_requested"}
+        adapter = Mock()
+        adapter.submit.return_value = {"status": "queued", "job_id": "synthetic"}
+        core = Coordinator(self.db, {"claude": adapter})
+        for index, change in enumerate(({"status": "failed"}, {"truncated": True},
+                                        {"error": "worker_identity_unconfirmed"}, {"output": "   "},
+                                        {"local_exit_confirmed": False})):
+            key = str(index)
+            adapter.poll.return_value = {"status": "succeeded", "output": "text",
+                                         "quality_verification": evidence, **change}
+            core.submit("claude", "work", key)
+            result = core.result("claude", key)
+            quality = result["quality_verification"]
+            self.assertNotEqual(quality.get("client_evidence_status"), "matched")
+            self.assertIsNone(quality["model_usage_matches_requested"])
+            self.assertNotIn("recorded_model", quality)
+        private = "x" + "ai-" + "abcdef" * 5
+        adapter.poll.return_value = {"status": "succeeded", "output": "text",
+                                     "quality_verification": {**evidence, "recorded_model": "claude-" + private}}
+        core.submit("claude", "work", "extra")
+        self.assertNotIn(private, repr(core.result("claude", "extra")))
 
     def test_status_preserves_unconfigured_adapter_without_claiming_login(self):
         class Disabled:
@@ -940,6 +987,8 @@ Coordinator(sys.argv[1], {"grok": blocked}).submit("grok", "task", "key")
         recovered = restarted.result("claude", "key")
         self.assertEqual(recovered["job_id"], "original-worker")
         self.assertEqual(recovered["output"], "original result")
+        self.assertIsNone(recovered["reason"])
+        self.assertIsNone(restarted.get("key")["reason"])
         self.assertEqual(adapter.polled, "original-worker")
         self.assertEqual(adapter.submits, 1)
         self.assertEqual(restarted.get("key")["job_id"], "original-worker")
@@ -981,7 +1030,8 @@ Coordinator(sys.argv[1], {"grok": blocked}).submit("grok", "task", "key")
             def poll(self, job_id): return {"status": "succeeded", "output": "done"}
         adapter = Adapter()
         c = Coordinator(self.db, {"grok": adapter})
-        thread = threading.Thread(target=lambda: c.submit("grok", "task", "key"))
+        receipts = []
+        thread = threading.Thread(target=lambda: receipts.append(c.submit("grok", "task", "key")))
         thread.start()
         try:
             self.assertTrue(entered.wait(3))
@@ -992,6 +1042,7 @@ Coordinator(sys.argv[1], {"grok": blocked}).submit("grok", "task", "key")
         self.assertFalse(thread.is_alive())
         self.assertEqual(c.get("key")["status"], "succeeded")
         self.assertEqual(c.get("key")["job_id"], "worker-1")
+        self.assertEqual(receipts, [{**c.get("key"), "replayed": False}])
         self.assertEqual(adapter.submits, 1)
 
     def test_existing_job_reported_as_not_submitted_is_reconciled_conservatively(self):

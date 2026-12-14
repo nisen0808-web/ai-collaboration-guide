@@ -654,6 +654,8 @@ class DurableTests(unittest.TestCase):
                    "model": "claude-synthetic", "effort": "medium", "timeout_seconds": 900}
         cases = (
             ("true", {"local_exit_confirmed": True}, True),
+            ("partial", {"local_exit_confirmed": True, "truncated": True}, True),
+            ("refusal", {"local_exit_confirmed": True, "content_status": "refused"}, True),
             ("false", {"local_exit_confirmed": False}, None),
             ("number", {"local_exit_confirmed": 1}, None),
             ("string", {"local_exit_confirmed": "synthetic-private"}, None),
@@ -681,7 +683,11 @@ class DurableTests(unittest.TestCase):
                     self.assertNotIn("local_exit_confirmed", projected)
                     self.assertNotIn("output", projected)
                 else:
-                    self.assertEqual(projected["status"], "succeeded")
+                    from readonly_ledger import ReadOnlyClaudeLedger
+                    for projection in (projected, ReadOnlyClaudeLedger(self.state).poll(job)):
+                        self.assertEqual(projection["status"], evidence.get("content_status", "succeeded"))
+                        self.assertEqual(projection.get("truncated"), evidence.get("truncated"))
+                        self.assertEqual(projection["output"], "safe")
                     saved = json.loads((self.state / (job + ".result.json")).read_text(encoding="utf-8"))
                     self.assertIs(saved["local_exit_confirmed"], expected)
                     self.assertIs(projected["local_exit_confirmed"], expected)

@@ -11,7 +11,8 @@ EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def valid_model(model: object) -> bool:
-    return isinstance(model, str) and bool(_MODEL.fullmatch(model))
+    return (isinstance(model, str) and bool(_MODEL.fullmatch(model))
+            and not model.lower().startswith(("sk-ant-", "xai-")))
 
 
 def valid_effort(effort: object) -> bool:

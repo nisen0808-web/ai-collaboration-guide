@@ -469,6 +469,10 @@ class DurableClaudeAdapter:
                 safe = {"status": "succeeded", "output": result["output"],
                         "model_verification": "unverified",
                         "effort_verification": "unverified", "quality_verification": quality}
+                if result.get("truncated") is True:
+                    safe["truncated"] = True
+                if result.get("content_status") in ("incomplete", "refused"):
+                    safe["status"] = result["content_status"]
                 local_exit = _stored_local_exit(result, error)
                 if local_exit is not None:
                     safe["local_exit_confirmed"] = local_exit
@@ -590,6 +594,10 @@ def _run_worker(state_dir: str, job_id: str) -> None:
                 try:
                     saved = {"output": result["output"],
                              "quality_verification": _stored_model_quality(result.get("quality_verification"), message["model"])}
+                    if result.get("truncated") is True:
+                        saved["truncated"] = True
+                    if result.get("content_status") in ("incomplete", "refused"):
+                        saved["content_status"] = result["content_status"]
                     local_exit = _stored_local_exit(result)
                     if local_exit is not None:
                         saved["local_exit_confirmed"] = local_exit

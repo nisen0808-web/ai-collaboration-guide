@@ -1,3 +1,4 @@
+import io
 import json
 import queue
 import subprocess
@@ -7,11 +8,60 @@ import threading
 import unittest
 from pathlib import Path
 
+from unittest.mock import Mock, patch
+
 from coordinator import Coordinator
-from mcp_stdio import handle, serve
+from mcp_stdio import MAX_LINE_BYTES, handle, serve
 
 
 class MCPTests(unittest.TestCase):
+    def test_bad_frames_do_not_dispatch_or_break_next_request(self):
+        core = Mock()
+        submit = (b'{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"collab_submit",'
+                  b'"arguments":{"provider":"claude","task":"one","request_key":"test"}}}\n')
+        ping = b'{"jsonrpc":"2.0","method":"ping","id":7}\n'
+        bad = [
+            submit.replace(b'"one"', b'"one","task":"two"'),
+            submit.replace(b'"one"', b'"\xff"'),
+            submit.replace(b'"one"', b'NaN'),
+            b'[' * 4000 + b']' * 4000 + b'\n',
+            b' ' * (MAX_LINE_BYTES + 1) + submit,
+        ]
+        for line in bad:
+            with self.subTest(length=len(line)):
+                out = io.StringIO()
+                serve(core, io.BytesIO(line + ping), out)
+                first, second = [json.loads(x) for x in out.getvalue().splitlines()]
+                self.assertIn("error", first)
+                self.assertEqual(second, {"jsonrpc": "2.0", "id": 7, "result": {}})
+                self.assertFalse(core.mock_calls)
+
+    def test_invalid_id_cannot_start_work_or_be_reflected(self):
+        core = Mock()
+        for ident in (None, False, 1.5, ["private"], {"a": "private"}):
+            response = handle(core, {"jsonrpc": "2.0", "method": "tools/call", "id": ident,
+                                     "params": {"name": "collab_submit", "arguments": {
+                                         "provider": "grok", "task": "test", "request_key": "k"}}})
+            self.assertEqual(response["error"]["code"], -32600)
+            self.assertIsNone(response["id"])
+        self.assertFalse(core.mock_calls)
+
+    def test_failed_thread_creation_releases_control_capacity(self):
+        core = Mock()
+        core.status.return_value = {"providers": {}}
+        msg = {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "collab_status"}}
+        def messages():
+            with patch("mcp_stdio.threading.Thread", side_effect=RuntimeError("private")):
+                yield json.dumps(dict(msg, id=1))
+            yield json.dumps(dict(msg, id=2))
+        out = io.StringIO()
+        serve(core, messages(), out, control_workers=1)
+        self.assertNotIn("private", out.getvalue())
+        first, second = map(json.loads, out.getvalue().splitlines())
+        self.assertEqual(first["error"]["code"], -32000)
+        self.assertFalse(second["result"]["isError"])
+        core.status.assert_called_once()
+
     def test_in_process_tool_calls_and_notifications(self):
         with tempfile.TemporaryDirectory() as tmp:
             core = Coordinator(Path(tmp) / "ledger.db")

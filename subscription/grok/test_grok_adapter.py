@@ -89,6 +89,36 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(self.instance.submit("different", "task-1")["reason"], "task_id_conflict")
             self.assertEqual(len(seen), 2)
 
+    def test_ambiguous_inspection_never_launches_or_prints_report(self):
+        report = b'{"skills":["private"],' + json.dumps(self.report).encode()[1:]
+        with mock.patch.object(subject.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=report)), \
+             mock.patch.object(subject.subprocess, "Popen") as launch:
+            job = self.instance.submit("example", "duplicate")
+            self.available(2)
+            result = self.instance.poll(job["job_id"])
+        launch.assert_not_called()
+        self.assertEqual(result["error"], "inspection_unavailable")
+        self.assertFalse(result["submitted"])
+        self.assertNotIn("private", repr(result))
+
+    def test_prompt_file_preserves_original_utf8_bytes_including_crlf(self):
+        task = "first\r\nsecond\n中文"
+        prompts = []
+        def read_prompt(argv, **kwargs):
+            prompts.append(Path(argv[argv.index("--prompt-file") + 1]).read_bytes())
+            return FakeChild(argv, **kwargs)
+        with mock.patch.object(subject.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(self.report).encode())), \
+             mock.patch.object(subject.subprocess, "Popen", side_effect=read_prompt):
+            self.instance.submit(task, "line-breaks")
+            self.available(2)
+        self.assertEqual(prompts, [task.encode("utf-8")])
+
+    def test_thread_construction_failure_releases_local_slot(self):
+        with mock.patch.object(subject.threading, "Thread", side_effect=RuntimeError("private")):
+            receipt = self.instance.submit("example", "not-started")
+        self.assertEqual(receipt["status"], "not_submitted")
+        self.assertEqual(self.instance.status()["local_available_slots"], 2)
+
     def test_cli_receives_each_new_canonical_effort_unchanged(self):
         for effort in ("none", "minimal", "max"):
             with self.subTest(effort=effort), \

@@ -296,7 +296,7 @@ def main(argv=None):
     before.add_argument("ledger")
     before.add_argument("job_id")
     before.add_argument("ticket")
-    after = sub.add_parser("release", help="Release one slot after an operator-attested restart")
+    after = sub.add_parser("release", allow_abbrev=False, help="Release one slot after an operator-attested restart")
     after.add_argument("ledger")
     after.add_argument("ticket")
     after.add_argument("--attest-same-machine-local", action="store_true")

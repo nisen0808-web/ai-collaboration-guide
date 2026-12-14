@@ -11,6 +11,27 @@ import collaborate as m
 
 
 class PreflightChecks(unittest.TestCase):
+    def test_paid_confirmation_cannot_be_abbreviated(self):
+        with mock.patch.object(m, "read_task") as read, mock.patch.object(m, "request_json") as send, \
+             mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as raised:
+            m.main(["--confirm"])
+        self.assertEqual(raised.exception.code, 2)
+        read.assert_not_called()
+        send.assert_not_called()
+
+    def test_credential_pasted_in_model_or_reused_blocks_both_requests(self):
+        env = {"CLAUDE_MODEL": "model-a", "GROK_MODEL": "model-b",
+               "COLLAB_ANTHROPIC_KEY": "synthetic-private-a", "COLLAB_XAI_KEY": "synthetic-private-b"}
+        for bad in ({"CLAUDE_MODEL": "synthetic-private-b"},
+                    {"GROK_MODEL": "prefix-synthetic-private-a"},
+                    {"CLAUDE_MODEL": "xai-synthetic-private"},
+                    {"GROK_MODEL": "sk-ant-synthetic-private"},
+                    {"COLLAB_XAI_KEY": "synthetic-private-a"}):
+            with self.subTest(field=next(iter(bad))):
+                code, out, err, count = self.run_case({**env, **bad}, "task", ["--confirm-paid", "--stdin-utf8"])
+                self.assertEqual((code, count), (2, 0))
+                self.assertNotIn("synthetic-private", out + err)
+
     def run_case(self, env, data, args):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "stdin", io.StringIO(data)), \

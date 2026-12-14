@@ -25,6 +25,10 @@ class InputError(ValueError):
 # Shared limit for newly submitted Claude and Grok tasks. Existing requests
 # created under the former character-based limit remain replayable.
 MAX_TASK_UTF8_BYTES = 100_000
+_TOKEN_IN_MODEL = re.compile(
+    r"(?:sk-(?:ant|proj)-[A-Za-z0-9_-]{10,}|xai-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{10,})",
+    re.I,
+)
 PAIR_PROVIDERS = ("claude", "grok")
 REVIEWABLE = frozenset({"succeeded", "failed", "cancelled", "timed_out", "blocked",
                         "incomplete", "refused", "not_submitted", "rate_limited"})
@@ -137,7 +141,7 @@ def _grok_client_quality_projection(quality: dict, *, complete_success: bool) ->
         return safe
     # A valid-looking model string still must not contain a recognized token
     # format. Raw session data, paths and diagnostics are never projected.
-    if model is not None and re.search(r"(?:sk-(?:ant|proj)-[A-Za-z0-9_-]{10,}|xai-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{15,})", model, re.I):
+    if model is not None and _TOKEN_IN_MODEL.search(model):
         return safe
     if ((status == "matched" and not (model_match and effort_match)) or
             (status == "mismatch" and model_match and effort_match)):
@@ -247,7 +251,13 @@ class Coordinator:
                 finally:
                     sem.release()
                     done.set()
-            threading.Thread(target=run, daemon=True).start()
+            try:
+                threading.Thread(target=run, daemon=True).start()
+            except (RuntimeError, OSError):
+                # No probe was launched. Keep this provider unknown and
+                # allow both the peer and future status checks to run.
+                slot.release()
+                del finished[name]
         deadline = time.monotonic() + self.status_timeout
         for event in finished.values():
             event.wait(max(0.0, deadline - time.monotonic()))
@@ -349,8 +359,13 @@ class Coordinator:
         if not isinstance(reason, str) or reason not in SUBMIT_REASONS:
             reason = None
         with self._db() as conn:
-            conn.execute("UPDATE requests SET status = ?, job_id = ?, reason = ? WHERE request_key = ? AND status = 'dispatching'",
-                         (status, job_id, reason, request_key))
+            written = conn.execute("UPDATE requests SET status = ?, job_id = ?, reason = ? WHERE request_key = ? "
+                                   "AND task_id = ? AND status = 'dispatching'",
+                                   (status, job_id, reason, request_key, task_id)).rowcount
+        if not written:
+            # A concurrent recovery can already have found the worker and
+            # saved its final result while submit was awaiting a receipt.
+            return {**self.get(request_key), "replayed": False}
         return {"task_id": task_id, "provider": provider, "status": status, "job_id": job_id, "reason": reason, "replayed": False}
 
     def submit_pair(self, claude_task: str, grok_task: str, request_key: str,
@@ -562,6 +577,13 @@ class Coordinator:
                 # The process may have completed, but its body was truncated;
                 # record it as incomplete and never present it as final.
                 observed = "incomplete"
+            elif observed == "succeeded":
+                # A successful local process can still have no usable answer.
+                content = response.get("content_status")
+                if content in ("incomplete", "refused"):
+                    observed = content
+                elif content is not None or not response["output"].strip():
+                    observed = "incomplete"
         except Exception:
             # Never expose exception text (which might contain credentials).
             return unavailable(reason)
@@ -569,13 +591,14 @@ class Coordinator:
         with self._db() as conn:
             # A late stale poll must not overwrite any terminal result.
             conn.execute("UPDATE requests SET status = ?, reason = CASE WHEN ? THEN 'truncated_output' "
-                         "WHEN ? THEN 'state_write_failed' ELSE reason END "
+                         "WHEN ? THEN 'state_write_failed' WHEN ? THEN NULL ELSE reason END "
                          "WHERE request_key = ? AND provider = ? AND task_id = ? AND job_id = ? "
                          "AND status IN ('queued', 'running', 'submission_uncertain')",
-                         (observed, truncated_success, observed == "not_submitted", request_key,
+                         (observed, truncated_success, observed == "not_submitted", observed == "succeeded", request_key,
                           provider, current["task_id"], current["job_id"]))
             persisted = conn.execute("SELECT status, reason FROM requests WHERE request_key = ?", (request_key,)).fetchone()
             actual = persisted["status"]
+            current["reason"] = persisted["reason"]
             was_truncated = actual == "incomplete" and persisted["reason"] == "truncated_output"
             # Only a fresh complete result can mint a content-review reference.
             # Never expose the reference in submission or snapshot responses.
@@ -629,28 +652,28 @@ class Coordinator:
         # deliberately small set of primitive verification fields only.
         quality = response.get("quality_verification")
         if isinstance(quality, dict):
-            flags = {"verified"}
-            strings = {"actual_model", "actual_effort", "evidence_source"}
-            safe = {key: quality[key] for key in flags if type(quality.get(key)) is bool}
-            safe.update({key: quality[key] for key in strings if isinstance(quality.get(key), str)
-                         and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", quality[key])})
+            # Legacy successes may lack an exit field. An explicitly
+            # contradicted exit or incomplete body cannot attest a match.
+            complete = (actual == "succeeded" and bool(response["output"].strip())
+                        and response.get("error") in (None, "")
+                        and response.get("local_exit_confirmed", True) is True
+                        and response.get("release_basis") != "operator_confirmed")
+            safe = {}
             if provider == "grok":
                 safe = _grok_client_quality_projection(
-                    quality, complete_success=actual == "succeeded" and response.get("truncated") is False)
+                    quality, complete_success=complete and response.get("truncated") is False)
             if provider == "claude":
                 # The current CLI JSON does not attest the effort used for
                 # the response; adapter claims cannot promote it to verified.
                 safe["verified"] = False
                 safe["effort_verified"] = False
-                safe.pop("actual_effort", None)
-                safe.pop("actual_model", None)
                 safe["model_usage_matches_requested"] = None
                 # Never pass through an untrusted or contradictory source.
                 safe["evidence_source"] = "not_verified"
                 client_status = quality.get("client_evidence_status")
                 cleanup = quality.get("session_cleanup")
                 if client_status in ("matched", "unavailable", "disabled", "pending") and cleanup in ("deletion_requested", "retained", "not_attempted", "unconfirmed"):
-                    if client_status == "matched" and (quality.get("client_model_matches_requested") is not True
+                    if client_status == "matched" and (not complete or quality.get("client_model_matches_requested") is not True
                                                        or quality.get("client_effort_matches_requested") is not True
                                                        or cleanup != "deletion_requested"):
                         client_status = "unavailable"
@@ -661,9 +684,10 @@ class Coordinator:
                     safe["server_effort_verified"] = False
             if provider == "claude" and "model_usage_matches_requested" in quality:
                 model = quality.get("recorded_model")
-                valid_model_evidence = (quality["model_usage_matches_requested"] is True
+                valid_model_evidence = (complete and quality["model_usage_matches_requested"] is True
                         and quality.get("evidence_source") == "cli_result_model_usage"
-                        and isinstance(model, str) and bool(re.fullmatch(r"claude-[A-Za-z0-9][A-Za-z0-9._-]{0,89}", model)))
+                        and isinstance(model, str) and bool(re.fullmatch(r"claude-[A-Za-z0-9][A-Za-z0-9._-]{0,89}", model))
+                        and not _TOKEN_IN_MODEL.search(model))
                 safe["model_usage_matches_requested"] = True if valid_model_evidence else None
                 if valid_model_evidence:
                     safe["recorded_model"] = model

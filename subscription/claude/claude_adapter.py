@@ -42,7 +42,8 @@ def valid_session_evidence_model(model: object) -> bool:
 
 def valid_model(model: object) -> bool:
     """The same syntax rule the adapter constructor enforces."""
-    return isinstance(model, str) and bool(_MODEL.fullmatch(model))
+    return (isinstance(model, str) and bool(_MODEL.fullmatch(model))
+            and not model.lower().startswith(("sk-ant-", "xai-")))
 
 
 def valid_effort(effort: object) -> bool:
@@ -144,7 +145,7 @@ def _subscription_login(payload: object) -> bool:
     if not isinstance(payload, dict) or payload.get("loggedIn") is not True:
         return False
     method = payload.get("authMethod")
-    provider = payload.get("apiProvider") or ""
+    provider = payload.get("apiProvider", "")
     plan = payload.get("subscriptionType")
     if not isinstance(method, str) or not isinstance(provider, str) or not isinstance(plan, str):
         return False
@@ -184,7 +185,7 @@ def _model_quality(payload: object, requested_model: str) -> dict:
 
 
 def _unambiguous_json(text: str) -> object:
-    """Reject duplicate object members in official CLI JSON responses."""
+    """Reject duplicate members and non-standard constants in CLI JSON."""
     def unique_pairs(pairs):
         result = {}
         for key, value in pairs:
@@ -192,7 +193,9 @@ def _unambiguous_json(text: str) -> object:
                 raise ValueError("ambiguous JSON")
             result[key] = value
         return result
-    return json.loads(text, object_pairs_hook=unique_pairs)
+    def invalid_number(_):
+        raise ValueError("invalid number")
+    return json.loads(text, object_pairs_hook=unique_pairs, parse_constant=invalid_number)
 
 
 def _stored_model_quality(value: object, requested_model: str | None = None) -> dict:
@@ -305,8 +308,8 @@ class ClaudeAdapter:
                 self._jobs[task_id]["session_quality"] = _stored_session_quality(None)
                 self._jobs[task_id]["quality_verification"] = {**_stored_model_quality(None),
                                                                **_stored_session_quality(None)}
-            worker = threading.Thread(target=self._worker, args=(task_id, task), daemon=True)
             try:
+                worker = threading.Thread(target=self._worker, args=(task_id, task), daemon=True)
                 worker.start()
             except Exception:
                 self._jobs.pop(task_id, None)
@@ -431,7 +434,7 @@ class ClaudeAdapter:
             # Other nonzero, malformed, or incomplete results stay uncertain.
             try:
                 payload = _unambiguous_json(stdout)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 payload = None
             session_quality = None
             if session:
@@ -469,13 +472,24 @@ class ClaudeAdapter:
                 return
             if session:
                 self._update(job_id, session_bound=True)
+            stop = payload.get("stop_reason")
+            truncated = stop in ("max_tokens", "model_context_window_exceeded")
+            # An exited CLI can return an empty success, a refusal, or a
+            # partial answer. Keep the body without treating it as final.
+            completion = {}
+            if truncated:
+                completion["truncated"] = True
+            elif stop == "refusal":
+                completion["content_status"] = "refused"
+            elif stop not in (None, "end_turn") or not payload["result"].strip():
+                completion["content_status"] = "incomplete"
             quality = _model_quality(payload, self.model)
             if session_quality is not None:
                 quality.update(session_quality)
             self._update(job_id, status="succeeded", output=payload["result"],
                          model_verification="unverified",
                          effort_verification="unverified", quality_verification=quality,
-                         local_exit_confirmed=process_exit_confirmed)
+                         local_exit_confirmed=process_exit_confirmed, **completion)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             self._update(job_id, status="submission_uncertain", error="provider_result_unavailable",
                          local_exit_confirmed=process_exit_confirmed)

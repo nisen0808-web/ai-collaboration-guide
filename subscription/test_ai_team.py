@@ -428,8 +428,25 @@ class EntryPointTests(unittest.TestCase):
                  redirect_stderr(stderr):
                 self.assertEqual(ai_team.main(["install", "--grok-model", "grok-synthetic", "--data-dir", tmp]), 1)
             self.assertEqual(marker.read_text(encoding="utf-8"), "opaque existing content")
+            self.assertFalse(Path(os.environ["CODEX_HOME"], ".ai-collaboration-guide-install-attempt").exists())
             self.assertIn("This attempt did not add a server", stderr.getvalue())
             self.assertNotIn("opaque existing content", stderr.getvalue())
+
+    def test_invalid_data_directory_leaves_home_unreserved(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(ai_team, "executable", return_value="/synthetic/codex"), \
+             patch.object(ai_team.subprocess, "run") as add, redirect_stderr(io.StringIO()):
+            invalid = Path(tmp, "regular-file")
+            invalid.touch()
+            self.assertEqual(ai_team.main(["install", "--grok-model", "synthetic", "--data-dir", str(invalid)]), 1)
+            self.assertFalse(Path(os.environ["CODEX_HOME"], ".ai-collaboration-guide-install-attempt").exists())
+            add.assert_not_called()
+
+    def test_abbreviated_privacy_and_release_flags_are_not_confirmation(self):
+        for args in (["install", "--claude-session"], ["serve", "--claude-session"],
+                     ["reconcile", "grok", "--release", "job", "--confirm"]):
+            with self.subTest(mode=args[0]), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                ai_team.parser().parse_args(args)
 
     def test_install_pins_relative_paths_for_a_different_startup_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -685,7 +702,9 @@ class EntryPointTests(unittest.TestCase):
 
     def test_install_rejects_unusable_options_before_any_marker_or_codex_call(self):
         cases = (["--grok-effort", "extreme"], ["--claude-effort", "extreme"],
-                 ["--grok-model", "bad model"], ["--claude-model", ""])
+                 ["--grok-model", "bad model"], ["--claude-model", ""],
+                 ["--claude-profile", ""], ["--grok-profile", " "],
+                 ["--data-dir", ""], ["--grok-cli", ""], ["--claude-cli", " "])
         for extra in cases:
             with self.subTest(option=extra[0]), tempfile.TemporaryDirectory() as tmp:
                 stderr = io.StringIO()
@@ -697,6 +716,23 @@ class EntryPointTests(unittest.TestCase):
                 self.assertIn(extra[0], stderr.getvalue())
                 self.assertFalse(Path(tmp, "data").exists())
                 self.assertFalse(Path(os.environ["CODEX_HOME"], ".ai-collaboration-guide-install-attempt").exists())
+
+    def test_install_rejects_a_file_as_profile_before_registry_and_markers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp, "synthetic-private")
+            profile.write_text("unchanged")
+            for option in ("--claude-profile", "--grok-profile"):
+                stderr = io.StringIO()
+                with self.subTest(option=option), patch.object(ai_team, "executable", return_value="codex"), \
+                     patch.object(ai_team, "installation_python", return_value="python"), \
+                     patch.object(ai_team, "codex_registry_available") as registry, redirect_stderr(stderr):
+                    self.assertEqual(ai_team.main(["install", "--grok-model", "grok-synthetic",
+                        "--data-dir", tmp, option, str(profile)]), 1)
+                    registry.assert_not_called()
+                    self.assertNotIn(profile.name, stderr.getvalue())
+                    self.assertFalse(Path(os.environ["CODEX_HOME"], ".ai-collaboration-guide-install-attempt").exists())
+                    self.assertFalse(Path(tmp, "codex-install-attempt.txt").exists())
+            self.assertEqual(profile.read_text(), "unchanged")
 
     def test_install_option_syntax(self):
         args = ai_team.parser().parse_args(["install", "--grok-model", "grok-synthetic"])

@@ -122,8 +122,14 @@ def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=No
     raise InputError("unknown tool or invalid arguments")
 
 
+def _valid_request(message: object) -> bool:
+    return (isinstance(message, dict) and message.get("jsonrpc") == "2.0"
+            and isinstance(message.get("method"), str)
+            and ("id" not in message or type(message["id"]) in (str, int)))
+
+
 def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | None:
-    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
+    if not _valid_request(message):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
     method = message["method"]
     if "id" not in message:
@@ -138,7 +144,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.2.0"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.2.1"},
                       "instructions": ("Coordinate the user's task: perform substantive work yourself, "
                           "assign suitable independent work or verification to Claude and Grok, and retrieve "
                           "and assess their actual results. Share only task-relevant information, use a unique "
@@ -166,6 +172,35 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
         # Never echo unknown exceptions, tasks, or local paths to the client.
         result = {"content": [{"type": "text", "text": "Operation failed; submission status may be uncertain."}], "isError": True}
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+def _frames(stream):
+    """Bound reads on the wire. Discard an oversized frame through its LF."""
+    source = getattr(stream, "buffer", stream)
+    if not hasattr(source, "readline"):
+        yield from source  # In-process callers can supply pre-framed input.
+        return
+    while line := source.readline(MAX_LINE_BYTES + 1):
+        if len(line) > MAX_LINE_BYTES:
+            newline = b"\n" if isinstance(line, bytes) else "\n"
+            while line and not line.endswith(newline):
+                line = source.readline(MAX_LINE_BYTES + 1)
+            yield None
+        else:
+            yield line
+
+
+def _unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("Duplicate JSON field")
+        fields[key] = value
+    return fields
+
+
+def _invalid_constant(_):
+    raise ValueError("Invalid JSON number")
 
 
 def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_workers: int = 2) -> None:
@@ -199,13 +234,15 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
         finally:
             slots.release()
 
-    for line in stdin:
-        if len(line) > MAX_LINE_BYTES or (isinstance(line, str) and len(line.encode("utf-8")) > MAX_LINE_BYTES):
+    for line in _frames(stdin):
+        if line is None or len(line) > MAX_LINE_BYTES or (isinstance(line, str) and len(line.encode("utf-8", "surrogatepass")) > MAX_LINE_BYTES):
             response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request too large"}}
         else:
             try:
-                message = json.loads(line)
-                if (isinstance(message, dict) and message.get("method") == "tools/call"
+                if isinstance(line, bytes):
+                    line = line.decode("utf-8", "strict")
+                message = json.loads(line, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+                if (_valid_request(message) and message["method"] == "tools/call"
                         and "id" in message):
                     params = message.get("params", {})
                     arguments = params.get("arguments", {}) if isinstance(params, dict) else {}
@@ -223,8 +260,8 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
                         response = {"jsonrpc": "2.0", "id": message["id"], "error": {
                             "code": -32000, "message": "Server busy; this call was not processed."}}
                     else:
-                        worker = threading.Thread(target=work, args=(message, slots), daemon=True)
                         try:
+                            worker = threading.Thread(target=work, args=(message, slots), daemon=True)
                             worker.start()
                         except Exception:
                             slots.release()
@@ -236,7 +273,7 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
                             continue
                 else:
                     response = handle(core, message)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
         write(response)
     # stdin can close while worker calls are still in flight. Allow quick

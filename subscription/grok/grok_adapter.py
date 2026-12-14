@@ -7,7 +7,6 @@ system-policy behavior has not yet been tested; see README before any release.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -148,10 +147,10 @@ class GrokAdapter:
             self._task_keys[task_id] = (digest, job_id)
             self._jobs[job_id] = {"status": "queued", "job_id": job_id}
             self._active_job_ids.add(job_id)
-            worker = threading.Thread(target=self._execute, args=(job_id, task), daemon=True)
             try:
+                worker = threading.Thread(target=self._execute, args=(job_id, task), daemon=True)
                 worker.start()
-            except RuntimeError:
+            except (RuntimeError, OSError):
                 self._active_job_ids.discard(job_id)
                 del self._task_keys[task_id]
                 del self._jobs[job_id]
@@ -209,7 +208,11 @@ class GrokAdapter:
             if inspect.returncode != 0 or len(inspect.stdout) > 1_000_000:
                 self._update(job_id, status="failed", error="inspection_unavailable", submitted=False)
                 return
-            report = json.loads(inspect.stdout.decode("utf-8-sig"))
+            try:
+                report = session_evidence._unique_json(inspect.stdout)
+            except (ValueError, RecursionError):
+                self._update(job_id, status="failed", error="inspection_unavailable", submitted=False)
+                return
             diagnostics = inspect_report_diagnostics(
                 report, subagents_disabled=env.get("GROK_SUBAGENTS") == "0" and "--no-subagents" in argv)
             if not diagnostics["allowed"]:
@@ -231,7 +234,7 @@ class GrokAdapter:
             # Windows ACLs inherit from temp directory: do not claim Unix mode
             # alone protects private data on Windows.
             descriptor = os.open(prompt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
                 stream.write(task)
             output_descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(output_descriptor, "wb") as result_file:

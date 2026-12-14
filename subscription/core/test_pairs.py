@@ -199,3 +199,17 @@ class PairTests(unittest.TestCase):
         self.assertEqual(self.finish(success["review_ref"])["scope"], "content_only")
         member = self.c.snapshot("batch")["members"]["grok"]
         self.assertEqual((member["status"], member["decision"]), ("timed_out", "rejected"))
+
+    def test_claude_incomplete_content_never_gets_a_review_reference(self):
+        for n, (extra, expected) in enumerate((
+                ({"output": " "}, "incomplete"), ({"truncated": True}, "incomplete"),
+                ({"content_status": "refused"}, "refused"), ({"content_status": "incomplete"}, "incomplete"))):
+            pair = self.c.submit_pair("left", "right", f"batch-{n}", True)
+            self.adapters["claude"].poll.return_value = {
+                "status": "succeeded", "output": "part", "local_exit_confirmed": True, **extra}
+            key = pair["members"]["claude"]["request_key"]
+            reply = self.c.result("claude", key)
+            self.assertEqual(reply["status"], expected)
+            self.assertEqual(reply["output_kind"], "partial")
+            self.assertNotIn("review_ref", reply)
+            self.assertEqual(self.c.get(key)["status"], expected)

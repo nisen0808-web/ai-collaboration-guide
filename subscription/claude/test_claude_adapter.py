@@ -121,6 +121,34 @@ class ClaudeAdapterTests(unittest.TestCase):
         self.assertIn("--no-session-persistence", generate.args[0])
         self.assertNotIn("--bare", generate.args[0])
 
+    def test_cli_success_can_have_incomplete_or_refused_content(self):
+        for stop, body, field, expected in (
+                ("max_tokens", "partial", "truncated", True),
+                ("model_context_window_exceeded", "partial", "truncated", True),
+                ("refusal", "declined", "content_status", "refused"),
+                ("end_turn", "   ", "content_status", "incomplete"),
+                ("unexpected", "partial", "content_status", "incomplete")):
+            with self.subTest(stop=stop):
+                adapter = ClaudeAdapter(*self.options, enabled=True)
+                process = Mock(returncode=0)
+                payload = dict(json.loads(self.ok.stdout), stop_reason=stop, result=body)
+                process.communicate.return_value = (json.dumps(payload), "")
+                with patch("claude_adapter.subprocess.run", return_value=self.auth), \
+                     patch("claude_adapter.subprocess.Popen", return_value=process) as launch:
+                    adapter.submit("synthetic", "job")
+                    result = self.wait_job(adapter, "job")
+                launch.assert_called_once()
+                self.assertTrue(result["local_exit_confirmed"])
+                self.assertEqual(result["output"], body)
+                self.assertEqual(result[field], expected)
+
+    def test_thread_construction_failure_releases_local_slot(self):
+        adapter = ClaudeAdapter(*self.options, enabled=True)
+        with patch("claude_adapter.threading.Thread", side_effect=RuntimeError("private")):
+            receipt = adapter.submit("synthetic", "not-started")
+        self.assertEqual(receipt["status"], "not_submitted")
+        self.assertEqual(adapter.status()["local_active"], 0)
+
     def test_in_memory_session_is_bound_but_never_collected_or_deleted(self):
         adapter = ClaudeAdapter(*self.options, enabled=True, session_evidence=True)
         safe = {"client_evidence_status": "matched", "client_model_matches_requested": True,
@@ -313,7 +341,8 @@ class ClaudeAdapterTests(unittest.TestCase):
             adapter.submit("task", "duplicate-auth")
             self.assertEqual(self.wait_job(adapter, "duplicate-auth")["error"], "subscription_login_unavailable")
             popen.assert_not_called()
-        for name, stdout in (("error", '{"is_error":true,"is_error":false,"result":"private"}'),
+        for name, stdout in (("constant", '{"type":"result","subtype":"success","is_error":false,"result":"private","usage":NaN}'),
+                             ("error", '{"is_error":true,"is_error":false,"result":"private"}'),
                              ("result", '{"is_error":false,"result":"first","result":"private"}')):
             with self.subTest(name=name):
                 process = Mock(returncode=0)

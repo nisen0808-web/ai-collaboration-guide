@@ -15,6 +15,8 @@ class InstallationRulesTests(unittest.TestCase):
             pairs = (("claude", "claude-synthetic", "medium", True),
                      ("claude", "claude-synthetic", "xhigh", True),
                      ("claude", "bad model", "medium", False),
+                     ("claude", "xai-synthetic", "medium", False),
+                     ("grok", "sk-ant-synthetic", "medium", False),
                      ("claude", "claude-synthetic", "extreme", False),
                      *(("grok", "grok-synthetic", effort, True)
                        for effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max")),

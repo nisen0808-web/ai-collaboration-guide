@@ -12,6 +12,24 @@ from unittest import mock
 import collaborate as mod
 
 class APITests(unittest.TestCase):
+    def test_library_rejects_invalid_inputs_before_network(self):
+        with mock.patch.object(mod, "request_json") as send:
+            for prompt, model, timeout in (("  ", "model", 1), (None, "model", 1),
+                    ("\ud800", "model", 1), ("a" * (mod.MAX_TASK_CHARS + 1), "model", 1),
+                    ("contains synthetic-key", "model", 1), ("test", "synthetic-key", 1),
+                    ("test", "model", None), ("test", "model", True), ("test", "model", 301)):
+                result = mod.run_provider("claude", prompt, model, "synthetic-key", timeout, 1)
+                self.assertEqual(result["status"], "not_submitted")
+            send.assert_not_called()
+
+    def test_library_never_returns_a_reflected_key(self):
+        key = "synthetic-private"
+        response = {"id": key, "stop_reason": "end_turn", "content": [{"type": "text", "text": key}]}
+        with mock.patch.object(mod, "request_json", return_value=(response, key)):
+            result = mod.run_provider("claude", "task", "model", key, 2, 8)
+        self.assertNotIn(key, repr(result))
+        self.assertIn("[REDACTED]", result["output"])
+
     def test_library_invalid_limit_never_contacts_a_provider(self):
         with mock.patch.object(mod, "request_json") as send:
             for provider in ("claude", "grok"):
@@ -97,10 +115,23 @@ class APITests(unittest.TestCase):
         with mock.patch.object(mod.urllib.request, "build_opener", return_value=opener) as build:
             self.assertEqual(mod.request_json("https://example.invalid", {}, {}, 1), ({"id": "msg_1"}, "req_1"))
             build.assert_called_once_with(mod.NoRedirect)
-            opener.open.return_value = Response(b"not-json-secret")
-            with self.assertRaises(mod.InvalidProviderResponse) as raised:
-                mod.request_json("https://example.invalid", {}, {}, 1)
-            self.assertEqual((raised.exception.reason, raised.exception.request_id), ("invalid_json", "req_1"))
+            for raw in (b"not-json-secret", b'{"status":"failed","status":"completed"}',
+                        b'{"usage":{"count":1,"count":2}}', b'{"status":NaN}', b'[' * 5000 + b']' * 5000):
+                opener.open.return_value = Response(raw)
+                with self.assertRaises(mod.InvalidProviderResponse) as raised:
+                    mod.request_json("https://example.invalid", {}, {}, 1)
+                self.assertEqual((raised.exception.reason, raised.exception.request_id), ("invalid_json", "req_1"))
+
+    def test_body_timeout_retains_request_id_without_retry(self):
+        opener = mock.MagicMock()
+        response = opener.open.return_value.__enter__.return_value
+        response.headers = {"x-request-id": "req_2"}
+        response.read.side_effect = TimeoutError("private text")
+        with mock.patch.object(mod.urllib.request, "build_opener", return_value=opener):
+            result = mod.run_provider("grok", "test", "model", "synthetic", 1, 10)
+        self.assertEqual(result, {"status": "submission_uncertain", "reason": "transport_error",
+                                  "request_id": "req_2", "retry": "not_attempted"})
+        opener.open.assert_called_once()
 
     def test_usage_allowlist_and_strict_compatibility(self):
         self.assertIsNone(mod.sanitized_usage({"input_tokens": True, "output_tokens": -1, "arbitrary": 4}))

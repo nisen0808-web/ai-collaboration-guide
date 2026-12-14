@@ -48,7 +48,7 @@ worker capacity is exhausted, without processing that call.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Independent pairs (MCP 0.2.0)
+## Independent pairs (since MCP 0.2.0)
 
 * `collab_submit_pair` requires a unique `request_key`, `independent: true`,
   `claude_task` and `grok_task`. The parent and both child reservations commit

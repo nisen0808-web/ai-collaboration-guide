@@ -152,12 +152,14 @@ python ai_team.py install --grok-model "<Grok 模型 ID>"
 | --- | --- |
 | 新聊天没调用两家 | 先看新聊天是否加载了连接和规则，再检查项目覆盖文件。普通网页聊天、手机或其他电脑不会仅靠仓库链接获得本机权限。 |
 | 一家卡住、限流或登录失败 | 继续完成能做的部分，保留另一家的结果，标出缺席方。`submission_uncertain` 表示仍无法确认，不代表请求没发出去。 |
+| 客户端已退出，但回答为空、被截断或拒答 | 查看原请求的 `collab_result`。保留能读到的内容，`incomplete` 和 `refused` 都不能作为完整答案验收。不要自动重发。 |
 | 持续显示 `provider_busy` | 在 `subscription` 运行 `python ai_team.py reconcile claude` 或 `python ai_team.py reconcile grok` 查看本地占位。按[恢复说明](subscription/README.md#释放卡住的并发位)核对，不要删账本或强行释放。 |
 | Grok 因技能或扩展停下 | 先看 `inspection_reason`。仅在确认配置独占并获得授权后处理相关技能，不改日常共享配置。 |
 | 安装提示已经尝试过 | 先核对已有服务、原安装结果和标记。标记只说明尝试过安装，不要自动删除或反复执行 `install`。 |
 
 ## 升级与停用
 
+- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.2.1`。本版会拒绝重复字段、无效 UTF-8 和超长请求，并继续处理下一条请求。恢复派单回执时仍沿用原任务号。
 - **升级前**，先在独立目录检查新版。等在途任务安全结束，备份现有配置，核对服务指向的代码、模型参数、数据目录与规则，再更新原连接并重载。保留原账本，避免两套服务同时派单。
 - **停用前**，等在途任务结束。只移除自己选择添加的协作规则，再在 Codex 中停用对应的 MCP 连接。保留其他服务和指令。注册仍指向源码目录时不要直接删除目录。[Codex MCP 管理](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 

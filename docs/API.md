@@ -44,7 +44,7 @@ Claude 采用 [Messages API 2026-10-21](https://platform.claude.com/docs/en/api/
 
 ## 如何输入密钥和任务
 
-将示例中的两个模型占位符换成本人 API 账号支持的模型 ID。只选一种终端运行一次。`--ask-keys` 会在终端中隐藏输入，脚本不保存密钥，不能使用交互终端时会停止。`--confirm-paid` 只是防止误触的开关，运行前仍须获得使用者对发送任务和费用的明确同意。
+将示例中的两个模型占位符换成本人 API 账号支持的模型 ID。只选一种终端运行一次。`--ask-keys` 会在终端中隐藏输入，脚本不保存密钥，不能使用交互终端时会停止。必须完整写出 `--confirm-paid`，缩写不会触发请求。运行前仍须获得使用者对发送任务和费用的明确同意。
 
 **Windows PowerShell**
 
@@ -69,7 +69,8 @@ python3 collaborate.py --ask-keys --confirm-paid
 
 - 自动化脚本可用 `COLLAB_ANTHROPIC_KEY` 和 `COLLAB_XAI_KEY` 代替 `--ask-keys`。模型变量仍为 `CLAUDE_MODEL` 和 `GROK_MODEL`。在私有环境中设置，注意子进程可继承这些变量。
 - 示例不读取 `ANTHROPIC_API_KEY` 或 `XAI_API_KEY`。专用变量名能减少与其他客户端的冲突，但不能隔离密钥。日常 Claude Code 还可能优先使用云平台配置、令牌或 `apiKeyHelper`。请在本机核对 [认证顺序](https://code.claude.com/docs/en/authentication#authentication-precedence) 和 `/status`，不要把配置贴进聊天。
-- 发送前检查两家的配置和密钥格式。任一方配置缺失或无效、识别出两家常见密钥前缀填反、任务含任一已配置的完整密钥时，两家都不发。此前缀检查仅识别 `sk-ant-` 和 `xai-`，无法确认凭据归属、模型权限或额度。
+- 发送前检查两家的配置和密钥格式。配置缺失或无效、两把密钥相同、密钥前缀明显填反、模型名以常见密钥前缀开头，或者任务和模型名中含任一已配置的完整密钥时，两家都不发。前缀检查仅识别 `sk-ant-` 和 `xai-`，无法确认凭据归属、模型权限或额度。
+- 若已收到响应头，随后读取正文超时或连接中断，脚本会尽量保留格式有效的请求编号，报告 `submission_uncertain`，不重试。遇到重复字段等歧义 JSON 时，报告 `invalid_response`。
 - Windows 默认拒绝管道输入，避免上游将中文变成问号。确认整条管道正确传递 UTF-8 后才使用 `--stdin-utf8`。若连续 `??` 是原文，可再指定 `--allow-suspect-question-marks`。程序无法修复上游已经发生的乱码，优先使用文件。
 
 </details>

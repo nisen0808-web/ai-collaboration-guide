@@ -130,6 +130,10 @@ class ReadOnlyClaudeLedger:
                 projected = {"status": "succeeded", "output": result["output"],
                              "model_verification": "unverified", "effort_verification": "unverified",
                              "quality_verification": quality}
+                if result.get("truncated") is True:
+                    projected["truncated"] = True
+                if result.get("content_status") in ("incomplete", "refused"):
+                    projected["status"] = result["content_status"]
                 # Only a boolean explicitly written in this result can be
                 # projected. Older files must not acquire inferred evidence.
                 local_exit = result.get("local_exit_confirmed")

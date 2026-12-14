@@ -8,6 +8,7 @@ This is a synchronous demonstration, not an MCP server or a durable job queue.
 """
 import argparse
 import getpass
+import http.client
 import json
 import os
 import re
@@ -46,6 +47,25 @@ class InvalidProviderResponse(ValueError):
         super().__init__(reason)
         self.reason = reason
         self.request_id = request_id
+
+
+class ResponseInterrupted(OSError):
+    def __init__(self, request_id):
+        super().__init__("response_interrupted")
+        self.request_id = request_id
+
+
+def _provider_json(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate field")
+        return result
+
+    def invalid_number(_):
+        raise ValueError("invalid number")
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_number)
 
 
 def sanitized_usage(value):
@@ -89,6 +109,11 @@ KEY_PREFIXES = {"claude": "sk-ant-", "grok": "xai-"}
 def key_for_other_provider(provider, key):
     """True when a key carries the other provider's prefix, e.g. entered in swapped order."""
     return any(key.startswith(prefix) for name, prefix in KEY_PREFIXES.items() if name != provider)
+
+
+def valid_model(model):
+    return (isinstance(model, str) and bool(MODEL.fullmatch(model))
+            and not model.lower().startswith(tuple(KEY_PREFIXES.values())))
 
 
 def read_task(task_file, stdin_utf8):
@@ -166,12 +191,15 @@ def request_json(url, headers, payload, timeout):
     # the provider may already have executed and billed the request.
     with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout) as response:
         request_id = response_request_id(getattr(response, "headers", None))
-        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        try:
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+        except (OSError, http.client.HTTPException) as exc:
+            raise ResponseInterrupted(request_id) from exc
     if len(raw) > MAX_RESPONSE_BYTES:
         raise InvalidProviderResponse("response_too_large", request_id)
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
+        data = _provider_json(raw)
+    except (ValueError, RecursionError) as exc:
         raise InvalidProviderResponse("invalid_json", request_id) from exc
     return data, request_id
 
@@ -282,7 +310,7 @@ def safe_http_error_type(error, provider):
         raw = error.read(MAX_ERROR_BYTES + 1)
         if not isinstance(raw, bytes) or len(raw) > MAX_ERROR_BYTES:
             return None
-        body = json.loads(raw.decode("utf-8", errors="strict"))
+        body = _provider_json(raw)
         details = body.get("error") if isinstance(body, dict) else None
         candidate = details.get("type") if isinstance(details, dict) else None
         return candidate if isinstance(candidate, str) and candidate in allow[provider] else None
@@ -298,14 +326,33 @@ def run_provider(provider, prompt, model, key, timeout, max_tokens):
         return {"status": "not_submitted", "reason": "invalid_provider"}
     if type(max_tokens) is not int or not 1 <= max_tokens <= MAX_OUTPUT_TOKENS:
         return {"status": "not_submitted", "reason": "invalid_token_limit"}
+    if type(timeout) not in (int, float) or not 1 <= timeout <= 300:
+        return {"status": "not_submitted", "reason": "invalid_timeout"}
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_TASK_CHARS:
+        return {"status": "not_submitted", "reason": "invalid_task"}
+    try:
+        prompt.encode("utf-8", errors="strict")
+    except UnicodeError:
+        return {"status": "not_submitted", "reason": "invalid_task"}
     if not key or not model:
         return {"status": "not_submitted", "reason": "missing_credential_or_model"}
-    if not isinstance(model, str) or not MODEL.fullmatch(model):
+    if not valid_model(model):
         return {"status": "not_submitted", "reason": "invalid_model_identifier"}
     if not valid_key(key):
         return {"status": "not_submitted", "reason": "missing_or_invalid_credential"}
     if key_for_other_provider(provider, key):
         return {"status": "not_submitted", "reason": "credential_for_other_provider"}
+    if key in prompt or key in model:
+        return {"status": "not_submitted", "reason": "credential_in_request"}
+    result = _request_provider(provider, prompt, model, key, timeout, max_tokens)
+    # Library callers do not pass through the CLI's final two-key redaction.
+    for field in ("output", "response_id", "returned_model", "request_id", "reason"):
+        if isinstance(result.get(field), str):
+            result[field] = result[field].replace(key, "[REDACTED]")
+    return result
+
+
+def _request_provider(provider, prompt, model, key, timeout, max_tokens):
     start = time.monotonic()
     try:
         url, headers, payload = build_request(provider, prompt, model, key, max_tokens)
@@ -329,6 +376,9 @@ def run_provider(provider, prompt, model, key, timeout, max_tokens):
         if error_type is not None:
             result["error_type"] = error_type
         return result
+    except ResponseInterrupted as error:
+        return {"status": "submission_uncertain", "reason": "transport_error",
+                "request_id": safe_identifier(error.request_id), "retry": "not_attempted"}
     except InvalidProviderResponse as error:
         return {"status": "invalid_response", "reason": error.reason,
                 "request_id": safe_identifier(error.request_id), "retry": "not_attempted"}
@@ -349,7 +399,7 @@ def _wait_for_workers(workers):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Independent Claude and Grok API calls may incur charges. "
+    parser = argparse.ArgumentParser(allow_abbrev=False, description="Independent Claude and Grok API calls may incur charges. "
                                                  "Requires Python 3.11 or later.")
     parser.add_argument("--confirm-paid", action="store_true", help="Confirm sending the task to both paid API services")
     parser.add_argument("--ask-keys", action="store_true", help="Read keys with hidden input from an interactive terminal")
@@ -408,7 +458,7 @@ def main(argv=None):
     claude_model, grok_model = os.getenv("CLAUDE_MODEL"), os.getenv("GROK_MODEL")
     model_issues = {}
     for name, model in (("claude", claude_model), ("grok", grok_model)):
-        if not model or not MODEL.fullmatch(model):
+        if not valid_model(model):
             model_issues[name] = "missing_or_invalid_model"
     if model_issues:
         return reject_preflight(model_issues)
@@ -430,9 +480,11 @@ def main(argv=None):
             key_issues[name] = "credential_for_other_provider"
     if key_issues:
         return reject_preflight(key_issues)
+    if claude_key == grok_key:
+        return reject_preflight(dict.fromkeys(("claude", "grok"), "duplicate_credential"))
     secrets = [key for key in (claude_key, grok_key) if key]
-    if any(key in task for key in secrets):
-        print("Task contains a configured key; no requests sent.", file=sys.stderr)
+    if any(key in value for key in secrets for value in (task, claude_model, grok_model)):
+        print("Task or model contains a configured key; no requests sent.", file=sys.stderr)
         return 2
     # Daemon threads do not keep the CLI alive after Ctrl+C. Ending the local
     # process does not prove a request was cancelled or that remote work ended.

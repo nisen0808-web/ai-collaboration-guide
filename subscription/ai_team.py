@@ -37,7 +37,12 @@ def rejected_install_options(args: argparse.Namespace) -> list[str]:
               ("--claude-effort", claude_rules.valid_effort(args.claude_effort)),
               ("--grok-model", getattr(args, "_grok_model_explicit", False) and grok_rules.valid_model(args.grok_model)),
               ("--grok-effort", grok_rules.valid_effort(args.grok_effort)))
-    return [name for name, accepted in checks if not accepted]
+    rejected = [name for name, accepted in checks if not accepted]
+    for option in ("data-dir", "claude-cli", "grok-cli", "claude-profile", "grok-profile"):
+        value = getattr(args, option.replace("-", "_"))
+        if value is not None and not value.strip():
+            rejected.append("--" + option)
+    return rejected
 
 
 def _cli_path(path: str | Path) -> str:
@@ -321,8 +326,8 @@ def parser() -> argparse.ArgumentParser:
     common.add_argument("--codex-cli", default="codex", help="Codex executable for installation")
     result = argparse.ArgumentParser(description=__doc__)
     modes = result.add_subparsers(dest="mode", required=True)
-    modes.add_parser("serve", parents=[common], help="Start the local MCP server")
-    install = modes.add_parser("install", parents=[common], help="Add this service to Codex without changing existing entries")
+    modes.add_parser("serve", parents=[common], allow_abbrev=False, help="Start the local MCP server")
+    install = modes.add_parser("install", parents=[common], allow_abbrev=False, help="Add this service to Codex without changing existing entries")
     install.add_argument("--python-cli", help=f"{_PYTHON_REQUIREMENT} launcher path or command for this installation; defaults to the running interpreter")
     models = modes.add_parser("models", parents=[common],
                               help="Ask the official Grok client which models this tool's profile can select")
@@ -331,7 +336,7 @@ def parser() -> argparse.ArgumentParser:
     modes.add_parser("check-claude", parents=[common], help="Check Claude Code version and print options without login or a model request")
     login = modes.add_parser("login", parents=[common], help="Run a provider's official login")
     login.add_argument("provider", choices=("claude", "grok"))
-    recon = modes.add_parser("reconcile", parents=[common], help="List or carefully release stuck jobs")
+    recon = modes.add_parser("reconcile", parents=[common], allow_abbrev=False, help="List or carefully release stuck jobs")
     recon.add_argument("provider", choices=("claude", "grok"))
     recon.add_argument("--release", metavar="JOB_ID", help="Request release of one local slot")
     recon.add_argument("--confirm-process-exited", action="store_true", help="Operator confirms the job's client process has exited")
@@ -414,6 +419,19 @@ def main(argv: list[str] | None = None) -> int:
             if os.path.lexists(global_marker):
                 print(previous_attempt, file=sys.stderr)
                 return 1
+            # Detect local conflicts before reserving this Codex home. The
+            # exclusive creates below still guard concurrent installations.
+            data = Path(args.data_dir).expanduser().resolve()
+            for profile in (args.claude_profile, args.grok_profile):
+                if profile:
+                    path = Path(profile).expanduser()
+                    if os.path.lexists(path) and not path.is_dir():
+                        print("Invalid client profile directory. Nothing was installed.", file=sys.stderr)
+                        return 1
+            marker = data / "codex-install-attempt.txt"
+            if os.path.lexists(marker):
+                print(previous_attempt, file=sys.stderr)
+                return 1
             codex_env = os.environ.copy()
             codex_env["CODEX_HOME"] = str(codex_home)
             # The registry query does not invoke Codex add. It may create CLI
@@ -422,6 +440,12 @@ def main(argv: list[str] | None = None) -> int:
                 print("Could not safely verify existing Codex services. This attempt did not call "
                       "Codex add or create an installation marker; check Codex before trying again.", file=sys.stderr)
                 return 1
+            claude_cli, claude_found = installation_executable(args.claude_cli)
+            grok_cli, grok_found = installation_executable(args.grok_cli)
+            claude_profile = str(Path(args.claude_profile).expanduser().resolve()) if args.claude_profile else None
+            grok_profile = str(Path(args.grok_profile).expanduser().resolve()) if args.grok_profile else None
+            data.mkdir(parents=True, exist_ok=True, mode=0o700)
+            name = "ai_team_" + uuid.uuid4().hex
             try:
                 global_fd = os.open(global_marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             except FileExistsError:
@@ -436,14 +460,6 @@ def main(argv: list[str] | None = None) -> int:
             # interrupted command may already have changed Codex, so a
             # subsequent invocation must not silently add another server.
             # This tool-owned marker is not proof the server still exists.
-            data = Path(args.data_dir).expanduser().resolve()
-            claude_cli, claude_found = installation_executable(args.claude_cli)
-            grok_cli, grok_found = installation_executable(args.grok_cli)
-            claude_profile = str(Path(args.claude_profile).expanduser().resolve()) if args.claude_profile else None
-            grok_profile = str(Path(args.grok_profile).expanduser().resolve()) if args.grok_profile else None
-            data.mkdir(parents=True, exist_ok=True, mode=0o700)
-            marker = data / "codex-install-attempt.txt"
-            name = "ai_team_" + uuid.uuid4().hex
             try:
                 fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             except FileExistsError:
