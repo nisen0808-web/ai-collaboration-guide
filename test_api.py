@@ -116,11 +116,26 @@ class APITests(unittest.TestCase):
             self.assertEqual(mod.request_json("https://example.invalid", {}, {}, 1), ({"id": "msg_1"}, "req_1"))
             build.assert_called_once_with(mod.NoRedirect)
             for raw in (b"not-json-secret", b'{"status":"failed","status":"completed"}',
-                        b'{"usage":{"count":1,"count":2}}', b'{"status":NaN}', b'[' * 5000 + b']' * 5000):
+                        b'{"usage":{"count":1,"count":2}}', b'{"status":NaN}'):
                 opener.open.return_value = Response(raw)
                 with self.assertRaises(mod.InvalidProviderResponse) as raised:
                     mod.request_json("https://example.invalid", {}, {}, 1)
                 self.assertEqual((raised.exception.reason, raised.exception.request_id), ("invalid_json", "req_1"))
+            # A deeply nested array is legal JSON. Depending on available
+            # stack space, decoding can either finish or raise RecursionError.
+            # Both paths must reject the response and retain its request ID.
+            opener.open.return_value = Response(b'[' * 5000 + b']' * 5000)
+            for mode in ("native", "decoded_array", "decoder_limit"):
+                with self.subTest(mode=mode), contextlib.ExitStack() as stack:
+                    if mode == "decoded_array":
+                        stack.enter_context(mock.patch.object(mod.json, "loads", return_value=[[]]))
+                    elif mode == "decoder_limit":
+                        stack.enter_context(mock.patch.object(mod.json, "loads", side_effect=RecursionError))
+                    opener.open.reset_mock()
+                    result = mod.run_provider("grok", "test", "model", "synthetic", 1, 10)
+                    self.assertEqual((result["status"], result["request_id"]), ("invalid_response", "req_1"))
+                    self.assertNotIn("output", result)
+                    opener.open.assert_called_once()
 
     def test_body_timeout_retains_request_id_without_retry(self):
         opener = mock.MagicMock()
