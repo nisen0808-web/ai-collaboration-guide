@@ -37,12 +37,15 @@ class PreflightChecks(unittest.TestCase):
         import pty
         import select
         import termios
-        master, slave = pty.openpty()
-        with os.fdopen(master, "wb", buffering=0) as writer, os.fdopen(slave, encoding="utf-8") as reader:
-            flags = termios.tcgetattr(slave)
-            flags[3] = (flags[3] | termios.ICANON) & ~termios.ECHO
-            termios.tcsetattr(slave, termios.TCSANOW, flags)
-            for payload in (b"x" * 6004, ("文" * 2604).encode()):
+        # Each case represents a fresh CLI invocation. A TextIOWrapper
+        # cannot change its encoding again after the first read.
+        for payload in (b"x" * 6004, ("文" * 2604).encode()):
+            master, slave = pty.openpty()
+            with self.subTest(size=len(payload)), os.fdopen(master, "wb", buffering=0) as writer, \
+                    os.fdopen(slave, encoding="utf-8") as reader:
+                flags = termios.tcgetattr(slave)
+                flags[3] = (flags[3] | termios.ICANON) & ~termios.ECHO
+                termios.tcsetattr(slave, termios.TCSANOW, flags)
                 self.assertEqual(writer.write(payload + b"\n"), len(payload) + 1)
                 self.assertTrue(select.select([slave], [], [], 3)[0])
                 with mock.patch.object(sys, "stdin", reader), mock.patch.object(sys, "stderr", io.StringIO()), \
