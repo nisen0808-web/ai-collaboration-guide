@@ -168,7 +168,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.2.2"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.2.3"},
                       "instructions": ("Coordinate the user's task: perform substantive work yourself, "
                           "assign suitable independent work or verification to Claude and Grok, and retrieve "
                           "and assess their actual results. Share only task-relevant information, use a unique "

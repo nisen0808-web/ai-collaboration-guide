@@ -1,22 +1,73 @@
 """Exercise the real adapters and coordinator against simulated official CLIs."""
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import ai_team
 import mcp_stdio
 from coordinator import Coordinator
 from claude.claude_adapter import ClaudeAdapter
+from claude import durable_claude
+from claude.readonly_ledger import ReadOnlyClaudeLedger
 from grok.grok_adapter import GrokAdapter
 
 
 class EndToEndTests(unittest.TestCase):
+    def test_claude_refusal_survives_restart_as_partial_without_resubmission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "jobs"
+            cli = root / "synthetic-claude"
+            cli.touch()
+            for folder in (state, root / "profile", root / "work"):
+                folder.mkdir()
+            adapter = durable_claude.DurableClaudeAdapter(
+                str(cli), str(root / "profile"), str(root / "work"), str(state),
+                "claude-synthetic", "medium", enabled=True)
+            core = Coordinator(root / "requests.sqlite3", {"claude": adapter})
+            args = {"provider": "claude", "request_key": "declined"}
+
+            def call(name, **extra):
+                reply = mcp_stdio.handle(core, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": {**args, **extra}}})
+                return reply["result"]["structuredContent"]
+
+            with patch("subprocess.Popen") as spawn:
+                receipt = call("collab_submit", task="synthetic")
+                self.assertEqual(receipt["status"], "queued")
+                raw = spawn.return_value.stdin.write.call_args.args[0]
+            auth = subprocess.CompletedProcess([], 0, json.dumps({
+                "loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro"}))
+            client = Mock(returncode=1)
+            client.communicate.return_value = (json.dumps({
+                "type": "result", "subtype": "success", "is_error": True,
+                "stop_reason": "refusal", "terminal_reason": "api_error",
+                "result": "declined", "api_error_status": None}), "private stderr")
+            with patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(raw))), \
+                 patch("claude.claude_adapter.check_client", return_value=("2.1.346", None)), \
+                 patch("subprocess.run", return_value=auth), patch("subprocess.Popen", return_value=client) as launch:
+                durable_claude._run_worker(str(state), receipt["job_id"])
+                for reader in (adapter, ReadOnlyClaudeLedger(state)):
+                    core = Coordinator(root / "requests.sqlite3", {"claude": reader})
+                    result = call("collab_result")
+                    self.assertEqual(result["status"], "refused")
+                    self.assertEqual(result["output"], "declined")
+                    self.assertEqual(result["output_kind"], "partial")
+                    self.assertTrue(result["local_exit_confirmed"])
+                    self.assertNotIn("private", repr(result))
+                    self.assertNotIn("review_ref", result)
+                    self.assertTrue(call("collab_submit", task="synthetic")["replayed"])
+                self.assertEqual(adapter.status()["local_active"], 0)
+                launch.assert_called_once()
+
     def test_grok_client_evidence_reaches_mcp_without_claiming_server_attestation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

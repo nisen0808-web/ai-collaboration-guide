@@ -1,8 +1,9 @@
-"""Candidate text-only adapter for the official Grok CLI.
+"""Text-only adapter for the official Grok CLI.
 
-The user controls CLI installation, login, subscription and any charges.  This
-adapter does not use the xAI HTTP API or read/copy API keys.  Real-client and
-system-policy behavior has not yet been tested; see README before any release.
+The user controls CLI installation, login, subscription and any charges.
+The adapter invokes the CLI without reading or forwarding xAI API keys.
+See ../EVIDENCE.md for past Windows client tests and their limits. Local
+policy and client configuration can affect routing and billing.
 """
 from __future__ import annotations
 

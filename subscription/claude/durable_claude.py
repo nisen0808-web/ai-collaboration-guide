@@ -1,9 +1,9 @@
-"""Unpublished candidate: detached Claude jobs in a user-selected directory.
+"""Run Claude jobs in background processes and track receipts in SQLite.
 
-Never logs or persists prompts; one private result file is retained until the
-user removes it. The caller must provide a private directory with appropriate
-OS permissions; this module does not claim to verify Windows ACLs. Jobs with
-uncertain submission are never automatically re-launched.
+Prompts reach the worker through a pipe. The ledger stores a task hash and
+the worker saves available output in a per-job result file. Use a private
+state directory with appropriate OS permissions. This module does not verify
+Windows ACLs or automatically resubmit uncertain jobs.
 """
 from __future__ import annotations
 

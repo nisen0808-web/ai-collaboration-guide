@@ -172,7 +172,8 @@ def _subscription_login(payload: object) -> bool:
 def _model_quality(payload: object, requested_model: str) -> dict:
     """Project exact single-model CLI evidence; do not infer effort or aliases.
 
-    Only call on this invocation's successful, confirmed-exit JSON result.
+    Only call on a validated result after exit. Model usage alone cannot
+    establish that the content was complete or usable.
     The selected CLI is trusted; this does not authenticate the executable.
     """
     quality = {"verified": False, "model_usage_matches_requested": None,
@@ -210,6 +211,19 @@ def _unambiguous_json(text: str) -> object:
     def invalid_number(_):
         raise ValueError("invalid number")
     return json.loads(text, object_pairs_hook=unique_pairs, parse_constant=invalid_number)
+
+
+def _error_refusal(payload: dict, exit_code: int | None) -> bool:
+    """Recognize a declined turn in a success envelope with is_error=true."""
+    # The SDK permits terminal_reason=api_error on refusals. An actual
+    # API error label/status, interrupted process or missing text field
+    # makes it unsafe to expose the result as a refusal explanation.
+    return (type(exit_code) is int and exit_code in (0, 1)
+            and payload.get("type") == "result" and payload.get("subtype") == "success"
+            and payload.get("is_error") is True and payload.get("stop_reason") == "refusal"
+            and payload.get("terminal_reason") in (None, "completed", "api_error")
+            and payload.get("api_error_status") is None and payload.get("api_error") is None
+            and isinstance(payload.get("result"), str))
 
 
 def _reported_error(payload: dict) -> str | None:
@@ -476,9 +490,8 @@ class ClaudeAdapter:
             # service received or completed the request. Keep those facts
             # separate so another task need not wait on a dead local process.
             process_exit_confirmed = type(process.returncode) is int
-            # A structured CLI error is a known failure even if the process
-            # exits nonzero. Never forward its body, which may contain secrets.
-            # Other nonzero, malformed, or incomplete results stay uncertain.
+            # A declined turn can exit with code 1. Only its validated
+            # refusal text may pass through the usual partial-result path.
             try:
                 payload = _unambiguous_json(stdout)
             except (TypeError, ValueError, RecursionError):
@@ -496,20 +509,21 @@ class ClaudeAdapter:
                              local_exit_confirmed=process_exit_confirmed)
                 return
             if isinstance(payload, dict) and payload.get("is_error") is True:
-                error = _reported_error(payload) if process_exit_confirmed else None
-                self._update(job_id, status="failed" if error else "submission_uncertain",
-                             error=error or "invalid_provider_response",
-                             local_exit_confirmed=process_exit_confirmed)
-                return
-            if not process_exit_confirmed or process.returncode != 0:
+                if not _error_refusal(payload, process.returncode):
+                    error = _reported_error(payload) if process_exit_confirmed else None
+                    self._update(job_id, status="failed" if error else "submission_uncertain",
+                                 error=error or "invalid_provider_response",
+                                 local_exit_confirmed=process_exit_confirmed)
+                    return
+            elif not process_exit_confirmed or process.returncode != 0:
                 self._update(job_id, status="submission_uncertain", error="provider_process_failed",
                              local_exit_confirmed=process_exit_confirmed)
                 return
-            if (not isinstance(payload, dict) or payload.get("type") != "result"
-                    or payload.get("subtype") != "success" or payload.get("is_error") is not False
-                    or payload.get("api_error_status") is not None or payload.get("api_error") is not None
-                    or payload.get("terminal_reason") not in (None, "completed")
-                    or not isinstance(payload.get("result"), str)):
+            elif (not isinstance(payload, dict) or payload.get("type") != "result"
+                  or payload.get("subtype") != "success" or payload.get("is_error") is not False
+                  or payload.get("api_error_status") is not None or payload.get("api_error") is not None
+                  or payload.get("terminal_reason") not in (None, "completed")
+                  or not isinstance(payload.get("result"), str)):
                 self._update(job_id, status="submission_uncertain", error="invalid_provider_response",
                              local_exit_confirmed=process_exit_confirmed)
                 return

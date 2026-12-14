@@ -1,6 +1,6 @@
 # Local collaboration core
 
-This directory contains the provider-independent coordinator and MCP transport.
+This directory contains the shared Claude and Grok coordinator and MCP transport.
 `mcp_stdio.py --db ...` on its own loads no provider adapters and makes no real
 provider requests. An application must inject separately configured adapters.
 The unit tests use fake adapters; they do not prove live provider connectivity,
@@ -40,16 +40,21 @@ background job recovery, results and operating-system isolation have not been
 established by these core tests. The standalone subprocess front end injects no adapters.
 The MCP front end uses separate bounded in-process worker slots for each
 provider and for status/check calls, so one provider reaching its limit does
-not consume the other's slots or control-call slots. They are not durable workers; on
-process exit an in-flight reservation remains uncertain and is not retried.
-A durable background provider worker and recovery protocol are required before
-integrating real providers. A local dispatch reservation is not proof that a
-provider accepted a request. The front end returns server-busy when its bounded
-worker capacity is exhausted, without processing that call.
+not consume the other's slots or control-call slots. The front end returns
+server-busy when its bounded worker capacity is exhausted.
+
+`ai_team.py serve` connects the coordinator to the configured adapters.
+They launch separate background workers and keep local job records. Closing
+Codex on Windows can also stop those workers. Keep Codex open until results
+are collected. If interrupted, call `collab_result` with the provider name
+and its original request key. For pairs, use `collab_snapshot` to recover
+each child's key first. A local reservation alone cannot establish whether
+the provider received the task. See the [verification history](../EVIDENCE.md)
+for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.2.2
+## Tool behavior in MCP 0.2.3
 
 `collab_check` and `collab_snapshot` open the ledger read-only and do not poll
 adapters. Their snapshots may be stale. `collab_status` can persist pending

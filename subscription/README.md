@@ -78,7 +78,9 @@ python ai_team.py install --grok-model 可用模型名
 
 适配器还传入 `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` 和 `--settings '{"switchModelsOnFlag":false}'`。建议使用 [2.1.312](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21312) 或更新版本。启动检查要求客户端列出 `--settings`。这些设置用于限制[遇到标记后切换模型](https://code.claude.com/docs/en/model-config#ask-before-switching)，执行时仍要核对实际记录，不能仅凭参数认定模型未切换。
 
-运行时遇到 [Claude 结构化错误](https://code.claude.com/docs/en/agent-sdk/python#resultmessage)，即使 `subtype` 为 `success`，也先检查 `is_error`。确认本机进程退出，且结果字段一致时，401 对应 `login_required`，403 对应 `provider_permission_error`，429 对应 `rate_limited`。400、402、404、413、422 统一为 `provider_reported_error`，不凭状态码猜测模型或余额。缺少可核对状态的 API 错误、408、5xx 和矛盾报文仍按提交不明处理。失败和不明都不自动重发。
+Claude 的 [`success` 结果](https://code.claude.com/docs/en/agent-sdk/python#resultmessage)也可能带有 `is_error=true`。如果 `stop_reason=refusal`，即使 `terminal_reason=api_error`，工具也会在核对退出状态、会话及其他字段后报告 `refused`。只保留 `result` 中的拒答文字，标记为部分输出。若该字符串为空，工具不会另读会话补全正文。报文同时带有 API 错误标签或 HTTP 错误状态时，按冲突处理并隐藏正文。
+
+确认本机进程退出且 API 错误字段一致时，401 对应 `login_required`，403 对应 `provider_permission_error`，429 对应 `rate_limited`。400、402、404、413、422 统一为 `provider_reported_error`，不凭状态码猜测模型或余额。缺少可核对状态的 API 错误、408、5xx 和矛盾报文仍按提交不明处理。拒答、失败和提交不明均不自动重发。
 
 ### Grok 模型和思考强度
 
@@ -149,11 +151,11 @@ python legacy_reconcile.py release <账本路径> <私有对账单路径> --atte
 
 任务标识和请求标识也可能被记录、显示或传给供应商，不应包含个人信息或密钥；对账输出属于本机敏感记录，不应上传到公开仓库。
 
-某一家没有启动时，状态接口的 `setup_issue` 会给出固定原因码：`cli_not_found`（找不到客户端）、`invalid_configuration`（模型、思考强度等参数不合法）、`local_state_unavailable`（本地目录或数据库不可用）或 `session_evidence_model_invalid`。原因码不含路径和错误原文。
+某一家没有启动时，状态接口的 `setup_issue` 会给出固定原因码，包括 `cli_not_found`（找不到客户端）、`invalid_configuration`（模型、思考强度等参数不合法）、`unsafe_ledger_permissions`（账本所有者或权限不符合要求，或访问被拒绝）、`local_state_unavailable`（本地目录或数据库不可用）或 `session_evidence_model_invalid`。原因码不含路径和错误原文。
 
 ## 双家协作流程
 
-MCP 0.2.2 保留原有单家工具。两项工作互不依赖、两家都可用时，主控可以用以下流程。若第二项要用第一项的结果，仍须分步提交。
+MCP 0.2.3 保留原有单家工具。两项工作互不依赖、两家都可用时，主控可以用以下流程。若第二项要用第一项的结果，仍须分步提交。
 
 1. 调用 `collab_submit_pair`。每家只收到自己对应的任务，每份最多 100,000 个 UTF-8 字节。下面是示例参数，实际新任务请换用唯一、不含私人信息的批次标识。
 
@@ -202,7 +204,11 @@ MCP 0.2.2 保留原有单家工具。两项工作互不依赖、两家都可用�
 
 ## 结果与隐私
 
-请为 `--data-dir` 选择本人的私有目录。Linux 和 macOS 建议目录权限 `0700`。新版以 `0600` 创建 SQLite 账本，拒绝其他用户可写的直接父目录，以及链接或不安全的账本和 SQLite 辅助文件。旧版 `0644` 账本在 `0755` 目录中会被拒绝。若升级后提示账本不可用，请先等工作结束，核对所有者并安全备份，再收紧专用目录和文件权限。程序不会自动改旧权限。Windows 请单独核对目录访问权限。
+请为 `--data-dir` 选择本人的私有目录。Linux 和 macOS 建议目录权限 `0700`。新版以 `0600` 创建 SQLite 账本，拒绝其他用户可写的直接父目录，以及链接或不安全的账本和 SQLite 辅助文件。旧版 `0644` 账本在 `0755` 目录中会被拒绝。Windows 请单独核对目录访问权限。
+
+升级后如见 `unsafe_ledger_permissions`，请检查账本、同名的 `-wal`、`-shm`、`-journal` 文件及其直接父目录。共享请求账本 `requests.sqlite3` 未通过权限检查时，服务启动失败并在标准错误中显示此码。只有某一家的账本未通过时，另一家仍可启动，受影响一家的 `setup_issue` 会显示此码。
+
+等所有任务结束并安全备份后，核对这些文件和目录的所有者和权限。Windows 用户应检查当前账户的访问权限。Linux 和 macOS 用户可将专用目录权限收紧为 `0700`、账本及辅助文件收紧为 `0600`。程序不会自动改变旧权限。不要删除账本或辅助文件。文件占用、共享冲突或 SQLite 仅报告无法打开数据库时，程序无法据此确定权限有问题。
 
 服务和 `reconcile` 都先解析 `--data-dir` 指向的实际目录。对账时使用同一目录，核实链接目标未变化，不要把账本文件本身设为链接。
 

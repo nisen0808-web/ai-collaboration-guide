@@ -485,6 +485,44 @@ class ClaudeAdapterTests(unittest.TestCase):
         self._check_api_error(rejected, exit_code=None)
         self._check_api_error(rejected, exit_code=False)
 
+    def test_refusal_error_envelope_preserves_only_result_after_exit(self):
+        for exit_code, terminal, body in (
+                (1, "api_error", "无法回答"), (1, "completed", ""), (0, None, "declined")):
+            with self.subTest(exit_code=exit_code, terminal=terminal):
+                adapter = ClaudeAdapter(*self.options, enabled=True, session_evidence=True)
+                session = "319d322a-a582-459c-abd0-e2d7676cad1b"
+                process = Mock(returncode=exit_code)
+                payload = {"type": "result", "subtype": "success", "is_error": True,
+                           "stop_reason": "refusal", "terminal_reason": terminal,
+                           "result": body, "session_id": session, "diagnostic": "private"}
+                process.communicate.return_value = (json.dumps(payload), "private stderr")
+                with patch("claude_adapter.subprocess.run", return_value=self.auth), \
+                     patch("claude_adapter.subprocess.Popen", return_value=process) as launch, \
+                     patch("session_evidence.prepare_session_evidence", return_value=True):
+                    adapter.submit("task", "declined", _session_id=session)
+                    result = self.wait_job(adapter, "declined")
+                    self.assertTrue(adapter.submit("task", "declined")["replayed"])
+                launch.assert_called_once()
+                self.assertEqual(result.get("content_status"), "refused")
+                self.assertEqual(result["output"], body)
+                self.assertTrue(result["session_bound"])
+                self.assertTrue(result["local_exit_confirmed"])
+                self.assertNotIn("private", repr(result))
+
+    def test_refusal_marker_cannot_override_conflicting_or_incomplete_evidence(self):
+        base = {"type": "result", "subtype": "success", "is_error": True,
+                "stop_reason": "refusal", "result": "private error text"}
+        for override in ({"api_error_status": 429}, {"api_error_status": 500},
+                         {"api_error_status": False}, {"api_error": "no_credential"},
+                         {"terminal_reason": "aborted_streaming"}, {"type": "assistant"},
+                         {"subtype": "unexpected"}, {"result": None}, {"is_error": 1}):
+            with self.subTest(override=override):
+                self._check_api_error({**base, **override})
+        for code in (None, False, -9, 2):
+            self._check_api_error(base, exit_code=code)
+        self._check_api_error(dict(base, session_id="other"), session=True)
+        self._check_api_error(json.dumps(base)[:-1] + ', "stop_reason":"end_turn"}')
+
     def test_nonzero_unstructured_error_remains_uncertain(self):
         adapter = ClaudeAdapter(*self.options, enabled=True)
         process = Mock(returncode=1)

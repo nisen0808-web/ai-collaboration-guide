@@ -1,7 +1,7 @@
-"""Portable, credential-agnostic task ledger for a future provider adapter.
+"""Coordinate Claude and Grok jobs through caller-supplied adapters.
 
-This module deliberately contains no provider integration or network access.
-Adapters supplied by the caller must prove their own routing and authorization.
+The SQLite ledger tracks reservations, receipts and review decisions.
+Adapters handle client authentication, execution and output retention.
 """
 
 from __future__ import annotations
@@ -81,7 +81,7 @@ EXIT_UNCONFIRMED = frozenset({
 # Startup diagnostics supplied by the trusted entry point, never by a provider.
 SETUP_ISSUES = frozenset({
     "cli_not_found", "invalid_configuration", "local_state_unavailable",
-    "session_evidence_model_invalid",
+    "session_evidence_model_invalid", "unsafe_ledger_permissions",
 })
 INSPECTION_REASONS = frozenset({
     "inspection_format_unknown", "extensions_present_or_unknown",

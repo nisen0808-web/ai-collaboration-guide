@@ -28,6 +28,14 @@ The adapter checks `is_error`, process exit and the structured HTTP status.
 It reports fixed categories for known rejections. Ambiguous API errors stay
 uncertain. Neither outcome triggers another submission.
 
+For [declined turns](https://code.claude.com/docs/en/agent-sdk/python#resultmessage),
+Claude Code may set `is_error` to true and `terminal_reason` to `api_error`
+even when `stop_reason` is `refusal`. After validating the result, the
+coordinator reports `refused` and preserves the available `result` string
+as partial output. This JSON mode does not recover earlier assistant messages
+if that string is empty. Conflicting API error labels or HTTP status fields
+prevent disclosure of the body.
+
 Use dedicated directories supplied by the user for the CLI profile and work
 space. The CLI can read and write its own files there. This implementation does
 not itself read the profile or a credentials file, but cannot guarantee that

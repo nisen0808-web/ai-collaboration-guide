@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "core"))
 
 from coordinator import Coordinator  # noqa: E402
+from ledger_privacy import ledger_permission_issue  # noqa: E402
 from mcp_stdio import serve  # noqa: E402
 from claude.durable_claude import DurableClaudeAdapter as ClaudeAdapter  # noqa: E402
 from claude import durable_claude as claude_ledger  # noqa: E402
@@ -168,9 +169,18 @@ def codex_registry_available(cli: str, env: dict[str, str]) -> bool:
 
 
 def _setup_issue(error: Exception) -> str:
+    if ledger_permission_issue(error):
+        return "unsafe_ledger_permissions"
     if isinstance(error, (ValueError, TypeError)):
         return "invalid_configuration"
     return "local_state_unavailable"
+
+
+_LEDGER_HINT = (
+    "Check ownership of the ledger, SQLite sidecars and their directory. "
+    "Wait for all jobs to finish and back up first. Check Windows access permissions or "
+    "use 0700 for private directories and 0600 for files on POSIX."
+)
 
 
 def build_adapters(args: argparse.Namespace, issues: dict | None = None) -> dict:
@@ -548,9 +558,18 @@ def main(argv: list[str] | None = None) -> int:
         data = Path(args.data_dir).expanduser().resolve()
         # The read-only Claude ledger exists solely to query old tasks. This
         # startup fact must survive an unavailable or locked status probe.
-        core = Coordinator(data / "requests.sqlite3", adapters=adapters,
-                           unconfigured_providers=("claude",) if invalid_claude else (),
-                           setup_issues=issues)
+        try:
+            core = Coordinator(data / "requests.sqlite3", adapters=adapters,
+                               unconfigured_providers=("claude",) if invalid_claude else (),
+                               setup_issues=issues)
+        except Exception as error:
+            if not ledger_permission_issue(error):
+                raise
+            print("Unable to start the local collaboration service. unsafe_ledger_permissions. "
+                  + _LEDGER_HINT, file=sys.stderr)
+            return 1
+        if "unsafe_ledger_permissions" in issues.values():
+            print(_LEDGER_HINT, file=sys.stderr)
         for stream in (sys.stdin, sys.stdout):
             if hasattr(stream, "reconfigure"):
                 stream.reconfigure(encoding="utf-8", errors="strict")
