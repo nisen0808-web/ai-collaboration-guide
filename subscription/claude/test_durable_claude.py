@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 import durable_claude as durable
+from readonly_ledger import ReadOnlyClaudeLedger
 
 
 class DurableTests(unittest.TestCase):
@@ -44,6 +45,76 @@ class DurableTests(unittest.TestCase):
         self.insert("existing", "reserved")
         self.assertEqual(a.poll("existing")["status"], "submission_uncertain")
         self.assertEqual(a.poll("missing")["status"], "submission_uncertain")
+
+    def test_lost_database_is_not_recreated_by_worker_poll_or_submit(self):
+        a = self.adapter()
+        a.db.rename(self.state / "previous.sqlite3")
+        with patch("durable_claude.subprocess.Popen", side_effect=AssertionError("must not run")) as launch:
+            durable._run_worker(str(self.state), "lost")
+            self.assertIsNone(a.find_job("lost"))
+            self.assertEqual(ReadOnlyClaudeLedger(self.state).poll("lost")["status"], "submission_uncertain")
+            with self.assertRaises(sqlite3.OperationalError):
+                a.submit("task", "lost")
+        self.assertFalse(a.db.exists())
+        launch.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ledger modes")
+    def test_claude_ledger_permissions_apply_to_reads_and_writes(self):
+        self.state.chmod(0o755)
+        a = self.adapter()
+        self.assertEqual(a.db.stat().st_mode & 0o077, 0)
+        self.insert("private", "running")
+        a.db.chmod(0o644)
+        reader = ReadOnlyClaudeLedger(self.state)
+        self.assertIsNone(a.find_job("private"))
+        self.assertIsNone(reader.find_job("private"))
+        self.assertIsNone(durable.blocking_jobs(str(self.state)))
+        self.assertEqual(durable.operator_release(str(self.state), "private"), "ledger_unavailable")
+        with self.assertRaises(sqlite3.OperationalError):
+            self.adapter()
+        self.state.chmod(0o700)
+        self.assertEqual(self.adapter().find_job("private"), "private")
+        self.assertEqual(reader.find_job("private"), "private")
+        self.assertEqual(a.db.stat().st_mode & 0o777, 0o644)
+        a.db.chmod(0o664)
+        self.assertIsNone(reader.find_job("private"))
+        self.assertIsNone(a.find_job("private"))
+
+    def test_api_rejections_persist_only_fixed_codes_and_never_relaunch(self):
+        a = self.adapter(max_concurrency=1)
+        auth = SimpleNamespace(returncode=0, stdout=json.dumps(
+            {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}))
+        for status, code in ((401, "login_required"), (403, "provider_permission_error"),
+                             (429, "rate_limited"), (500, None), (None, None)):
+            with self.subTest(status=status):
+                job_id = f"request-{status}"
+                with patch("durable_claude.subprocess.Popen") as spawn:
+                    self.assertEqual(a.submit("task", job_id)["status"], "queued")
+                raw = spawn.return_value.stdin.write.call_args.args[0]
+                fake_input = SimpleNamespace(buffer=io.BytesIO(raw))
+                cli = Mock(returncode=1)
+                cli.communicate.return_value = (json.dumps({
+                    "type": "result", "subtype": "success", "is_error": True,
+                    "terminal_reason": "api_error", "api_error_status": status,
+                    "result": "sensitive diagnostic"}), "sensitive stderr")
+                with patch("durable_claude.sys.stdin", fake_input), \
+                     patch("durable_claude.time", SimpleNamespace(time=time.time, sleep=lambda _: time.sleep(.005))), \
+                     patch("claude_adapter.check_client", return_value=("2.1.285", None)), \
+                     patch("claude_adapter.subprocess.run", return_value=auth), \
+                     patch("claude_adapter.subprocess.Popen", return_value=cli) as launch:
+                    durable._run_worker(str(self.state), job_id)
+                    self.assertTrue(self.adapter().submit("task", job_id)["replayed"])
+                launch.assert_called_once()
+                for ledger in (a, ReadOnlyClaudeLedger(self.state)):
+                    result = ledger.poll(job_id)
+                    self.assertEqual(result["status"], "failed" if code else "submission_uncertain")
+                    if code:
+                        self.assertEqual(result["error"], code)
+                    self.assertNotIn("sensitive", repr(result))
+                    self.assertNotIn("output", result)
+                self.assertEqual(a.status()["local_active"], 0)
+                self.assertNotIn(b"sensitive", a.db.read_bytes())
+                self.assertFalse((self.state / (job_id + ".result.json")).exists())
 
     def test_local_capacity_is_serialized_and_busy_is_not_submitted(self):
         a = self.adapter(max_concurrency=1)

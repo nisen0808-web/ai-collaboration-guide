@@ -13,14 +13,16 @@ import sys
 import threading
 import time
 
-from coordinator import MAX_TASK_UTF8_BYTES, PAIR_PROVIDERS, Coordinator, InputError
+from coordinator import (MAX_REQUEST_KEY_CHARS, MAX_TASK_UTF8_BYTES, PAIR_PROVIDERS,
+                         Coordinator, InputError, task_size, validate_request_key)
 
 
 # A single task byte may occupy six JSON characters as a Unicode escape.
 # Leave room for the key, JSON-RPC envelope and line terminator.
 MAX_LINE_BYTES = 2 * 6 * MAX_TASK_UTF8_BYTES + 8192
-_PAIR_KEY = {"type": "string", "minLength": 1, "maxLength": 200,
-             "description": "Stable key for the pair. Do not include secrets or task text."}
+_KEY = {"type": "string", "minLength": 1, "maxLength": MAX_REQUEST_KEY_CHARS,
+        "description": "Stable nonblank request key. Do not include secrets or task text."}
+_PAIR_KEY = {**_KEY, "description": "Stable nonblank pair key. Do not include secrets or task text."}
 _PAIR_TASK = {"type": "string", "minLength": 1, "maxLength": MAX_TASK_UTF8_BYTES,
               "description": "Independent, nonblank task text up to 100000 UTF-8 bytes."}
 _DECISION = {"type": "string", "enum": ["accepted", "rejected"]}
@@ -29,14 +31,20 @@ _REF = {"type": "string", "pattern": "^[0-9a-f]{32}$",
                         "Issuing a reference requires an observed local client exit.")}
 
 TOOLS = [
-    {"name": "collab_status", "description": "Show adapter configuration; not proof of login or billing.",
+    {"name": "collab_status",
+     "description": ("Probe adapter configuration and local activity. Adapters may update local records "
+                     "of pre-launch failures. This does not verify login, quota or billing."),
+     "annotations": {"readOnlyHint": False, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
-    {"name": "collab_submit", "description": "Reserve a request and ask its adapter to submit it once.",
+    {"name": "collab_submit",
+     "description": ("Reserve a request locally and send the task to the selected provider once. "
+                     "Check the original request key if uncertain. Never resubmit automatically."),
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": {
          "provider": {"type": "string", "enum": ["claude", "grok"]},
-         "task": {"type": "string", "minLength": 1, "maxLength": 100000,
+         "task": {"type": "string", "minLength": 1, "maxLength": MAX_TASK_UTF8_BYTES,
                   "description": "New tasks for either provider must also fit 100000 UTF-8 bytes; an existing matching request key can still replay its prior receipt."},
-         "request_key": {"type": "string", "minLength": 1, "maxLength": 200}},
+         "request_key": _KEY},
          "required": ["provider", "task", "request_key"], "additionalProperties": False}},
     {"name": "collab_submit_pair",
      "description": ("Submit two independent tasks once. Claude receives only claude_task and Grok only "
@@ -53,12 +61,18 @@ TOOLS = [
      "annotations": {"readOnlyHint": True, "openWorldHint": False},
      "inputSchema": {"type": "object", "properties": {"request_key": _PAIR_KEY},
                      "required": ["request_key"], "additionalProperties": False}},
-    {"name": "collab_check", "description": "Read an existing request; never submit it again.",
-     "inputSchema": {"type": "object", "properties": {"request_key": {"type": "string"}},
+    {"name": "collab_check",
+     "description": ("Read a stored local receipt, including job identifiers, without polling adapters. "
+                     "Status may be stale. Keep identifiers private."),
+     "annotations": {"readOnlyHint": True, "openWorldHint": False},
+     "inputSchema": {"type": "object", "properties": {"request_key": _KEY},
                      "required": ["request_key"], "additionalProperties": False}},
-    {"name": "collab_result", "description": "Query the existing provider job and return available output without re-submitting.",
+    {"name": "collab_result",
+     "description": ("Poll an existing job through its adapter without resubmitting. Returns available "
+                     "output and updates local status. A new read can replace or invalidate a review_ref."),
+     "annotations": {"readOnlyHint": False, "idempotentHint": False, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": {"provider": {"type": "string", "enum": ["claude", "grok"]},
-         "request_key": {"type": "string"}}, "required": ["provider", "request_key"], "additionalProperties": False}},
+         "request_key": _KEY}, "required": ["provider", "request_key"], "additionalProperties": False}},
     {"name": "collab_review_and_finish",
      "description": ("Finish a settled pair by recording both content decisions locally. At least one "
                      "member must be accepted. For each acceptance, supply the review_ref from the latest "
@@ -72,15 +86,22 @@ TOOLS = [
 ]
 
 
-def _validate_pair_text(value: object, *, max_chars: int, max_bytes: int | None = None) -> None:
-    if not isinstance(value, str) or not value.strip() or len(value) > max_chars:
-        raise InputError("invalid pair text")
-    try:
-        size = len(value.encode("utf-8"))
-    except UnicodeError:
-        raise InputError("invalid pair text") from None
-    if max_bytes is not None and size > max_bytes:
-        raise InputError("task exceeds UTF-8 byte limit")
+# Identifiers, task text, review references and arbitrary exception messages
+# must never be included in a diagnostic. Unknown codes stay generic.
+_INPUT_MESSAGES = {
+    "invalid_arguments": "Invalid tool or arguments. Check the required fields and values.",
+    "input_too_large": f"Each new task must fit {MAX_TASK_UTF8_BYTES} UTF-8 bytes.",
+    "request_key_too_long": f"A request key must fit {MAX_REQUEST_KEY_CHARS} characters.",
+    "request_key_conflict": "This request key already identifies different input. Check the original request.",
+    "provider_mismatch": "Use the provider recorded for this request key.",
+    "pair_not_found": "No pair found in this ledger. Check the original pair key. Do not resubmit.",
+    "pair_unsettled": "Both members must be settled before review. Check their original jobs.",
+    "review_ref_invalid": "Supply a valid review_ref for each accepted member only.",
+    "review_ref_stale": "This reference is no longer valid for this member. For an open pair, review its latest collab_result.",
+    "review_ineligible": "Only a successful member with a current review_ref can be accepted.",
+    "review_conflict": "This pair is already closed with different decisions.",
+    "no_accepted_content": "Both decisions reject the content. Closure requires at least one acceptance.",
+}
 
 
 def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=None) -> dict:
@@ -91,13 +112,12 @@ def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=No
     if name == "collab_submit" and set(arguments) == {"provider", "task", "request_key"}:
         return core.submit(**arguments)
     if name in ("collab_submit_pair", "collab_snapshot", "collab_review_and_finish"):
-        _validate_pair_text(arguments.get("request_key"), max_chars=200)
+        validate_request_key(arguments.get("request_key"))
     if name == "collab_submit_pair" and set(arguments) == {"claude_task", "grok_task", "request_key", "independent"}:
         if arguments["independent"] is not True:
             raise InputError("pair tasks must be independent")
         for provider in PAIR_PROVIDERS:
-            _validate_pair_text(arguments[f"{provider}_task"], max_chars=MAX_TASK_UTF8_BYTES,
-                                max_bytes=MAX_TASK_UTF8_BYTES)
+            task_size(arguments[f"{provider}_task"])
         return core.submit_pair(**arguments, slots=submit_slots)
     if name == "collab_snapshot" and set(arguments) == {"request_key"}:
         return core.snapshot(**arguments)
@@ -110,10 +130,14 @@ def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=No
                 expected.add(field)
                 ref = arguments.get(field)
                 if not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{32}", ref):
-                    raise InputError("invalid review reference")
+                    raise InputError("invalid review reference", code="review_ref_invalid")
             elif decision != "rejected":
                 raise InputError("invalid decision")
-        if set(arguments) == expected and "accepted" in (arguments["claude_decision"], arguments["grok_decision"]):
+            elif f"{provider}_ref" in arguments:
+                raise InputError("unexpected review reference", code="review_ref_invalid")
+        if set(arguments) == expected:
+            if "accepted" not in (arguments["claude_decision"], arguments["grok_decision"]):
+                raise InputError("no accepted content", code="no_accepted_content")
             return core.review_and_finish(**arguments)
     if name == "collab_check" and set(arguments) == {"request_key"}:
         return core.get(**arguments)
@@ -144,7 +168,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.2.1"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.2.2"},
                       "instructions": ("Coordinate the user's task: perform substantive work yourself, "
                           "assign suitable independent work or verification to Claude and Grok, and retrieve "
                           "and assess their actual results. Share only task-relevant information, use a unique "
@@ -166,8 +190,10 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                       "structuredContent": output, "isError": False}
         else:
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Method not found"}}
-    except InputError:
-        result = {"content": [{"type": "text", "text": "Invalid request or conflicting request key."}], "isError": True}
+    except InputError as exc:
+        code = exc.code if type(exc.code) is str and exc.code in _INPUT_MESSAGES else "invalid_arguments"
+        result = {"content": [{"type": "text", "text": _INPUT_MESSAGES[code]}],
+                  "structuredContent": {"error": code}, "isError": True}
     except Exception:
         # Never echo unknown exceptions, tasks, or local paths to the client.
         result = {"content": [{"type": "text", "text": "Operation failed; submission status may be uncertain."}], "isError": True}

@@ -32,6 +32,16 @@ _INSPECT_KEYS = ("hooks", "plugins", "mcpServers", "skills", "lspServers", "proj
 _MAX_TASK_BYTES = 100_000
 _MAX_RESULT_BYTES = 256_000
 
+# An empty allowlist can select the CLI defaults. Use a nonempty filter
+# and remove its one member as well (denylist takes precedence). Keep
+# permission denial independent of client-specific tool display names.
+_TOOL_FILTER = "grep"
+_REMOVE_TOOLS = ",".join((
+    _TOOL_FILTER, "run_terminal_cmd", "read_file", "list_dir", "search_replace",
+    "write", "web_search", "web_fetch", "x_search", "task", "Agent", "lsp",
+    "bash", "read", "edit", "glob",
+))
+
 
 class GrokAdapter:
     """In-process worker; job recovery after parent restart is unavailable."""
@@ -198,7 +208,7 @@ class GrokAdapter:
             prompt, output = work / "task.txt", work / "output.txt"
             argv = [str(self.cli), "--model", self.model, "--reasoning-effort", self.effort,
                     "--prompt-file", str(prompt), "--session-id", job_id, "--output-format", "plain",
-                    "--tools", "", "--disallowed-tools", "bash,read,write,edit,glob,grep,web_search,web_fetch,task,lsp",
+                    "--tools", _TOOL_FILTER, "--disallowed-tools", _REMOVE_TOOLS,
                     "--deny", "*", "--permission-mode", "dontAsk", "--disable-web-search",
                     "--no-subagents", "--no-plan", "--max-turns", "2"]
             self._update(job_id, status="running", phase="inspection")

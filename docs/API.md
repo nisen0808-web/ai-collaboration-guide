@@ -62,7 +62,9 @@ export GROK_MODEL='<Grok 模型 ID>'
 python3 collaborate.py --ask-keys --confirm-paid
 ```
 
-在提示时输入一行任务。若想改用 UTF-8 文件，先在本地保存任务，在上面的命令中追加 `--task-file task.txt`。支持 UTF-8 BOM。空任务、无效 UTF-8 或超过 20,000 个字符的任务会在发送前被拦截。
+短任务可在提示时输入一行。**长任务和多行任务请直接使用文件**。将原文保存为 UTF-8，在上面的命令中追加 `--task-file task.txt`。支持 UTF-8 BOM。空任务、无效 UTF-8 或超过 20,000 个字符的任务会在发送前被拦截。
+
+[Linux 终端的规范输入模式](https://man7.org/linux/man-pages/man3/termios.3.html)可能丢弃超出一行缓存的内容，仍向程序返回换行符。交互输入缺少行尾换行，或正文达到 4,095 个 UTF-8 字节（macOS 保守取 1,023 字节）时，脚本在读取密钥和联网前停止。终端设置各异，低于阈值也不能保证原文无损。文件和管道不受这一行阈值限制。
 
 <details>
 <summary>使用环境变量、Windows 管道与发送前检查</summary>

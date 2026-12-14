@@ -125,20 +125,36 @@ class PairTests(unittest.TestCase):
     def test_private_text_not_in_ledger_or_passive_snapshot(self):
         self.adapters["grok"].submit.side_effect = RuntimeError("sensitive-diagnostic")
         self.send()
+        ref = self.read("claude")["review_ref"]
+        for adapter in self.adapters.values():
+            adapter.reset_mock()
         with patch.object(self.c, "_connect", side_effect=AssertionError("read/write connection")):
             snap = self.c.snapshot("batch")
+            receipt = self.c.get(snap["members"]["claude"]["request_key"])
+        self.assertEqual(receipt["status"], "succeeded")
         self.assertEqual(snap["members"]["grok"]["status"], "submission_uncertain")
         for adapter in self.adapters.values():
-            adapter.poll.assert_not_called()
+            self.assertFalse(adapter.mock_calls)
         self.assertNotIn("job_id", snap["members"]["claude"])
-        ref = self.read("claude")["review_ref"]
-        self.assertNotIn(ref, json.dumps(self.c.snapshot("batch")))
+        self.assertNotIn(ref, json.dumps([snap, receipt]))
         with closing(sqlite3.connect(self.db)) as conn:
             stored = "\n".join(conn.iterdump())
         for text in ("first-body", "second-body", "claude-answer", "sensitive-diagnostic"):
-            self.assertNotIn(text, stored + json.dumps(snap))
+            self.assertNotIn(text, stored + json.dumps([snap, receipt]))
         with self.assertRaises(InputError):
             self.finish(ref)
+
+    def test_passive_lookups_cannot_write_or_create_a_missing_database(self):
+        with self.c._read_db(timeout=2) as conn:
+            self.assertEqual(conn.execute("PRAGMA query_only").fetchone()[0], 1)
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute("CREATE TABLE should_fail (id INTEGER)")
+        missing = self.db.with_name("missing.db")
+        with patch.object(self.c, "path", str(missing)):
+            for lookup in (self.c.get, self.c.snapshot):
+                with self.assertRaises(sqlite3.OperationalError):
+                    lookup("batch")
+                self.assertFalse(missing.exists())
 
     def test_review_requires_latest_result_and_both_decisions_are_atomic(self):
         self.send()

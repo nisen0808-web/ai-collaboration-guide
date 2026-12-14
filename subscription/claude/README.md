@@ -18,15 +18,23 @@ It cannot detect silent changes in a future client. See the [error codes](../REA
 Account, subscription and billing settings remain under the user's control.
 Login status does not prove the eventual billing route or rule out extra usage
 charges. The CLI, managed settings and account configuration can affect billing.
-No automatic fallback to an API key or alternate model is implemented here.
+The adapter sets `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` and passes
+`switchModelsOnFlag: false` via `--settings`. Prefer 2.1.312 or newer.
+Check actual execution records because the client and managed policy determine
+whether these settings take effect. See [model switching](https://code.claude.com/docs/en/model-config#ask-before-switching).
+
+For a failed final API call, the CLI can still return `subtype: success`.
+The adapter checks `is_error`, process exit and the structured HTTP status.
+It reports fixed categories for known rejections. Ambiguous API errors stay
+uncertain. Neither outcome triggers another submission.
 
 Use dedicated directories supplied by the user for the CLI profile and work
 space. The CLI can read and write its own files there. This implementation does
 not itself read the profile or a credentials file, but cannot guarantee that
 the CLI will never use system-managed configuration or other OS facilities.
 
-Jobs live in memory. A lost process means status is uncertain, not permission to
-resubmit. The coordinator must reserve IDs persistently and avoid automatic
+The base adapter tracks jobs in memory. After process loss, check the original
+receipt and do not resubmit. The coordinator must reserve IDs persistently and avoid automatic
 retries. A slow model process first reports `submission_uncertain`, remains
 running, and can later return a result from that same process. The warning
 threshold does not kill the process. The in-process worker is not a durable
@@ -63,13 +71,12 @@ Delete the entire state directory only after every job is complete or manually
 reconciled and its results are no longer needed; never remove active or unknown
 jobs as a way to retry them.
 
-The local detached-worker test has only checked a synthetic Python process on
-the test machine. Some operating-system or host job policies may terminate a
-child when its parent exits; process loss stays uncertain and does not prove a
-task was never sent. Real provider recovery and private-directory permissions
-have not been verified.
+Keep Codex open until you collect results. An isolated Windows test with a
+real Codex app-server and a simulated client lost the detached worker when
+the host exited. Process loss does not prove the task was never sent.
 
-All included tests are offline and mock or replace the Claude CLI. No real
-provider task has been run. Anthropic's human clarification of public third-party
-orchestration is pending; this is not a public release and has not been approved
-for distribution.
+The included tests are offline. See [verification history](../EVIDENCE.md)
+for earlier real Windows tasks and the limits of current verification.
+Each user signs in directly with the official CLI. Review Anthropic's
+[current terms and guidance](https://code.claude.com/docs/en/legal-and-compliance)
+for your use case. This project makes no claim of vendor approval.

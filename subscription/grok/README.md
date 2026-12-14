@@ -20,13 +20,21 @@ some legitimate setups may therefore be rejected. Inspection metadata is
 marked unverified. Verify the installed CLI's flags before use.
 The user must explicitly select and verify the official executable and model.
 
+The adapter narrows `--tools` to `grep` and also removes it with
+`--disallowed-tools`. The removal list includes native IDs such as
+`run_terminal_cmd` and `read_file`. The
+[CLI filtering rules](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md#tool-filtering)
+give the removal list priority and allow some MCP meta-tools to remain.
+Keep the independent permission checks and `--deny "*"` in place.
+Plain output alone cannot establish that the model finished every step.
+
 The adapter passes the selected `--reasoning-effort` unchanged. The [CLI guide](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md)
 lists `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Only choose a
 level offered for the selected model and account. Client evidence compares the
 requested ID with both summary and usage. The sole additional mapping accepts
 `grok-4.7-build` for a request for `grok-4.7`. Missing evidence stays unverified.
 
-Important limitations before release: this implementation uses temporary task
+This implementation uses temporary task
 files; Windows ACL protection has not been independently verified. It captures
 inspection output in memory and does not enforce a streaming size cap. It does
 not verify CLI binary authenticity, effective managed configuration, account
@@ -47,8 +55,10 @@ The coordinator separately checked those records against its quality policy;
 the earlier tested revision did not perform that check automatically. The damaged-ledger recovery paths were tested offline;
 this successful task does not establish their behavior. The new effort options
 have only been tested offline. This does not establish privacy, billing or cross-platform
-compatibility. Do not use this candidate for real tasks until it has been
-independently reviewed.
+compatibility. See [verification history](../EVIDENCE.md) for the tested
+revisions. Use a dedicated profile and send a real test only with permission.
+On Windows, keep Codex open until results are collected. An isolated host
+shutdown test interrupted the simulated client and left a slot occupied.
 
 For a new successful, complete task, the adapter attempts to inspect only its
 own UUID-bound official client session metadata and usage records. When those

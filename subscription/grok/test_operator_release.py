@@ -274,7 +274,7 @@ class OperatorReleaseTests(unittest.TestCase):
 
     def test_listing_existing_ledger_does_not_create_job_directory(self):
         root = Path(self.temp.name).resolve() / "list-only"
-        root.mkdir()
+        root.mkdir(mode=0o700)
         db = root / "grok-jobs.sqlite3"
         with closing(sqlite3.connect(db)) as con, con:
             con.execute(subject._SCHEMA)

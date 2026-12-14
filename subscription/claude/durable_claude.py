@@ -26,6 +26,12 @@ else:
     # Detached execution uses this file as a script; Python then adds its
     # containing directory rather than the package parent to sys.path.
     from claude_adapter import ClaudeAdapter, PRELAUNCH_ERRORS, child_environment, _absolute, _stored_model_quality, _stored_session_quality
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+if __package__ and "." in __package__:
+    from ..ledger_privacy import checked_database
+else:
+    from ledger_privacy import checked_database
 
 _TASK_ID = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
 _WORKER_SCRIPT = str(Path(__file__).resolve())
@@ -129,7 +135,9 @@ def _worker_identity_state(pid, identity) -> str:
 
 @contextmanager
 def _connect(db: Path):
-    connection = sqlite3.connect(str(db), timeout=10)
+    # Only initialization may create the ledger. Never silently replace an
+    # absent ledger while polling or running a detached worker.
+    connection = sqlite3.connect(checked_database(db).as_uri() + "?mode=rw", uri=True, timeout=10)
     connection.row_factory = sqlite3.Row
     try:
         with connection:
@@ -162,14 +170,9 @@ def _existing_ledger(state_dir) -> Path | None:
     state = Path(_absolute(state_dir))
     db = state / "jobs.sqlite3"
     try:
-        if (state.is_symlink() or not state.is_dir() or
-            getattr(state.lstat(), "st_file_attributes", 0) & 0x400 or
-            db.is_symlink() or not db.is_file() or
-            getattr(db.lstat(), "st_file_attributes", 0) & 0x400):
-            return None
-    except OSError:
+        return checked_database(db)
+    except (OSError, sqlite3.Error):
         return None
-    return db
 
 
 def blocking_jobs(state_dir) -> list[dict] | None:
@@ -267,7 +270,7 @@ class DurableClaudeAdapter:
         self.model, self.effort, self.enabled = model, effort, enabled
         self.session_evidence = session_evidence
         self.timeout, self.max_concurrency = timeout_seconds, max_concurrency
-        self.db = self.state_dir / "jobs.sqlite3"
+        self.db = checked_database(self.state_dir / "jobs.sqlite3", create=True)
         with _connect(self.db) as con:
             con.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, "
                         "status TEXT NOT NULL, error TEXT, heartbeat REAL, output_file TEXT)")

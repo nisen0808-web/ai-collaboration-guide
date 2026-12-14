@@ -152,7 +152,10 @@ class LedgerTests(unittest.TestCase):
                 launch.assert_not_called()
             # Only the built-in adapter's versioned, task-bound evidence can
             # reconcile the original receipt after local storage recovers.
-            self.assertEqual(adapter.status()["local_available_slots"], 1)
+            # The status probe itself can flush a deferred ledger write.
+            self.assertFalse(adapter.proves_prelaunch_aborted(result["task_id"], result["job_id"]))
+            self.assertEqual(coordinator.status()["providers"]["grok"]["local_available_slots"], 1)
+            self.assertTrue(adapter.proves_prelaunch_aborted(result["task_id"], result["job_id"]))
             recovered = coordinator.result("grok", "request-key")
             self.assertEqual(recovered["status"], "not_submitted")
             self.assertEqual(recovered["reason"], "state_write_failed")
@@ -799,7 +802,7 @@ Coordinator(sys.argv[1], {"grok": blocked}).submit("grok", "task", "key")
             c = Coordinator(self.db, {"claude": adapter})
             for index, error in enumerate(("worker_unavailable", "worker_setup_failed", "input_too_large",
                                            "claude_version_too_old", "claude_version_unavailable",
-                                           "claude_print_mode_unverified",
+                                           "claude_print_mode_unverified", "provider_permission_error",
                                            "synthetic-private")):
                 with self.subTest(error=error):
                     job_id, key = "job-" + str(index), "key-" + str(index)

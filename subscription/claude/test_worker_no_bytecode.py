@@ -20,6 +20,8 @@ class WorkerBytecodeTests(unittest.TestCase):
             source.mkdir()
             for name in ("durable_claude.py", "claude_adapter.py"):
                 shutil.copyfile(Path(durable.__file__).parent / name, source / name)
+            shutil.copyfile(Path(durable.__file__).resolve().parents[1] / "ledger_privacy.py",
+                            source.parent / "ledger_privacy.py")
             profile, work, state = (root / name for name in ("profile", "work", "state"))
             for directory in (profile, work, state):
                 directory.mkdir()

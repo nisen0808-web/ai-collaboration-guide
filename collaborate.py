@@ -95,6 +95,10 @@ def sanitized_usage(value):
 MAX_TASK_BYTES = MAX_TASK_CHARS * 4 + 4
 
 
+class TerminalInputIncomplete(ValueError):
+    """A terminal can discard bytes before Python sees the input."""
+
+
 def valid_key(key):
     """Headers must be non-empty printable ASCII, without whitespace or controls."""
     return isinstance(key, str) and 1 <= len(key) <= 4096 and all(33 <= ord(ch) <= 126 for ch in key)
@@ -127,8 +131,16 @@ def read_task(task_file, stdin_utf8):
     if sys.stdin.isatty():
         if hasattr(sys.stdin, "reconfigure"):
             sys.stdin.reconfigure(encoding="utf-8", errors="strict")
-        print("Enter the task on one line and press Enter:", file=sys.stderr, flush=True)
-        return sys.stdin.readline(MAX_TASK_CHARS + 1)
+        print("Enter a short task on one line and press Enter. For long tasks use --task-file:",
+              file=sys.stderr, flush=True)
+        line = sys.stdin.readline(MAX_TASK_CHARS + 1)
+        # Linux canonical input can silently discard everything following
+        # 4095 bytes and still deliver a newline. Check bytes, not characters.
+        limit = 1023 if sys.platform == "darwin" else 4095
+        if (not line.endswith("\n") or
+                len(line.removesuffix("\n").removesuffix("\r").encode("utf-8")) >= limit):
+            raise TerminalInputIncomplete()
+        return line
     # PowerShell may already have replaced Chinese with ASCII question marks.
     # UTF-8 decoding cannot recover the original text; explicit opt-in only.
     if os.name == "nt" and not stdin_utf8:
@@ -439,6 +451,10 @@ def main(argv=None):
         task = read_task(args.task_file, args.stdin_utf8)
         # Reject isolated surrogate characters before a network request is sent.
         task.encode("utf-8", errors="strict")
+    except TerminalInputIncomplete:
+        print("Terminal input may be truncated. Use --task-file with the original UTF-8 text. "
+              "No requests sent.", file=sys.stderr)
+        return 2
     except (OSError, UnicodeError, ValueError):
         print("Task input invalid or not verified as UTF-8; no requests sent. "
               "On Windows use --task-file or an interactive terminal; "

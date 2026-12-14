@@ -11,6 +11,44 @@ import collaborate as m
 
 
 class PreflightChecks(unittest.TestCase):
+    def test_interactive_boundary_checks_utf8_before_keys_or_network(self):
+        for platform, line in (("linux", "a" * 4095 + "\n"), ("linux", "文" * 1365 + "\n"),
+                               ("linux", "no terminator"), ("darwin", "a" * 1023 + "\n")):
+            stdin, stderr = io.StringIO(line), io.StringIO()
+            with self.subTest(platform=platform, length=len(line)), \
+                 mock.patch.object(sys, "platform", platform), mock.patch.object(sys, "stdin", stdin), \
+                 mock.patch.object(stdin, "isatty", return_value=True), mock.patch.object(sys, "stderr", stderr), \
+                 mock.patch.object(m, "ask_keys") as ask, mock.patch.object(m, "request_json") as send:
+                self.assertEqual(m.main(["--confirm-paid", "--ask-keys"]), 2)
+                ask.assert_not_called()
+                send.assert_not_called()
+                self.assertIn("--task-file", stderr.getvalue())
+                self.assertIn("truncated", stderr.getvalue())
+
+    def test_interactive_guard_does_not_limit_files_or_pipes(self):
+        task = "文" * 2604 + "\n"
+        with mock.patch.object(sys, "stdin", io.StringIO(task)):
+            self.assertEqual(m.read_task(None, True), task)
+        with mock.patch.object(Path, "open", return_value=io.BytesIO(task.encode())):
+            self.assertEqual(m.read_task("input.txt", False), task)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical TTY")
+    def test_linux_kernel_truncation_never_reaches_preflight(self):
+        import pty
+        import select
+        import termios
+        master, slave = pty.openpty()
+        with os.fdopen(master, "wb", buffering=0) as writer, os.fdopen(slave, encoding="utf-8") as reader:
+            flags = termios.tcgetattr(slave)
+            flags[3] = (flags[3] | termios.ICANON) & ~termios.ECHO
+            termios.tcsetattr(slave, termios.TCSANOW, flags)
+            for payload in (b"x" * 6004, ("文" * 2604).encode()):
+                self.assertEqual(writer.write(payload + b"\n"), len(payload) + 1)
+                self.assertTrue(select.select([slave], [], [], 3)[0])
+                with mock.patch.object(sys, "stdin", reader), mock.patch.object(sys, "stderr", io.StringIO()), \
+                     self.assertRaises((m.TerminalInputIncomplete, UnicodeError)):
+                    m.read_task(None, False)
+
     def test_paid_confirmation_cannot_be_abbreviated(self):
         with mock.patch.object(m, "read_task") as read, mock.patch.object(m, "request_json") as send, \
              mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as raised:

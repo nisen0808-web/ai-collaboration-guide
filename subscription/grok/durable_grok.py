@@ -21,6 +21,13 @@ import tempfile
 import threading
 import uuid
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if __package__ and "." in __package__:
+    from ..ledger_privacy import checked_database
+else:
+    from ledger_privacy import checked_database
+
 if __package__:
     from .grok_adapter import GrokAdapter, _MAX_TASK_BYTES, _NETWORK_ENV_NAMES
 else:
@@ -190,12 +197,13 @@ class _Ledger:
         self.db = root / "grok-jobs.sqlite3"
         if self.db.exists() and not _not_reparse(self.db):
             raise ValueError("invalid job database")
+        checked_database(self.db, create=True)
         with self._connect() as con:
             con.execute(_SCHEMA)
 
     @contextmanager
     def _connect(self):
-        con = sqlite3.connect(str(self.db), timeout=5)
+        con = sqlite3.connect(checked_database(self.db).as_uri() + "?mode=rw", uri=True, timeout=5)
         con.row_factory = sqlite3.Row
         try:
             yield con
@@ -496,7 +504,7 @@ class _OperatorLedger(_Ledger):
 
     @contextmanager
     def _connect(self):
-        con = sqlite3.connect(self.db.as_uri() + "?mode=rw", uri=True, timeout=5)
+        con = sqlite3.connect(checked_database(self.db).as_uri() + "?mode=rw", uri=True, timeout=5)
         con.row_factory = sqlite3.Row
         try:
             yield con
@@ -508,7 +516,7 @@ class _OperatorLedger(_Ledger):
             con.close()
 
     def blocking(self):
-        con = sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True, timeout=5)
+        con = sqlite3.connect(checked_database(self.db).as_uri() + "?mode=ro", uri=True, timeout=5)
         con.row_factory = sqlite3.Row
         try:
             rows = self._active_rows(con)
@@ -523,6 +531,10 @@ def _existing_ledger(state_root) -> _OperatorLedger | None:
     root = Path(state_root)
     db = root / "grok-jobs.sqlite3"
     if not root.is_absolute() or not root.is_dir() or not _not_reparse(root) or not db.is_file() or not _not_reparse(db):
+        return None
+    try:
+        checked_database(db)
+    except sqlite3.Error:
         return None
     return _OperatorLedger(root)
 

@@ -54,6 +54,7 @@ class DurableTests(unittest.TestCase):
         isolated_dir.mkdir()
         for source in source_dir.glob("*.py"):
             shutil.copyfile(source, isolated_dir / source.name)
+        shutil.copyfile(source_dir.parent / "ledger_privacy.py", self.base / "ledger_privacy.py")
         with mock.patch.object(subject, "__file__", str(isolated_dir / "durable_grok.py")):
             command = subject._worker_command(self.root, "not-a-job")
         # The production worker receives a whitelist without PYTHON* flags.

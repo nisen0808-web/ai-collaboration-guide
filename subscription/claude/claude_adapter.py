@@ -26,6 +26,14 @@ PRELAUNCH_ERRORS = frozenset({
     "claude_version_unavailable", "claude_version_too_old", "claude_print_mode_unverified",
     "subscription_login_unavailable", "preflight_error", "session_evidence_unavailable",
 })
+# These are observations about the last request, never proof that no earlier
+# work ran, a quota was exhausted, or the requested model is unavailable.
+_API_REJECTIONS = {
+    400: "provider_reported_error", 401: "login_required",
+    402: "provider_reported_error", 403: "provider_permission_error",
+    404: "provider_reported_error", 413: "provider_reported_error",
+    422: "provider_reported_error", 429: "rate_limited",
+}
 _NETWORK_ENV_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                       "http_proxy", "https_proxy", "all_proxy", "no_proxy",
                       "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR")
@@ -79,7 +87,8 @@ def child_environment(source: Mapping, profile_dir: str, work_dir: str) -> dict[
     env.update({"CLAUDE_CONFIG_DIR": profile, "HOME": work, "USERPROFILE": work,
                 "TEMP": work, "TMP": work, "DISABLE_AUTOUPDATER": "1",
                 "CLAUDE_CODE_MAX_RETRIES": "0", "CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES": "0",
-                "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1"})
+                "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",
+                "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1"})
     # Keep the profile's own customizations out of a collaboration task:
     # documented safe mode skips CLAUDE.md, skills, plugins, hooks, MCP
     # servers and auto memory while login keeps working. The two narrower
@@ -94,14 +103,19 @@ def child_environment(source: Mapping, profile_dir: str, work_dir: str) -> dict[
 def _print_options_compatible(help_text: str) -> bool:
     """Detect advertised CLI changes only. Help cannot prove the billing route."""
     # The normal help includes unrelated defaults and mentions of --bare in
-    # other options. Inspect only the wrapped print and bare option entries.
+    # other options. Inspect only the relevant wrapped option entries.
     entries = re.split(r"(?m)^[ \t]{0,8}(?=-[A-Za-z],\s+--|--[A-Za-z])", help_text)
     options = [" ".join(item.split()) for item in entries]
     bare = [s for s in options if s.startswith("--bare ")]
     prints = [s for s in options if re.match(r"-p,\s*--print ", s)]
     prompts = [s for s in options if s.startswith("--permission-prompts ")]
+    settings = [s for s in options if re.match(r"(?:-[A-Za-z],\s*)?--settings(?:\s|$)", s)]
     if (len(bare) != 1 or len(prints) != 1 or
             len(prompts) != 1 or any(re.match(r"(?:-[a-zA-Z],\s*)?--no-bare\b", s) for s in options)):
+        return False
+    # Help can advertise --settings but cannot attest that a particular
+    # client or managed policy honors switchModelsOnFlag.
+    if not settings:
         return False
     choices = re.search(r"choices:\s*([^)]+)", prompts[0], re.I)
     if not re.search(r"\bnone\b", choices[1] if choices else prompts[0]):
@@ -196,6 +210,38 @@ def _unambiguous_json(text: str) -> object:
     def invalid_number(_):
         raise ValueError("invalid number")
     return json.loads(text, object_pairs_hook=unique_pairs, parse_constant=invalid_number)
+
+
+def _reported_error(payload: dict) -> str | None:
+    """Classify a confirmed CLI error without inspecting any message text."""
+    subtype = payload.get("subtype")
+    terminal = payload.get("terminal_reason")
+    status = payload.get("api_error_status")
+    detail = payload.get("api_error")
+    # Some clients also attach an opaque error label. Never parse its
+    # contents or infer a status from it. A nested error may conflict.
+    if ((detail is not None and not (isinstance(detail, str) and terminal == "api_error"))
+            or (terminal is not None and not isinstance(terminal, str))):
+        return None
+    # Claude Code uses the success envelope for a failed final API request.
+    # The status is an optional *top-level integer*. Never guess from the
+    # body, stderr, a nested object, a refusal or a conflicting terminal flag.
+    # CLI errors can carry the synthetic stop reason "stop_sequence".
+    if subtype == "success":
+        if (payload.get("type") == "result" and type(status) is int
+                and terminal in (None, "api_error")
+                and payload.get("stop_reason") in (None, "stop_sequence")):
+            return _API_REJECTIONS.get(status)
+        return None
+    if status is not None or terminal in ("completed", "api_error"):
+        return None
+    # Preserve older bare error results and known loop-level errors.
+    if ((subtype is None and terminal is None and payload.get("type") in (None, "result"))
+            or (payload.get("type") == "result" and subtype in (
+                "error_max_turns", "error_during_execution", "error_max_budget_usd",
+                "error_max_structured_output_retries"))):
+        return "provider_reported_error"
+    return None
 
 
 def _stored_model_quality(value: object, requested_model: str | None = None) -> dict:
@@ -409,7 +455,8 @@ class ClaudeAdapter:
         # This is the first potential model submission. Never retry after here.
         command = [self.cli_path, "-p", "--model", self.model, "--effort", self.effort,
                    "--output-format", "json", "--tools", "", "--permission-prompts", "none",
-                   "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+                   "--setting-sources", "", "--settings", '{"switchModelsOnFlag":false}',
+                   "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
         command.extend(["--session-id", session] if session else ["--no-session-persistence"])
         process_exit_confirmed = False
         try:
@@ -444,16 +491,14 @@ class ClaudeAdapter:
                 # collect evidence only after it has committed the result.
                 self._update(job_id, session_quality=session_quality)
                 self._update(job_id, quality_verification={**_stored_model_quality(None), **session_quality})
+            if session and (not isinstance(payload, dict) or payload.get("session_id") != session):
+                self._update(job_id, status="submission_uncertain", error="invalid_provider_response",
+                             local_exit_confirmed=process_exit_confirmed)
+                return
             if isinstance(payload, dict) and payload.get("is_error") is True:
-                error_subtypes = {"error_max_turns", "error_during_execution", "error_max_budget_usd",
-                                  "error_max_structured_output_retries"}
-                subtype = payload.get("subtype")
-                structured_error = (payload.get("type") in (None, "result")
-                                    and (subtype is None or
-                                         (payload.get("type") == "result" and isinstance(subtype, str)
-                                          and subtype in error_subtypes)))
-                self._update(job_id, status="failed" if process_exit_confirmed and structured_error else "submission_uncertain",
-                             error="provider_reported_error" if structured_error else "invalid_provider_response",
+                error = _reported_error(payload) if process_exit_confirmed else None
+                self._update(job_id, status="failed" if error else "submission_uncertain",
+                             error=error or "invalid_provider_response",
                              local_exit_confirmed=process_exit_confirmed)
                 return
             if not process_exit_confirmed or process.returncode != 0:
@@ -462,11 +507,9 @@ class ClaudeAdapter:
                 return
             if (not isinstance(payload, dict) or payload.get("type") != "result"
                     or payload.get("subtype") != "success" or payload.get("is_error") is not False
+                    or payload.get("api_error_status") is not None or payload.get("api_error") is not None
+                    or payload.get("terminal_reason") not in (None, "completed")
                     or not isinstance(payload.get("result"), str)):
-                self._update(job_id, status="submission_uncertain", error="invalid_provider_response",
-                             local_exit_confirmed=process_exit_confirmed)
-                return
-            if session and payload.get("session_id") != session:
                 self._update(job_id, status="submission_uncertain", error="invalid_provider_response",
                              local_exit_confirmed=process_exit_confirmed)
                 return

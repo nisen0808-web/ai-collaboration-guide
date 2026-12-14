@@ -180,7 +180,7 @@ class EntryPointTests(unittest.TestCase):
     def test_invalid_session_model_reads_original_ledger_and_wal_without_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp, "claude-jobs")
-            state.mkdir()
+            state.mkdir(mode=0o700)
             db = state / "jobs.sqlite3"
             writer = sqlite3.connect(str(db))
             self.addCleanup(writer.close)

@@ -16,7 +16,8 @@ contain sensitive information, so do not place secrets or private text in
 those fields. A locally running process may still see task text in memory.
 
 An adapter object may be injected by application code and provides
-`submit(task=..., task_id=...) -> dict` and repeatable, read-only `poll(job_id)`.
+`submit(task=..., task_id=...) -> dict` and repeatable `poll(job_id)`.
+Polling may reconcile local state but must never dispatch work.
 Submit must return `queued`/`running` with `job_id`, `not_submitted`, or
 `submission_uncertain`. Poll returns one of those states or a final status,
 and successful output must be a string. A poll cannot turn a known job receipt
@@ -47,6 +48,16 @@ provider accepted a request. The front end returns server-busy when its bounded
 worker capacity is exhausted, without processing that call.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
+
+## Tool behavior in MCP 0.2.2
+
+`collab_check` and `collab_snapshot` open the ledger read-only and do not poll
+adapters. Their snapshots may be stale. `collab_status` can persist pending
+pre-launch failures. `collab_result` can update state and invalidate or
+replace a review reference. Only the first two tools advertise a read-only
+hint. Hosts decide how to handle [MCP annotations](https://modelcontextprotocol.io/specification/2025-11-25/schema#toolannotations).
+Invalid calls return fixed [error codes](../README.md#请求错误码) in
+`structuredContent.error` and a short message in `content`.
 
 ## Independent pairs (since MCP 0.2.0)
 

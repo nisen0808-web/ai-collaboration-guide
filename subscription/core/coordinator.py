@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -17,14 +18,25 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if __package__ and "." in __package__:
+    from ..ledger_privacy import checked_database
+else:
+    from ledger_privacy import checked_database
+
 
 class InputError(ValueError):
-    pass
+    def __init__(self, message: str, *, code: str = "invalid_arguments"):
+        super().__init__(message)
+        # The transport maps only known codes to public, fixed messages.
+        self.code = code
 
 
 # Shared limit for newly submitted Claude and Grok tasks. Existing requests
 # created under the former character-based limit remain replayable.
 MAX_TASK_UTF8_BYTES = 100_000
+MAX_REQUEST_KEY_CHARS = 200
 _TOKEN_IN_MODEL = re.compile(
     r"(?:sk-(?:ant|proj)-[A-Za-z0-9_-]{10,}|xai-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{10,})",
     re.I,
@@ -50,7 +62,7 @@ POLL_ERRORS = frozenset({
     "subscription_unavailable", "unknown_job", "subscription_login_unavailable",
     "claude_version_unavailable", "claude_version_too_old", "claude_print_mode_unverified",
     "preflight_error", "provider_process_failed", "invalid_provider_response",
-    "provider_reported_error", "provider_slow", "provider_result_unavailable",
+    "provider_reported_error", "provider_permission_error", "provider_slow", "provider_result_unavailable",
     "inspection_unavailable", "unexpected_or_unknown_extensions", "process_still_running",
     "cli_failed", "empty_result", "execution_unverified", "job_state_unavailable",
     "worker_error", "worker_unavailable", "worker_setup_failed", "input_too_large",
@@ -77,6 +89,31 @@ INSPECTION_REASONS = frozenset({
     "subagents_disable_unverified", "agent_state_conflict_or_unknown",
     "metadata_format_unknown", "unknown_nonempty_container",
 })
+
+
+def validate_request_key(key: object) -> None:
+    if not isinstance(key, str) or not key.strip():
+        raise InputError("invalid request_key")
+    if len(key) > MAX_REQUEST_KEY_CHARS:
+        raise InputError("request_key too long", code="request_key_too_long")
+    try:
+        key.encode("utf-8")
+    except UnicodeError:
+        raise InputError("invalid request_key") from None
+
+
+def task_size(task: object, *, allow_historical: bool = False) -> int:
+    if not isinstance(task, str) or not task.strip():
+        raise InputError("invalid task")
+    if len(task) > MAX_TASK_UTF8_BYTES:
+        raise InputError("task exceeds character limit", code="input_too_large")
+    try:
+        size = len(task.encode("utf-8"))
+    except UnicodeError:
+        raise InputError("invalid task") from None
+    if not allow_historical and size > MAX_TASK_UTF8_BYTES:
+        raise InputError("task exceeds UTF-8 byte limit", code="input_too_large")
+    return size
 
 
 def _canonical(value: dict) -> str:
@@ -164,7 +201,7 @@ class Coordinator:
     def __init__(self, db_path: str | Path, adapters: dict[str, Any] | None = None, *, status_timeout: float = 1.5,
                  unconfigured_providers: tuple[str, ...] = (),
                  setup_issues: dict[str, str] | None = None):
-        self.path = str(db_path)
+        self.path = str(checked_database(Path(db_path), create=True))
         self.adapters = dict(adapters or {})
         self.status_timeout = max(0.0, min(float(status_timeout), 5.0))
         # Trusted startup configuration, not a live provider observation.
@@ -179,7 +216,8 @@ class Coordinator:
         self._initialise()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=10)
+        db = checked_database(Path(self.path))
+        conn = sqlite3.connect(db.as_uri() + "?mode=rw", uri=True, timeout=10)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -189,6 +227,19 @@ class Coordinator:
         try:
             with conn:
                 yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _read_db(self, *, timeout: int):
+        # A missing database must not be recreated by a passive lookup.
+        uri = checked_database(Path(self.path)).as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            yield conn
         finally:
             conn.close()
 
@@ -271,9 +322,8 @@ class Coordinator:
         return {"providers": values}
 
     def get(self, request_key: str) -> dict:
-        if not isinstance(request_key, str) or not request_key or len(request_key) > 200:
-            raise InputError("invalid request_key")
-        with self._db() as conn:
+        validate_request_key(request_key)
+        with self._read_db(timeout=10) as conn:
             row = conn.execute("SELECT task_id, provider, status, job_id, reason FROM requests WHERE request_key = ?", (request_key,)).fetchone()
         if row is None:
             return {"status": "not_found"}
@@ -287,30 +337,23 @@ class Coordinator:
         return result
 
     @staticmethod
-    def _validate(provider: str, task: str, request_key: str) -> tuple[int, str]:
+    def _validate(provider: str, task: str, request_key: str, *, allow_historical: bool = False) -> tuple[int, str]:
         if provider not in ("claude", "grok"):
             raise InputError("unsupported provider")
-        if not isinstance(task, str) or not task.strip() or len(task) > 100_000:
-            raise InputError("invalid task")
-        if not isinstance(request_key, str) or not request_key.strip() or len(request_key) > 200:
-            raise InputError("invalid request_key")
-        try:
-            request_key.encode("utf-8", errors="strict")
-            task_bytes = task.encode("utf-8", errors="strict")
-            digest = hashlib.sha256(_canonical({"provider": provider, "task": task}).encode("utf-8")).hexdigest()
-        except UnicodeError:
-            raise InputError("invalid task") from None
-        return len(task_bytes), digest
+        validate_request_key(request_key)
+        size = task_size(task, allow_historical=allow_historical)
+        digest = hashlib.sha256(_canonical({"provider": provider, "task": task}).encode("utf-8")).hexdigest()
+        return size, digest
 
     def submit(self, provider: str, task: str, request_key: str) -> dict:
-        size, digest = self._validate(provider, task, request_key)
+        size, digest = self._validate(provider, task, request_key, allow_historical=True)
         task_id = uuid.uuid4().hex
         with self._db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             old = conn.execute("SELECT * FROM requests WHERE request_key = ?", (request_key,)).fetchone()
             if old:
                 if old["digest"] != digest:
-                    raise InputError("request_key already used for different input")
+                    raise InputError("request_key already used for different input", code="request_key_conflict")
                 replay = dict(old)
                 replay.pop("digest", None)
                 replay["replayed"] = True
@@ -321,7 +364,7 @@ class Coordinator:
             # request key, so previously accepted long UTF-8 tasks can still
             # replay their original receipt without starting new work.
             if size > MAX_TASK_UTF8_BYTES:
-                raise InputError("task exceeds UTF-8 byte limit")
+                raise InputError("task exceeds UTF-8 byte limit", code="input_too_large")
             conn.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'dispatching', NULL, NULL)",
                          (request_key, digest, task_id, provider))
         return self._dispatch(provider, task, request_key, task_id)
@@ -375,8 +418,6 @@ class Coordinator:
             raise InputError("independent tasks required")
         tasks = {"claude": claude_task, "grok": grok_task}
         validated = {p: self._validate(p, tasks[p], request_key) for p in PAIR_PROVIDERS}
-        if any(size > MAX_TASK_UTF8_BYTES for size, _ in validated.values()):
-            raise InputError("task exceeds UTF-8 byte limit")
         digest = hashlib.sha256(_canonical({p: validated[p][1] for p in PAIR_PROVIDERS}).encode()).hexdigest()
         jobs = {}
         with self._db() as conn:
@@ -384,7 +425,7 @@ class Coordinator:
             old = conn.execute("SELECT digest,provider FROM requests WHERE request_key=?", (request_key,)).fetchone()
             if old:
                 if old["provider"] != "pair" or old["digest"] != digest:
-                    raise InputError("request_key conflict")
+                    raise InputError("request_key conflict", code="request_key_conflict")
             else:
                 # The parent occupies the ordinary request namespace too. A
                 # previous single-submit client cannot spend the same key again.
@@ -439,12 +480,11 @@ class Coordinator:
 
     @staticmethod
     def _batch_rows(conn, request_key):
-        if not isinstance(request_key, str) or not request_key.strip() or len(request_key) > 200:
-            raise InputError("invalid pair key")
+        validate_request_key(request_key)
         parent = conn.execute("SELECT task_id,status FROM requests WHERE provider='pair' AND request_key=?",
                               (request_key,)).fetchone()
         if not parent:
-            raise InputError("unknown pair")
+            raise InputError("unknown pair", code="pair_not_found")
         rows = conn.execute("""SELECT r.request_key,r.task_id,r.provider,r.status,r.reason,
                                       m.review_ref,m.decision
                                FROM pair_members m JOIN requests r ON m.request_key=r.request_key
@@ -456,15 +496,8 @@ class Coordinator:
 
     def snapshot(self, request_key: str) -> dict:
         """Read only the last saved receipts, without adapter calls or output."""
-        uri = Path(self.path).resolve().as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=2)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA query_only=ON")
-            conn.execute("BEGIN")
+        with self._read_db(timeout=2) as conn:
             state, members = self._batch_rows(conn, request_key)
-        finally:
-            conn.close()
         for item in members.values():
             item.pop("review_ref")
             if item["status"] == "dispatching":
@@ -478,20 +511,25 @@ class Coordinator:
         with self._db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             state, members = self._batch_rows(conn, request_key)
-            if "accepted" not in (claude_decision, grok_decision):
-                raise InputError("no accepted content")
+            if claude_decision == grok_decision == "rejected":
+                raise InputError("no accepted content", code="no_accepted_content")
             for provider, (decision, ref) in reviews.items():
                 item = members[provider]
-                if item["status"] not in REVIEWABLE or decision not in ("accepted", "rejected"):
-                    raise InputError("unfinished or invalid review")
-                if decision == "accepted":
-                    if (item["status"] != "succeeded" or not isinstance(ref, str)
-                            or not ref or ref != item["review_ref"]):
-                        raise InputError("missing or stale result reference")
-                elif ref is not None:
-                    raise InputError("unexpected result reference")
+                if decision not in ("accepted", "rejected"):
+                    raise InputError("invalid review")
+                if item["status"] not in REVIEWABLE:
+                    raise InputError("unfinished review", code="pair_unsettled")
                 if state == "completed" and item["decision"] != decision:
-                    raise InputError("conflicting review")
+                    raise InputError("conflicting review", code="review_conflict")
+                if decision == "accepted":
+                    if item["status"] != "succeeded":
+                        raise InputError("member did not succeed", code="review_ineligible")
+                    if not isinstance(ref, str) or not ref:
+                        raise InputError("missing result reference", code="review_ref_invalid")
+                    if ref != item["review_ref"]:
+                        raise InputError("stale result reference", code="review_ref_stale")
+                elif ref is not None:
+                    raise InputError("unexpected result reference", code="review_ref_invalid")
             if state == "pair_registered":
                 for p, (decision, _) in reviews.items():
                     conn.execute("UPDATE pair_members SET decision=? WHERE request_key=?",
@@ -505,8 +543,9 @@ class Coordinator:
     def result(self, provider: str, request_key: str) -> dict:
         """Query the original job without resubmitting and return available text.
 
-        Provider adapters must retain output and implement repeatable, read-only
-        poll(job_id). The ledger stores status and job id, never output text.
+        Provider adapters must retain output and never dispatch from poll(job_id).
+        Polling can reconcile local records. This method updates job state and
+        may replace a review reference, but never stores output text.
         """
         if provider not in ("claude", "grok"):
             raise InputError("unsupported provider")
@@ -514,7 +553,7 @@ class Coordinator:
         if current.get("status") == "not_found":
             return current
         if current.get("provider") != provider:
-            raise InputError("provider does not match request")
+            raise InputError("provider does not match request", code="provider_mismatch")
         if current.get("status") == "not_submitted":
             return current
         adapter = self.adapters.get(provider)

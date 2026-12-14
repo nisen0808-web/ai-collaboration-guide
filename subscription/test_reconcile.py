@@ -81,6 +81,24 @@ class SetupIssueTests(unittest.TestCase):
 
 
 class ReconcileTests(unittest.TestCase):
+    def test_reconcile_uses_same_data_root_as_serve_but_rejects_linked_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            data, alias = root / "state", root / "alias"
+            data.mkdir(mode=0o700)
+            try:
+                alias.symlink_to(data, target_is_directory=True)
+            except OSError:
+                self.skipTest("directory links unavailable")
+            db = data / "grok-jobs.sqlite3"
+            with closing(sqlite3.connect(db)) as con, con:
+                con.execute(ai_team.grok_ledger._SCHEMA)
+            code, out, _ = self.run_main("reconcile", "grok", "--data-dir", str(alias))
+            self.assertEqual(code, 0)
+            self.assertIn("No job holds", out)
+            real = db.rename(data / "other.sqlite3")
+            db.symlink_to(real)
+            self.assertEqual(self.run_main("reconcile", "grok", "--data-dir", str(alias))[0], 1)
     def run_main(self, *argv):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
@@ -100,7 +118,7 @@ class ReconcileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp).resolve()
             state = data / "claude-jobs"
-            state.mkdir()
+            state.mkdir(mode=0o700)
             with closing(sqlite3.connect(state / "jobs.sqlite3")) as con, con:
                 con.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, "
                             "status TEXT NOT NULL, error TEXT, heartbeat REAL, output_file TEXT)")
@@ -155,7 +173,7 @@ class ReconcileTests(unittest.TestCase):
                 ledger = ai_team.claude_ledger if provider == "claude" else ai_team.grok_ledger
                 if provider == "claude":
                     state = data / "claude-jobs"
-                    state.mkdir()
+                    state.mkdir(mode=0o700)
                     db = state / "jobs.sqlite3"
                     with closing(sqlite3.connect(db)) as con, con:
                         con.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, "

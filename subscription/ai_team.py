@@ -265,7 +265,9 @@ _RELEASE_MESSAGES = {
 
 def reconcile(args: argparse.Namespace) -> int:
     """Read or carefully release one job; never submit or kill a process."""
-    data = Path(os.path.abspath(os.fspath(Path(args.data_dir).expanduser())))
+    # Resolve only the selected root just as serve does. Individual job
+    # directories and ledgers still undergo the adapter's link checks.
+    data = Path(args.data_dir).expanduser().resolve()
     ledger, state = ((claude_ledger, data / "claude-jobs") if args.provider == "claude"
                      else (grok_ledger, data))
     if args.release is None:

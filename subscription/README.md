@@ -7,7 +7,7 @@
 
 **当前是开发候选。** 早期版本在 Windows 上完成过两家的简短真实任务。当前版本的测试范围和限制见[验证记录](EVIDENCE.md)。离线测试不能证明真实账号可用，跨平台与异常恢复也未完整验收。
 
-## 使用方式（待真实验收）
+## 使用方式
 
 准备 Python 3.11 或更新版本、Codex，以及官方 Claude Code 2.1.285 或更新版本及 Grok Build 命令行客户端。由使用者自行完成各客户端的账号登录，不向聊天发送密码、验证码、令牌或 API 密钥。
 
@@ -76,13 +76,21 @@ python ai_team.py install --grok-model 可用模型名
 
 `--bare` 不使用订阅登录，官方已预告未来可能将其设为 `-p` 的默认模式。适配器不传 `--bare`，也不继承 `CLAUDE_CODE_SIMPLE`。检查会拦截帮助中可识别的变化。客户端未在帮助中披露的行为、托管策略或实际账单仍需另行核实。
 
+适配器还传入 `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` 和 `--settings '{"switchModelsOnFlag":false}'`。建议使用 [2.1.312](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21312) 或更新版本。启动检查要求客户端列出 `--settings`。这些设置用于限制[遇到标记后切换模型](https://code.claude.com/docs/en/model-config#ask-before-switching)，执行时仍要核对实际记录，不能仅凭参数认定模型未切换。
+
+运行时遇到 [Claude 结构化错误](https://code.claude.com/docs/en/agent-sdk/python#resultmessage)，即使 `subtype` 为 `success`，也先检查 `is_error`。确认本机进程退出，且结果字段一致时，401 对应 `login_required`，403 对应 `provider_permission_error`，429 对应 `rate_limited`。400、402、404、413、422 统一为 `provider_reported_error`，不凭状态码猜测模型或余额。缺少可核对状态的 API 错误、408、5xx 和矛盾报文仍按提交不明处理。失败和不明都不自动重发。
+
 ### Grok 模型和思考强度
 
 [官方 CLI 指南](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md)列出的通用档位为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。安装器校验拼写，适配器按原值传参。具体选项取决于客户端、模型与账号。[Grok 4.7](https://docs.grok.com/build/agents-window/models/grok-4-7) 只列 `low`、`medium`、`high` 和 `xhigh`。
 
 核验时比对请求、会话摘要与用量记录中的模型 ID，并检查实际记录的强度。仅保留[历史样本](EVIDENCE.md)支持的单向别名 `grok-4.7` → `grok-4.7-build`。其他模型要求完整 ID 相同，不按后缀猜测。字段缺失时不算通过。客户端记录匹配不能独立证明服务端思考强度。
 
+为减少无关工具调用，适配器用非空 `--tools grep` 限定范围，再用 `--disallowed-tools` 移除 `grep` 及已知工具 ID，保留 `--deny "*"`、`dontAsk` 和扩展预检。[工具过滤说明](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md#tool-filtering)提示，客户端仍可能显示 MCP 元工具。不能凭纯文本输出断定所有工具都已隐藏，或回答一定完整。
+
 ### 任务执行与恢复
+
+**Windows 上请等取回所有回答再退出 Codex 或重载连接。** 在[隔离测试](EVIDENCE.md)中，退出 Codex 的 app-server 同时中断了两家模拟任务。重开后先用原键查看 `collab_check` 或 `collab_snapshot`，再用成员原键查 `collab_result`。账本中的 `running` 可能滞后，进程退出也不能证明供应商没有接到任务。仍然占位时按下一节操作。
 
 服务向主控暴露任务提交、状态和结果查询接口。主控负责理解任务、独立执行、向两家分工、核实结果并向用户说明不可用或未完成的部分。一家较慢或不可用时，另一家仍应能继续。提交是否成功无法确认时不自动重投。慢任务达到等待阈值后标记为未确认，后台可继续等待原进程并回收结果；服务重启后可以按原任务查询，但进程被系统终止或结果丢失时无法保证恢复。
 
@@ -145,7 +153,7 @@ python legacy_reconcile.py release <账本路径> <私有对账单路径> --atte
 
 ## 双家协作流程
 
-MCP 0.2.1 保留原有单家工具。两项工作互不依赖、两家都可用时，主控可以用以下流程。若第二项要用第一项的结果，仍须分步提交。
+MCP 0.2.2 保留原有单家工具。两项工作互不依赖、两家都可用时，主控可以用以下流程。若第二项要用第一项的结果，仍须分步提交。
 
 1. 调用 `collab_submit_pair`。每家只收到自己对应的任务，每份最多 100,000 个 UTF-8 字节。下面是示例参数，实际新任务请换用唯一、不含私人信息的批次标识。
 
@@ -164,6 +172,22 @@ MCP 0.2.1 保留原有单家工具。两项工作互不依赖、两家都可用�
 
 一家失败时可以继续使用另一家的结果，必须说明哪家缺席。批次的 `completed` 仅表示内容取舍已记录，各家原状态仍保留。它不证明两家都成功、模型与强度已核验或费用已确认。合并操作不改变宿主的权限设置，不能保证只弹一次审批。
 
+### 请求错误码
+
+工具拒绝请求时，先看 `structuredContent.error`。错误提示只使用固定文案，不回显任务、标识、路径或异常原文。
+
+| 错误码 | 处理方法 |
+| --- | --- |
+| `input_too_large` / `request_key_too_long` | 每份新任务最多 100,000 个 UTF-8 字节，标识最多 200 个字符。 |
+| `request_key_conflict` / `provider_mismatch` | 核对原请求内容及供应商，保留原记录。 |
+| `pair_not_found` / `pair_unsettled` | 检查原账本和批次，等两家状态明确，不补发。 |
+| `review_ref_invalid` / `review_ref_stale` | 仅采纳的成员需要回执。若已过期，重新读取原任务的回答并核对。 |
+| `review_ineligible` / `review_conflict` | 检查成员是否成功、是否已经结项，不覆盖既有决定。 |
+| `no_accepted_content` | 两份都不采纳时不能结项，不为结项勉强采纳。 |
+| `invalid_arguments` | 检查工具名、必填字段及类型。 |
+
+只有 `collab_check` 和 `collab_snapshot` 标注为只读。`collab_status` 可能补记启动前的失败，`collab_result` 会更新状态并可能更换或撤销验收回执。实际审批由宿主控制。
+
 ## 状态与结果
 
 | 状态 | 含义 | 后续操作 |
@@ -177,6 +201,10 @@ MCP 0.2.1 保留原有单家工具。两项工作互不依赖、两家都可用�
 | `failed` | 本地记录明确失败 | 报告原因，不把失败或部分内容当成功 |
 
 ## 结果与隐私
+
+请为 `--data-dir` 选择本人的私有目录。Linux 和 macOS 建议目录权限 `0700`。新版以 `0600` 创建 SQLite 账本，拒绝其他用户可写的直接父目录，以及链接或不安全的账本和 SQLite 辅助文件。旧版 `0644` 账本在 `0755` 目录中会被拒绝。若升级后提示账本不可用，请先等工作结束，核对所有者并安全备份，再收紧专用目录和文件权限。程序不会自动改旧权限。Windows 请单独核对目录访问权限。
+
+服务和 `reconcile` 都先解析 `--data-dir` 指向的实际目录。对账时使用同一目录，核实链接目标未变化，不要把账本文件本身设为链接。
 
 任务文本会发送给所选供应商；只发送使用者允许分享的信息。运行产生的本机状态、客户端会话及供应商结果可能包含敏感内容，不要上传到公开仓库。Grok 的任务暂存在本机请求文件中；进程启动或删除失败时可能残留，不能保证自动清除。请确保本机数据目录仅对合适的账户开放；目录保护依赖操作系统权限。程序不内置作者的账号、登录状态、个人目录、历史任务、写作风格或个人模型偏好。
 

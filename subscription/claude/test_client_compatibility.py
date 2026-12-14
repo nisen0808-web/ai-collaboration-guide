@@ -13,6 +13,7 @@ HELP = """Usage: claude [options]
   --bare                  Minimal mode. Sets CLAUDE_CODE_SIMPLE=1.
   --permission-prompts <target>    Choose who answers prompts with
                                    --print: host or none
+  --settings <file-or-json>        Path to a settings JSON file or a JSON string
   -p, --print             Print response and exit
   --other                 Some default, except under --bare
 """
@@ -78,6 +79,8 @@ class ClientCompatibilityTests(unittest.TestCase):
             response(HELP.replace("<target>", "(choices: host, app)")),
             response(HELP.replace("host or none", "host only")),
             response(HELP.replace("--permission-prompts", "--other")),
+            response(HELP.replace("--settings", "--other")),
+            response(HELP.replace("--settings", "--settings-other")),
             response(HELP.replace("--bare ", "--different ")),
             response(HELP, code=1),
             response("private-path"),
@@ -92,16 +95,22 @@ class ClientCompatibilityTests(unittest.TestCase):
         for version in ("2.1.285 (Claude Code)\r\n", "2.1.327", "v2.2.0"):
             auth = response(json.dumps({"loggedIn": True, "authMethod": "claude.ai",
                                         "apiProvider": "firstParty", "subscriptionType": "pro"}))
-            result, run, launch = self.run_job(response(version), response(HELP), auth)
+            help_text = HELP.replace("Path to a settings JSON file or a JSON string", "設定") if version == "v2.2.0" else HELP
+            result, run, launch = self.run_job(response(version), response(help_text), auth)
             self.assertEqual(result["status"], "succeeded")
             self.assertEqual([c.args[0][1:] for c in run.call_args_list],
                              [["--version"], ["--help"], ["auth", "status"]])
             launch.assert_called_once()
             self.assertNotIn("--bare", launch.call_args.args[0])
             self.assertIn("-p", launch.call_args.args[0])
+            command = launch.call_args.args[0]
+            self.assertEqual(command.count("--settings"), 1)
+            self.assertEqual(json.loads(command[command.index("--settings") + 1]), {"switchModelsOnFlag": False})
+            self.assertEqual(command[command.index("--setting-sources") + 1], "")
             env = launch.call_args.kwargs["env"]
             self.assertNotIn("CLAUDE_CODE_SIMPLE", env)
             self.assertEqual(env["CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK"], "1")
+            self.assertEqual(env["CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"], "1")
             self.assertEqual(env["CLAUDE_CODE_MAX_RETRIES"], "0")
             self.assertEqual(env["CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES"], "0")
             self.assertTrue(all(c.kwargs["env"] == env for c in run.call_args_list))

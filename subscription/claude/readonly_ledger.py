@@ -11,12 +11,19 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import time
 
 if __package__:
     from .claude_adapter import _stored_model_quality, _stored_session_quality
 else:
     from claude_adapter import _stored_model_quality, _stored_session_quality
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+if __package__ and "." in __package__:
+    from ..ledger_privacy import checked_database
+else:
+    from ledger_privacy import checked_database
 
 _TASK_ID = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 _ACTIVE = ("reserved", "queued", "running", "submission_uncertain")
@@ -38,13 +45,8 @@ class ReadOnlyClaudeLedger:
     def _connection(self):
         # Do not create an absent ledger or follow a replacement/junction at
         # the ledger or state directory.  SQLite's mode=ro forbids DB writes.
-        for path in (self.state_dir, self.db):
-            stat = path.lstat()
-            if path.is_symlink() or getattr(stat, "st_file_attributes", 0) & 0x400:
-                raise OSError("unsafe ledger")
-        if not self.state_dir.is_dir() or not self.db.is_file():
-            raise OSError("ledger unavailable")
-        connection = sqlite3.connect(self.db.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+        db = checked_database(self.db)
+        connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=10)
         connection.row_factory = sqlite3.Row
         try:
             yield connection

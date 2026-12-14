@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from coordinator import Coordinator
+from coordinator import Coordinator, InputError
 from mcp_stdio import MAX_LINE_BYTES, handle, serve
 
 
@@ -25,21 +25,84 @@ class PairTransportTests(unittest.TestCase):
     def test_discovery_describes_effects_and_required_arguments(self):
         core = Mock()
         request = {"jsonrpc": "2.0", "id": 1, "method": "initialize"}
-        self.assertEqual(handle(core, request)["result"]["serverInfo"]["version"], "0.2.1")
+        self.assertEqual(handle(core, request)["result"]["serverInfo"]["version"], "0.2.2")
         request["method"] = "tools/list"
         tools = {item["name"]: item for item in handle(core, request)["result"]["tools"]}
         for name, readonly, external, required in (
+            ("collab_status", False, True, set()),
+            ("collab_submit", False, True, {"provider", "task", "request_key"}),
             ("collab_submit_pair", False, True, set(PAIR)),
             ("collab_snapshot", True, False, {"request_key"}),
+            ("collab_check", True, False, {"request_key"}),
+            ("collab_result", False, True, {"provider", "request_key"}),
             ("collab_review_and_finish", False, False, {"request_key", "claude_decision", "grok_decision"}),
         ):
             tool = tools[name]
             self.assertIs(tool["annotations"]["readOnlyHint"], readonly)
             self.assertIs(tool["annotations"]["openWorldHint"], external)
-            self.assertEqual(set(tool["inputSchema"]["required"]), required)
+            self.assertEqual(set(tool["inputSchema"].get("required", [])), required)
             self.assertFalse(tool["inputSchema"]["additionalProperties"])
+        self.assertIs(tools["collab_result"]["annotations"]["idempotentHint"], False)
         self.assertIs(tools["collab_submit_pair"]["inputSchema"]["properties"]["independent"]["const"], True)
         self.assertFalse(core.mock_calls)
+
+    def assert_tool_error(self, core, name, args, code):
+        result = handle(core, call(name, args))["result"]
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["structuredContent"], {"error": code})
+        self.assertTrue(result["content"][0]["text"])
+        self.assertNotIn("synthetic-private", json.dumps(result))
+        for key in ("claude_ref", "grok_ref"):
+            if args.get(key):
+                self.assertNotIn(args[key], json.dumps(result))
+
+    def test_input_diagnostics_do_not_echo_private_data_or_dispatch(self):
+        adapter = Mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            core = Coordinator(Path(tmp) / "db", {"claude": adapter, "grok": adapter})
+            key = {"request_key": "synthetic-private-key"}
+            single = {**key, "provider": "claude", "task": "synthetic-private-task"}
+            for task in ("synthetic-private" + "x" * 100000, "synthetic-private" + "汉" * 33334):
+                self.assert_tool_error(core, "collab_submit", {**single, "task": task}, "input_too_large")
+                for field in ("claude_task", "grok_task"):
+                    self.assert_tool_error(core, "collab_submit_pair", {**PAIR, **key, field: task}, "input_too_large")
+            for name, args in (("collab_submit", single), ("collab_submit_pair", PAIR),
+                               ("collab_check", key), ("collab_snapshot", key)):
+                self.assert_tool_error(core, name, {**args, "request_key": "synthetic-private" * 20},
+                                       "request_key_too_long")
+            self.assert_tool_error(core, "collab_snapshot", key, "pair_not_found")
+            review = {**key, "claude_decision": "accepted", "claude_ref": "a" * 32, "grok_decision": "rejected"}
+            self.assert_tool_error(core, "collab_review_and_finish", review, "pair_not_found")
+            self.assertEqual(core.get(key["request_key"]), {"status": "not_found"})
+            self.assertFalse(adapter.mock_calls)
+
+    def test_unknown_exceptions_and_diagnostic_codes_stay_private(self):
+        core = Mock()
+        for code in ("synthetic-private-code", "pair_not_found"):
+            core.snapshot.side_effect = InputError("synthetic-private-message", code=code)
+            self.assert_tool_error(core, "collab_snapshot", {"request_key": "x"},
+                                   "invalid_arguments" if code.startswith("synthetic") else code)
+        core.snapshot.side_effect = RuntimeError("synthetic-private-message")
+        result = handle(core, call("collab_snapshot", {"request_key": "x"}))["result"]
+        self.assertTrue(result["isError"])
+        self.assertNotIn("synthetic-private", json.dumps(result))
+
+    def test_conflicting_keys_do_not_start_or_replace_either_job(self):
+        adapter = Mock()
+        adapter.submit.return_value = {"status": "queued", "job_id": "job"}
+        with tempfile.TemporaryDirectory() as tmp:
+            core = Coordinator(Path(tmp) / "db", {"claude": adapter, "grok": adapter})
+            single = {"provider": "claude", "task": "original", "request_key": "synthetic-private-key"}
+            core.submit(**single)
+            self.assert_tool_error(core, "collab_submit", {**single, "task": "synthetic-private-change"},
+                                   "request_key_conflict")
+            self.assert_tool_error(core, "collab_submit_pair", {**PAIR, "request_key": single["request_key"]},
+                                   "request_key_conflict")
+            self.assert_tool_error(core, "collab_result", {"provider": "grok", "request_key": single["request_key"]},
+                                   "provider_mismatch")
+            self.assertTrue(core.submit(**single)["replayed"])
+            adapter.submit.assert_called_once()
+            adapter.poll.assert_not_called()
 
     def test_invalid_arguments_do_not_reach_coordinator(self):
         core = Mock()
@@ -97,7 +160,7 @@ class PairTransportTests(unittest.TestCase):
                 self.assertNotIn("review_ref", member)
                 self.assertNotIn("output", member)
             wrong = {**review, "grok_ref": review["claude_ref"]}
-            self.assertTrue(handle(core, call("collab_review_and_finish", wrong))["result"]["isError"])
+            self.assert_tool_error(core, "collab_review_and_finish", wrong, "review_ref_stale")
             self.assertEqual(invoke("collab_review_and_finish", review)["scope"], "content_only")
             self.assertTrue(invoke("collab_review_and_finish", review)["replayed"])
             for adapter in adapters.values():
@@ -133,6 +196,39 @@ class PairTransportTests(unittest.TestCase):
                 release.set()
                 # Wait for the late receipt before the temporary ledger is removed.
                 self.assertTrue(done.wait(4))
+
+    def test_review_failures_are_specific_and_leave_decisions_unchanged(self):
+        adapters = {"claude": Mock(), "grok": Mock()}
+        for provider, adapter in adapters.items():
+            adapter.submit.return_value = {"status": "queued", "job_id": provider}
+        adapters["claude"].poll.return_value = {"status": "succeeded", "output": "synthetic-private-answer",
+                                                "local_exit_confirmed": True}
+        adapters["grok"].poll.return_value = {"status": "refused"}
+        with tempfile.TemporaryDirectory() as tmp:
+            core = Coordinator(Path(tmp) / "db", adapters)
+            key, tool = "synthetic-private-key", "collab_review_and_finish"
+            members = core.submit_pair(**{**PAIR, "request_key": key})["members"]
+            claude = members["claude"]["request_key"]
+            old = core.result("claude", claude)["review_ref"]
+            ref = core.result("claude", claude)["review_ref"]
+            self.assertNotEqual(old, ref)
+            neither = {"request_key": key, "claude_decision": "rejected", "grok_decision": "rejected"}
+            review = {**neither, "claude_decision": "accepted", "claude_ref": ref}
+            self.assert_tool_error(core, tool, review, "pair_unsettled")
+            core.result("grok", members["grok"]["request_key"])
+            self.assert_tool_error(core, tool, neither, "no_accepted_content")
+            self.assert_tool_error(core, tool, {**review, "claude_ref": old}, "review_ref_stale")
+            self.assert_tool_error(core, tool, {**review, "claude_ref": "synthetic-private"}, "review_ref_invalid")
+            other = {**neither, "grok_decision": "accepted", "grok_ref": "f" * 32}
+            self.assert_tool_error(core, tool, other, "review_ineligible")
+            saved = core.snapshot(key)
+            self.assertEqual(saved["status"], "pair_registered")
+            self.assertTrue(all(m["decision"] is None for m in saved["members"].values()))
+            self.assertEqual(core.review_and_finish(**review)["status"], "completed")
+            self.assert_tool_error(core, tool, other, "review_conflict")
+            self.assertTrue(core.review_and_finish(**review)["replayed"])
+            for adapter in adapters.values():
+                adapter.submit.assert_called_once()
 
     def test_two_fully_escaped_tasks_fit_but_oversized_lines_are_rejected(self):
         core = Mock()

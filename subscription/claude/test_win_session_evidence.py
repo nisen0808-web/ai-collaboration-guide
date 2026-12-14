@@ -217,6 +217,7 @@ class SyntheticCli {
             Console.WriteLine("--bare Minimal mode");
             Console.WriteLine("-p, --print Print response");
             Console.WriteLine("--permission-prompts <target> choices: host, none");
+            Console.WriteLine("--settings <file-or-json> JSON string or file");
             return 0;
         }
         if (args.Length == 2 && args[0] == "auth" && args[1] == "status") {
@@ -226,6 +227,9 @@ class SyntheticCli {
         int i = Array.IndexOf(args, "--session-id");
         int m = Array.IndexOf(args, "--model");
         int e = Array.IndexOf(args, "--effort");
+        int s = Array.IndexOf(args, "--settings");
+        if (s < 0 || s + 1 >= args.Length || args[s + 1] != "{\"switchModelsOnFlag\":false}") return 13;
+        if (Environment.GetEnvironmentVariable("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK") != "1") return 14;
         if (i < 0 || m < 0 || e < 0 || i + 1 >= args.Length || m + 1 >= args.Length || e + 1 >= args.Length) return 10;
         Guid parsed;
         string id = args[i + 1];
