@@ -109,6 +109,42 @@ class DurableTests(unittest.TestCase):
                 self.assertEqual(reader.poll("original"), {"status": "submission_uncertain",
                                                             "error": "result_unavailable"})
 
+    def test_lost_claim_cannot_publish_or_replace_a_winning_answer(self):
+        adapter = self.adapter(session_evidence=True, max_concurrency=8)
+        for outcome in ("succeeded", "incomplete", "failed"):
+            for already_saved in (False, True):
+                job = outcome + ("-saved" if already_saved else "-active")
+                path = self.state / (job + ".result.json")
+                with self.subTest(job=job), patch.object(durable.subprocess, "Popen") as spawn:
+                    adapter.submit("task", job)
+                    raw = spawn.return_value.stdin.write.call_args.args[0]
+                    def lose_claim(_):
+                        with durable._connect(adapter.db) as con:
+                            con.execute("UPDATE worker_claims SET pid=pid+1 WHERE job_id=?", (job,))
+                            con.execute("UPDATE session_evidence_intents SET quality_json='{}' WHERE job_id=?", (job,))
+                            if already_saved:
+                                path.write_text(json.dumps({"job_id": job, "status": "succeeded",
+                                                            "output": "winner"}), encoding="utf-8")
+                                con.execute("UPDATE jobs SET status='succeeded',output_file=? WHERE id=?",
+                                            (path.name, job))
+                        return {"status": outcome, "job_id": job, "output": "stale", "session_bound": True,
+                                "local_exit_confirmed": True}
+                    with patch.object(durable.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw))), \
+                         patch.object(durable, "ClaudeAdapter") as client, \
+                         patch("session_evidence.collect_session_evidence") as collect:
+                        client.return_value.submit.return_value = {"status": "queued", "job_id": job}
+                        client.return_value.poll.side_effect = lose_claim
+                        durable._run_worker(str(self.state), job)
+                        client.return_value.poll.assert_called_once_with(job)
+                        collect.assert_not_called()
+                    with durable._connect(adapter.db) as con:
+                        self.assertEqual(con.execute("SELECT quality_json FROM session_evidence_intents "
+                                                     "WHERE job_id=?", (job,)).fetchone()[0], "{}")
+                    self.assertEqual(path.exists(), already_saved)
+                    if already_saved:
+                        for reader in (adapter, ReadOnlyClaudeLedger(self.state)):
+                            self.assertEqual(reader.poll(job)["output"], "winner")
+
     def test_lost_database_is_not_recreated_by_worker_poll_or_submit(self):
         a = self.adapter()
         a.db.rename(self.state / "previous.sqlite3")
@@ -525,12 +561,21 @@ class DurableTests(unittest.TestCase):
             def __init__(self, *_args, **_kwargs): pass
             def submit(self, task, task_id, **kwargs): return {"status": "queued", "job_id": task_id}
             def poll(self, job_id):
+                if fault == "terminal-race":
+                    with durable._connect(a.db) as con:
+                        con.execute("UPDATE jobs SET status='failed',error='provider_reported_error' WHERE id='boundary-job'")
                 return {"status": "succeeded", "output": "recoverable response",
                         "local_exit_confirmed": True, "session_bound": True}
         def collected(*_args, **kwargs):
             self.assertIs(kwargs["durable_result_saved"], True)
             if fault == "collector-fail":
                 raise OSError("synthetic-private")
+            if fault in ("claim-lost", "session-changed"):
+                with durable._connect(a.db) as con:
+                    if fault == "claim-lost":
+                        con.execute("UPDATE worker_claims SET pid=pid+1 WHERE job_id='boundary-job'")
+                    else:
+                        con.execute("UPDATE session_evidence_intents SET session_id='changed' WHERE job_id='boundary-job'")
             return {"client_evidence_status": "matched", "client_model_matches_requested": True,
                     "client_effort_matches_requested": True, "session_cleanup": "deletion_requested"}
         original_atomic = durable._atomic_json
@@ -540,9 +585,6 @@ class DurableTests(unittest.TestCase):
             original_atomic(path, value)
             if fault == "crash-after-write":
                 raise OSError("synthetic crash")
-            if fault == "terminal-race":
-                with durable._connect(a.db) as con:
-                    con.execute("UPDATE jobs SET status='failed',error='provider_reported_error' WHERE id='boundary-job'")
         fake_stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(message).encode("utf-8")))
         with patch("durable_claude.ClaudeAdapter", FakeAdapter), patch("durable_claude.sys.stdin", fake_stdin), \
              patch("durable_claude._atomic_json", side_effect=write_result), \
@@ -576,7 +618,7 @@ class DurableTests(unittest.TestCase):
         self.assertEqual(calls, 0)
 
     def test_collection_crash_or_final_state_write_failure_stays_unconfirmed(self):
-        for fault in ("collector-fail", "final-fail"):
+        for fault in ("collector-fail", "final-fail", "claim-lost", "session-changed"):
             with self.subTest(fault=fault):
                 nested = DurableTests("runTest")
                 nested.setUp()
@@ -596,7 +638,24 @@ class DurableTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error"], "provider_reported_error")
         self.assertEqual(calls, 0)
-        self.assertTrue((self.state / "boundary-job.result.json").exists())
+        self.assertFalse((self.state / "boundary-job.result.json").exists())
+
+    def test_result_publication_excludes_a_competing_claim_update(self):
+        blocked = []
+        replace = os.replace
+        def contend(source, destination):
+            with closing(sqlite3.connect(self.state / "jobs.sqlite3", timeout=0)) as rival:
+                try:
+                    with rival:
+                        rival.execute("UPDATE worker_claims SET pid=pid+1 WHERE job_id='boundary-job'")
+                except sqlite3.OperationalError as error:
+                    blocked.append(error.sqlite_errorcode)
+            replace(source, destination)
+        with patch.object(durable.os, "replace", side_effect=contend):
+            _, result, calls = self._run_session_persistence_case("none")
+        self.assertEqual(blocked, [sqlite3.SQLITE_BUSY])
+        self.assertEqual(result["output"], "recoverable response")
+        self.assertEqual(calls, 1)
 
     def test_unexpected_exception_after_success_commit_cannot_erase_result(self):
         original_connect = durable._connect
@@ -607,7 +666,7 @@ class DurableTests(unittest.TestCase):
             with original_connect(db) as con:
                 class Connection:
                     def execute(self, sql, params=()):
-                        if "UPDATE jobs SET status='succeeded'" in sql:
+                        if "UPDATE jobs SET status=?" in sql and params[0] == "succeeded":
                             committed_success[0] = True
                         return con.execute(sql, params)
                 yield Connection()

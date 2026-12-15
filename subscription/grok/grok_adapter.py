@@ -226,7 +226,9 @@ class GrokAdapter:
                     "--tools", _TOOL_FILTER, "--disallowed-tools", _REMOVE_TOOLS,
                     "--deny", "*", "--permission-mode", "dontAsk", "--disable-web-search",
                     "--no-subagents", "--no-plan", "--max-turns", "2"]
-            self._update(job_id, status="running", phase="inspection")
+            if self._update(job_id, status="running", phase="inspection") is not True:
+                self._update(job_id, status="failed", error="state_write_failed", submitted=False)
+                return
             inspect = subprocess.run([str(self.cli), "inspect", "--json"], cwd=str(work), env=env,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, timeout=15, shell=False, check=False)
@@ -249,7 +251,9 @@ class GrokAdapter:
                     fields["inspection_reason"] = reason
                 self._update(job_id, **fields)
                 return
-            self._update(job_id, inspection_metadata_unverified=diagnostics["unverified_metadata"])
+            if self._update(job_id, inspection_metadata_unverified=diagnostics["unverified_metadata"]) is not True:
+                self._update(job_id, status="failed", error="state_write_failed", submitted=False)
+                return
             # Failure to establish a safe, new session does not prevent the
             # user's task: the answer remains available without verification.
             try:
@@ -263,7 +267,11 @@ class GrokAdapter:
                 stream.write(task)
             output_descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(output_descriptor, "wb") as result_file:
-                self._update(job_id, phase="submitting")
+                # A lost reservation before launch is different from a failed
+                # progress update while we still have a live child to monitor.
+                if self._update(job_id, phase="submitting") is not True:
+                    self._update(job_id, status="failed", error="state_write_failed", submitted=False)
+                    return
                 # Once launch is attempted, be conservative if the outcome is
                 # unknown; never automatically send the task a second time.
                 launched = True

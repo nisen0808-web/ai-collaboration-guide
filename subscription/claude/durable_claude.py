@@ -522,31 +522,45 @@ def _run_worker(state_dir: str, job_id: str) -> None:
     state = Path(_absolute(state_dir))
     db = state / "jobs.sqlite3"
     owner = None
-    owned = ("id=? AND fingerprint=? AND output_file IS NULL "
-             "AND (status='running' OR (status='submission_uncertain' AND error='provider_slow')) "
-             "AND EXISTS (SELECT 1 FROM worker_claims WHERE job_id=jobs.id AND pid=? AND identity IS ?)")
+    claimed = ("id=? AND fingerprint=? "
+               "AND EXISTS (SELECT 1 FROM worker_claims WHERE job_id=jobs.id AND pid=? AND identity IS ?)")
+    owned = (claimed + " AND output_file IS NULL "
+             "AND (status='running' OR (status='submission_uncertain' AND error='provider_slow'))")
 
-    def update(status, error=None, output_file=None):
+    def update(status, error=None):
         if owner is None:
             return False
         with _connect(db) as con:
-            changed = con.execute("UPDATE jobs SET status=?,error=?,heartbeat=?,output_file=? WHERE " + owned,
-                                  (status, error, time.time(), output_file, *owner)).rowcount
+            changed = con.execute("UPDATE jobs SET status=?,error=?,heartbeat=? WHERE " + owned,
+                                  (status, error, time.time(), *owner)).rowcount
         return changed == 1
 
-    def commit_result(output_file, evidence_pending):
+    def commit_result(output_file, saved):
+        # Only publish while holding the same writer lock that establishes
+        # ownership. A rejected late update must leave the winning file intact.
         with _connect(db) as con:
             con.execute("BEGIN IMMEDIATE")
-            changed = con.execute("UPDATE jobs SET status='succeeded',error=NULL,heartbeat=?,output_file=? "
-                                  "WHERE " + owned, (time.time(), output_file, *owner)).rowcount
+            if session_evidence and not con.execute(
+                    "SELECT 1 FROM session_evidence_intents WHERE job_id=? AND session_id=?",
+                    (job_id, message["session_id"])).fetchone():
+                return False
+            error = "invalid_provider_response" if saved["status"] == "incomplete" else None
+            changed = con.execute("UPDATE jobs SET status=?,error=?,heartbeat=?,output_file=? WHERE " + owned,
+                                  (saved["status"], error, time.time(), output_file, *owner)).rowcount
             if changed != 1:
                 return False
-            if evidence_pending:
-                pending = {**_stored_session_quality(None), "client_evidence_status": "pending",
-                           "session_cleanup": "unconfirmed"}
+            try:
+                _atomic_json(state / output_file, saved)
+            except Exception:
+                # Roll back the unpublished result. Exit was confirmed before
+                # entering this transaction. Recheck ownership on the fallback.
+                con.rollback()
+                update("finished_uncertain", "result_unavailable")
+                return False
+            if session_evidence and saved["status"] == "succeeded":
                 changed = con.execute("UPDATE session_evidence_intents SET quality_json=? "
                                       "WHERE job_id=? AND session_id=?",
-                                      (json.dumps(pending, ensure_ascii=True), job_id, message["session_id"])).rowcount
+                                      (pending_json, job_id, message["session_id"])).rowcount
                 if changed != 1:
                     raise ValueError("session intent unavailable")
         return True
@@ -593,6 +607,8 @@ def _run_worker(state_dir: str, job_id: str) -> None:
                 or row["fingerprint"] != _fingerprint(task, message["model"], message["effort"], session_evidence)):
             raise ValueError("invalid worker request")
         if session_evidence:
+            pending_json = json.dumps({**_stored_session_quality(None), "client_evidence_status": "pending",
+                                       "session_cleanup": "unconfirmed"}, ensure_ascii=True)
             with _connect(db) as con:
                 intent = con.execute("SELECT session_id FROM session_evidence_intents WHERE job_id=?", (job_id,)).fetchone()
             if intent is None or intent[0] != message.get("session_id"):
@@ -627,11 +643,8 @@ def _run_worker(state_dir: str, job_id: str) -> None:
                     status not in ("queued", "running", "submission_uncertain", "succeeded", "incomplete", "failed")):
                 update("submission_uncertain", "invalid_provider_response")
                 return
-            if session_evidence and status not in ("queued", "running", "succeeded"):
-                safe_session = _stored_session_quality(None)
-                with _connect(db) as con:
-                    con.execute("UPDATE session_evidence_intents SET quality_json=? WHERE job_id=?",
-                                (json.dumps(safe_session, ensure_ascii=True), job_id))
+            # A NULL intent already projects unavailable evidence. Writing it
+            # again on progress or failure could clobber a later owner's data.
             if status in ("succeeded", "incomplete"):
                 filename = job_id + ".result.json"
                 # A new terminal result must have positive, non-conflicting
@@ -655,7 +668,6 @@ def _run_worker(state_dir: str, job_id: str) -> None:
                     local_exit = _stored_local_exit(result)
                     if local_exit is not None:
                         saved["local_exit_confirmed"] = local_exit
-                    _atomic_json(state / filename, saved)
                 except Exception:
                     # A completed provider result could not be saved. Never
                     # expose it as a usable result or launch the job again.
@@ -665,18 +677,13 @@ def _run_worker(state_dir: str, job_id: str) -> None:
                                       else "submission_uncertain")
                     update(durable_status, "result_unavailable")
                     return
-                if status == "incomplete":
-                    # Bind damage to the ledger, independently of the body.
-                    # There is no trustworthy result for session collection.
-                    update("incomplete", "invalid_provider_response", filename)
-                    return
-                if not commit_result(filename, session_evidence):
+                if not commit_result(filename, saved):
                     return
                 # The answer and its ledger status must already be durable
                 # before any operation that may delete the client session.
                 # A crash or error in collection does not invalidate the
                 # committed result and never authorizes another submission.
-                if session_evidence and _confirmed_exit(result) and result.get("session_bound") is True:
+                if session_evidence and status == "succeeded":
                     # Pending/unconfirmed and succeeded were committed in
                     # the same transaction before any session access.
                     try:
@@ -692,8 +699,12 @@ def _run_worker(state_dir: str, job_id: str) -> None:
                         return
                     try:
                         with _connect(db) as con:
-                            con.execute("UPDATE session_evidence_intents SET quality_json=? WHERE job_id=?",
-                                        (json.dumps(safe_session, ensure_ascii=True), job_id))
+                            con.execute("UPDATE session_evidence_intents SET quality_json=? "
+                                        "WHERE job_id=? AND session_id=? AND quality_json=? "
+                                        "AND EXISTS (SELECT 1 FROM jobs WHERE status='succeeded' "
+                                        "AND output_file=? AND " + claimed + ")",
+                                        (json.dumps(safe_session, ensure_ascii=True), job_id, message["session_id"],
+                                         pending_json, filename, *owner))
                     except (OSError, sqlite3.Error):
                         pass
                 return

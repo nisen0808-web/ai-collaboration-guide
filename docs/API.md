@@ -62,7 +62,7 @@ export GROK_MODEL='<Grok 模型 ID>'
 python3 collaborate.py --ask-keys --confirm-paid
 ```
 
-短任务可在提示时输入一行。**长任务和多行任务请直接使用文件**。将原文保存为 UTF-8，在上面的命令中追加 `--task-file task.txt`。支持 UTF-8 BOM。空任务、无效 UTF-8 或超过 20,000 个字符的任务会在发送前被拦截。
+短任务可在提示时输入一行。**长任务和多行任务请直接使用文件**。将原文保存为 UTF-8，在上面的命令中追加 `--task-file task.txt`。支持 UTF-8 BOM。指定 `--task-file` 后，路径为空或文件无法读取时，脚本会停止，不会改读终端或管道。空任务、无效 UTF-8 或超过 20,000 个字符的任务会在发送前被拦截。
 
 [Linux 终端的规范输入模式](https://man7.org/linux/man-pages/man3/termios.3.html)可能丢弃超出一行缓存的内容，仍向程序返回换行符。交互输入缺少行尾换行，或正文达到 4,095 个 UTF-8 字节（macOS 保守取 1,023 字节）时，脚本在读取密钥和联网前停止。终端设置各异，低于阈值也不能保证原文无损。文件和管道不受这一行阈值限制。
 
@@ -72,7 +72,7 @@ python3 collaborate.py --ask-keys --confirm-paid
 - 自动化脚本可用 `COLLAB_ANTHROPIC_KEY` 和 `COLLAB_XAI_KEY` 代替 `--ask-keys`。模型变量仍为 `CLAUDE_MODEL` 和 `GROK_MODEL`。在私有环境中设置，注意子进程可继承这些变量。
 - 示例不读取 `ANTHROPIC_API_KEY` 或 `XAI_API_KEY`。专用变量名能减少与其他客户端的冲突，但不能隔离密钥。日常 Claude Code 还可能优先使用云平台配置、令牌或 `apiKeyHelper`。请在本机核对 [认证顺序](https://code.claude.com/docs/en/authentication#authentication-precedence) 和 `/status`，不要把配置贴进聊天。
 - 发送前检查两家的配置和密钥格式。配置缺失或无效、两把密钥相同、密钥前缀明显填反、模型名以常见密钥前缀开头，或者任务和模型名中含任一已配置的完整密钥时，两家都不发。前缀检查仅识别 `sk-ant-` 和 `xai-`，无法确认凭据归属、模型权限或额度。
-- 若已收到响应头，随后读取正文超时或连接中断，脚本会尽量保留格式有效的请求编号，报告 `submission_uncertain`，不重试。遇到重复字段等歧义 JSON 时，报告 `invalid_response`。
+- 若已收到响应头，随后读取正文超时或连接中断，脚本会尽量保留格式有效的请求编号，报告 `submission_uncertain`，不重试。收到的正文短于有效的 `Content-Length` 时，即使已有内容能解析成 JSON，也按连接中断处理。遇到重复字段等歧义 JSON 时，报告 `invalid_response`。
 - Windows 默认拒绝管道输入，避免上游将中文变成问号。确认整条管道正确传递 UTF-8 后才使用 `--stdin-utf8`。若连续 `??` 是原文，可再指定 `--allow-suspect-question-marks`。程序无法修复上游已经发生的乱码，优先使用文件。
 
 </details>
@@ -91,7 +91,8 @@ python3 collaborate.py --ask-keys --confirm-paid
 - **返回字段**包括供应商提供且符合格式检查的 `response_id`、`request_id`、`usage` 等。缺失不等于零。xAI 的 `cost_in_usd_ticks` 每 100 亿单位对应 1 美元，最终以账单为准。思考强度缺证据时显示 `not_verified`。[用量与费用](https://docs.grok.com/developers/cost-tracking) · [Claude 停止原因](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)
 - **Claude 截断且没有正文**时，输出保留 `status=truncated` 和 `reason=max_tokens`，并标记 `diagnostic=token_limit_reached_before_text`、`retry=not_attempted`。若收到有效的 `usage.output_tokens_details.thinking_tokens`，只保留计数。缺失计数时无法判断思考消耗了多少。脚本不会自动加预算或重发。
 - **网络超时**用 `--timeout` 设置，默认 60 秒，可选 1–300 秒。它限制单次网络操作，整个任务可能更久。每家最多请求一次。HTTP 408、5xx 和网络中断按提交情况不明处理。HTTP 400 只在条件允许时输出白名单内的 `error_type`，不回显错误正文。
-- **中断**时，按一次 Ctrl+C 会尽力保留已记录的结果，未完成项标为 `submission_uncertain`，退出码为 130。远端可能仍在执行，强制退出、重复中断或迟到的结果仍可能丢失。详见 [Windows 键盘测试](WINDOWS_KEYBOARD_TEST.md)。
+- **Grok 状态冲突**时，例如顶层标记 `completed`，消息却标记 `incomplete`，脚本保留可读片段，报告 `invalid_response` 和 `conflicting_status`。消息省略状态字段时仍可正常解析。
+- **启动或等待请求线程期间**，按一次 Ctrl+C 会尽力保留已记录的结果，未完成项标为 `submission_uncertain`，退出码为 130。远端可能仍在执行。若在生成或写出最终 JSON 时中断，结果可能丢失。强制退出、重复中断或迟到的结果也有同样风险。详见 [Windows 键盘测试](WINDOWS_KEYBOARD_TEST.md)。
 - **分享前**先解析脚本的 ASCII 兼容 JSON，再检查内容。中文和表情符号可还原。程序对已知完整密钥的遮盖无法识别所有变形、片段或其他敏感资料。
 
 正常完成时，两家均返回完整待核对文本的退出码为 0。其他请求结果或线程启动异常通常为 1，本地预检失败通常为 2。退出码只说明程序状态。对照原始资料检查每份回答，保留分歧与缺失项。

@@ -60,6 +60,12 @@ def _valid_id(value: str) -> bool:
         return False
 
 
+def _request_digest(request: dict) -> str:
+    """Bind the queued input and launch configuration, including the job ID."""
+    payload = json.dumps(request, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return "v2:" + hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
 def _pending(job_id: str) -> str:
     """Exact pre-launch body written by reserve(), also used by older workers."""
     return json.dumps({"status": "submission_uncertain", "job_id": job_id,
@@ -184,6 +190,24 @@ def _valid_partial(result: dict) -> bool:
             and type(result.get("truncated")) is bool and "quality_verification" not in result)
 
 
+def _valid_terminal(result: dict) -> bool:
+    """Use the same exit checks for worker writes and recovered records."""
+    if result["status"] == "incomplete":
+        return _valid_partial(result)
+    if result.get("release_basis") is not None or result.get("error") in _EXIT_UNCONFIRMED:
+        return False
+    # Older terminal records lack an exit flag. Preserve them without adding
+    # evidence, but never interpret an explicit conflict as a released slot.
+    if result["status"] == "succeeded":
+        return (result.get("local_exit_confirmed", True) is True
+                and result.get("error") in (None, "") and result.get("submitted", True) is True
+                and isinstance(result.get("output"), str) and result.get("output_kind") != "partial")
+    # A pre-launch failure can explicitly report that there was no child
+    # to wait for. A failed submission with unconfirmed exit must still block.
+    return ("local_exit_confirmed" not in result or result["local_exit_confirmed"] is True
+            or (result["local_exit_confirmed"] is False and result.get("submitted") is False))
+
+
 def _consistent_record(job_id: str, state: str, worker_pid: int | None,
                        worker_identity: str | None, result: object) -> bool:
     """Validate the local state/result pairing before releasing or reporting it.
@@ -209,13 +233,11 @@ def _consistent_record(job_id: str, state: str, worker_pid: int | None,
         return status == state
     if state == "finished_uncertain":
         return status == "submission_uncertain" and _confirmed_exit(result)
-    if state == "incomplete":
-        return status == "incomplete" and _valid_partial(result)
     if state == "operator_released":
         return (status == "submission_uncertain" and result.get("error") == "operator_released"
                 and result.get("release_basis") == "operator_confirmed"
                 and result.get("local_exit_confirmed") is False)
-    return state in _TERMINAL and status == state
+    return state in _TERMINAL and status == state and _valid_terminal(result)
 
 
 class _Ledger:
@@ -249,18 +271,24 @@ class _Ledger:
         finally:
             con.close()
 
-    def reserve(self, task_id: str, digest: str, max_concurrency: int) -> tuple[str, str | None]:
+    def reserve(self, task_id: str, digest: str, max_concurrency: int, *, request=None) -> tuple[str, str | None]:
         # A hash is not encryption; state_root must be protected by the OS.
         task_key = hashlib.sha256(task_id.encode("utf-8")).hexdigest()
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
             old = con.execute("SELECT job_id, task_digest FROM jobs WHERE task_key=?", (task_key,)).fetchone()
             if old:
+                # Preserve task-only comparisons for existing pre-v2 receipts.
+                if (request is not None and isinstance(old["task_digest"], str)
+                        and old["task_digest"].startswith("v2:")):
+                    digest = _request_digest({**request, "job_id": old["job_id"]})
                 return ("existing" if old["task_digest"] == digest else "conflict", old["job_id"])
             active = len(self._active_rows(con))
             if active >= max_concurrency:
                 return "busy", None
             job_id = str(uuid.uuid4())
+            if request is not None:
+                digest = _request_digest({**request, "job_id": job_id})
             con.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, NULL, NULL, ?)",
                         (job_id, task_key, digest, "dispatching", _pending(job_id)))
             return "reserved", job_id
@@ -290,14 +318,20 @@ class _Ledger:
                                   (os.getpid(), identity, job_id, _pending(job_id))).rowcount
             return changed == 1
 
-    def ready_to_start(self, job_id: str, task: str) -> bool:
-        """Recheck the claim and original task after reading the saved request."""
-        digest = hashlib.sha256(task.encode("utf-8")).hexdigest()
+    def ready_to_start(self, job_id: str, request: dict) -> bool:
+        """Only the ledger selects the digest format, never the request file."""
         with self._connect() as con:
-            return con.execute("SELECT 1 FROM jobs WHERE job_id=? AND task_digest=? AND state='queued' "
-                               "AND worker_pid=? AND worker_identity IS ? AND result_json=?",
-                               (job_id, digest, os.getpid(), _process_identity(os.getpid()),
-                                _pending(job_id))).fetchone() is not None
+            row = con.execute("SELECT task_digest FROM jobs WHERE job_id=? AND state='queued' "
+                              "AND worker_pid=? AND worker_identity IS ? AND result_json=?",
+                              (job_id, os.getpid(), _process_identity(os.getpid()), _pending(job_id))).fetchone()
+        if row is None:
+            return False
+        stored = row["task_digest"]
+        expected = (_request_digest(request) if isinstance(stored, str) and stored.startswith("v2:") else
+                    hashlib.sha256(request["task"].encode("utf-8")).hexdigest())
+        if stored != expected:
+            raise ValueError("request does not match reservation")
+        return True
 
     def store(self, job_id: str, state: dict) -> bool:
         """Commit an update to its bound job; never overwrite a terminal result.
@@ -310,7 +344,7 @@ class _Ledger:
         if (not _valid_id(job_id) or not isinstance(state, dict) or state.get("job_id") != job_id or
                 state.get("status") not in ("queued", "running", "submission_uncertain", *_TERMINAL)):
             return False
-        if state["status"] == "incomplete" and not _valid_partial(state):
+        if state["status"] in _TERMINAL and not _valid_terminal(state):
             return False
         # Do not preserve a contradictory claim as a confirmed exit. The
         # fixed error says the exit was not confirmed even if a buggy producer
@@ -663,8 +697,12 @@ class DurableGrokAdapter:
         if not self.adapter._paths_ready():
             return {"status": "not_submitted", "reason": "cli_or_profile_unavailable"}
         self._flush_known_unstarted()
+        request = {"task": task, "cli": str(self.adapter.cli), "model": self.adapter.model,
+                   "effort": self.adapter.effort, "profile_dir": str(self.adapter.profile),
+                   "timeout_seconds": self.adapter.timeout, "max_concurrency": self.max_concurrency}
         try:
-            result, job_id = self.ledger.reserve(task_id, hashlib.sha256(data).hexdigest(), self.max_concurrency)
+            result, job_id = self.ledger.reserve(task_id, hashlib.sha256(data).hexdigest(), self.max_concurrency,
+                                                 request=request)
         except (OSError, sqlite3.Error):
             return {"status": "not_submitted", "reason": "state_unavailable"}
         if result == "busy":
@@ -684,9 +722,7 @@ class DurableGrokAdapter:
             if old["status"] not in _ACTIVE:
                 return {"status": "not_submitted", "reason": "already_submitted", "job_id": job_id, "replayed": True}
             return {"status": old["status"], "job_id": job_id, "replayed": True}
-        request = {"job_id": job_id, "task": task, "cli": str(self.adapter.cli), "model": self.adapter.model,
-                   "effort": self.adapter.effort, "profile_dir": str(self.adapter.profile),
-                   "timeout_seconds": self.adapter.timeout, "max_concurrency": self.max_concurrency}
+        request["job_id"] = job_id
         try:
             self.ledger.write_request(job_id, request)
         except (OSError, ValueError):
@@ -791,7 +827,7 @@ def worker_main(root: str, job_id: str) -> int:
             raise ValueError("invalid request")
         adapter = GrokAdapter(request["cli"], request["model"], request["effort"], request["profile_dir"],
                               request["timeout_seconds"], request["max_concurrency"])
-        if not ledger.ready_to_start(job_id, task):
+        if not ledger.ready_to_start(job_id, request):
             return 2
         # From this point the original task is in worker memory. If the worker
         # crashes, the ledger stays uncertain and must not be resubmitted.

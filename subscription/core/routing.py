@@ -134,11 +134,12 @@ def _split_stages(text):
 # Ignore a separate negative instruction when proposing work. Limit the
 # match to one clause so that a subsequent positive request survives.
 _EXCLUDED = re.compile(
-    r"(?:^|(?<=[,.;:!?，。；：！？]))\s*"
-    r"(?:(?:请)?(?:不要|不用|无需|无须|不必|勿|禁止|"
-    r"别(?=再|直接|去|搜|查|核|检|复核|独立|翻译|整理|改|修|写|执行|派单|联[网络]))"
-    r"(?!只|仅)(?:\s*(?:再\s*)?直接)?|"
-    r"(?:please )?(?:do not|don't|never|no need to|skip)\b(?! (?:only|just)\b))"
+    r"(?:^|(?<=[,.;:!?，。；：！？])|(?<=并且)|(?<=而且)|(?<=但是)|(?<=但)|"
+    r"(?<=并)(?<!合并)(?<!归并)(?<!兼并)|(?<=\band )|(?<=\bbut ))\s*"
+    r"(?:(?:但|也|并|然后|接着|随后)?(?:请)?(?:不要|不需要|不用|无需|无须|不必(?!要)|勿|禁止|"
+    r"别(?=再|直接|去|替我|帮我|搜|查|核|检|复核|独立|翻译|整理|改|修|写|执行|派单|联[网络]))"
+    r"(?!只|仅|的)(?:\s*(?:再\s*)?直接)?|"
+    r"(?:(?:and|but) )?(?:please )?(?:do not|don['’]t|never|no need to|skip)\b(?! (?:only|just)\b))"
     r"[^,.;:!?，。；：！？]*?(?=[,.;:!?，。；：！？]|$|只需|只要|直接|改为|但请|\binstead\b)"
 )
 

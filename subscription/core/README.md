@@ -55,7 +55,7 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.3.2
+## Tool behavior in MCP 0.3.3
 
 `collab_plan` uses local, deterministic rules to propose a tier, lead, recipients,
 roles and order. It never checks accounts or dispatches. The host checks user
@@ -77,7 +77,11 @@ replace an abandoned token. Polling happens outside the write transaction.
 A job ID belongs to one task per provider within a ledger. Different
 providers may use the same ID. Legacy adapters can omit identity echoes.
 When present, the provider, request key, task ID, receipt owner and polled
-job ID must agree with the reservation. A conflict prevents handoff.
+job ID must agree with the reservation. A contradictory submission or
+recovery receipt sets `receipt_conflict` and revokes unspent references.
+Later reads cannot clear that conflict. A missing receipt with no
+contradiction can still be recovered through the original task ID.
+Keep the ledger private and avoid changing its records outside the service.
 Invalid UTF-8 in a client answer cannot authorize handoff, even when some
 text is recoverable.
 

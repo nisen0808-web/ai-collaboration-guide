@@ -630,6 +630,38 @@ class DurableTests(unittest.TestCase):
         self.assertTrue(adapter.ledger.store(job_id, updated))
         self.assertNotIn("local_exit_confirmed", self.adapter().poll(job_id))
 
+    def test_contradictory_terminal_evidence_never_releases_a_slot(self):
+        adapter = self.adapter()
+        with mock.patch.object(subject.subprocess, "Popen") as launch:
+            job = adapter.submit("task", "original")["job_id"]
+            self.assertTrue(adapter.ledger.claim(job))
+            original = adapter.ledger.get(job)
+            for status in ("succeeded", "failed"):
+                for fields in ({"local_exit_confirmed": False}, {"local_exit_confirmed": 1},
+                               {"local_exit_confirmed": None}, {"error": "worker_identity_unconfirmed"},
+                               {"error": "process_still_running", "local_exit_confirmed": True},
+                               {"release_basis": "operator_confirmed", "local_exit_confirmed": True}):
+                    body = {"job_id": job, "status": status, "output": "untrusted", **fields}
+                    with self.subTest(status=status, fields=fields):
+                        self.assertFalse(adapter.ledger.store(job, body))
+                        self.assertEqual(adapter.ledger.get(job), original)
+                        with adapter.ledger._connect() as con:
+                            con.execute("UPDATE jobs SET state=?,result_json=? WHERE job_id=?",
+                                        (status, json.dumps(body), job))
+                        fresh = self.adapter()
+                        self.assertEqual(fresh.poll(job)["status"], "submission_uncertain")
+                        self.assertNotIn("output", fresh.poll(job))
+                        self.assertEqual(fresh.status()["local_available_slots"], 0)
+                        self.assertEqual(fresh.submit("task", "original")["status"], "submission_uncertain")
+                        self.assertEqual(fresh.submit("another", "next")["reason"], "provider_busy")
+                        with adapter.ledger._connect() as con:
+                            con.execute("UPDATE jobs SET state=?,result_json=? WHERE job_id=?",
+                                        (original.state, json.dumps(original.result), job))
+            launch.assert_called_once()
+        self.assertTrue(adapter.ledger.store(job, {"job_id": job, "status": "failed",
+            "error": "execution_unverified", "local_exit_confirmed": False, "submitted": False}))
+        self.assertEqual(self.adapter().status()["local_available_slots"], 1)
+
     def test_store_true_requires_successful_sqlite_commit(self):
         adapter = self.adapter()
         _, job_id = adapter.ledger.reserve("task-a", "digest-a", 1)

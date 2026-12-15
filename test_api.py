@@ -1,5 +1,6 @@
 import io
 import contextlib
+import http.client
 import json
 import os
 import threading
@@ -90,6 +91,39 @@ class APITests(unittest.TestCase):
         response["output"][0]["content"] = [{"type": "refusal", "refusal": "no"}]
         self.assertEqual(self.run_response("grok", response)["status"], "refused")
 
+    def test_grok_completed_requires_consistent_message_and_response_status(self):
+        message = {"type": "message", "content": [{"type": "output_text", "text": "partial"}]}
+        response = {"status": "completed", "output": [message]}
+        for body in (response, {**response, "output": [{**message, "status": "completed"}],
+                                "error": None, "incomplete_details": None}):
+            self.assertEqual(mod.parse_response("grok", body), "partial")
+        for body in ({**response, "output": [{**message, "status": "incomplete"}]},
+                     {**response, "output": [message, {"type": "message", "status": "in_progress"}]},
+                     {**response, "incomplete_details": {"reason": "max_output_tokens"}},
+                     {**response, "error": {"message": "private"}}):
+            with self.subTest(body=body):
+                self.assertEqual(mod.classify_response("grok", body),
+                                 {"status": "invalid_response", "reason": "conflicting_status", "output": "partial"})
+                with self.assertRaises(ValueError):
+                    mod.parse_response("grok", body)
+
+    def test_incomplete_grok_message_cannot_produce_success_exit_code(self):
+        env = {"CLAUDE_MODEL": "model-a", "GROK_MODEL": "model-b",
+               "COLLAB_ANTHROPIC_KEY": "fake-key-a", "COLLAB_XAI_KEY": "fake-key-b"}
+        def reply(url, *_):
+            if "anthropic" in url:
+                return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}]}
+            return {"status": "completed", "output": [{"type": "message", "status": "incomplete",
+                    "content": [{"type": "output_text", "text": "partial"}]}]}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(mod.sys, "stdin", io.StringIO("test")), \
+             mock.patch.object(mod, "request_json", side_effect=reply) as send, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(mod.main(["--confirm-paid", "--stdin-utf8"]), 1)
+        providers = json.loads(out.getvalue())["providers"]
+        self.assertEqual(providers["claude"]["status"], "complete_unreviewed")
+        self.assertEqual(providers["grok"]["status"], "invalid_response")
+        self.assertEqual(providers["grok"]["output"], "partial")
+        self.assertEqual(send.call_count, 2)
+
     def test_failure_does_not_reveal_error_body(self):
         error = urllib.error.HTTPError("https://example.invalid", 504, "do not expose", {"x-request-id": "req-42"}, io.BytesIO(b"secret error body"))
         with mock.patch.object(mod, "request_json", side_effect=error):
@@ -147,6 +181,26 @@ class APITests(unittest.TestCase):
         self.assertEqual(result, {"status": "submission_uncertain", "reason": "transport_error",
                                   "request_id": "req_2", "retry": "not_attempted"})
         opener.open.assert_called_once()
+
+    def test_short_http_body_is_uncertain_even_if_received_json_is_valid(self):
+        body = b'{"stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}'
+        for raw, length, status in ((body, len(body), "complete_unreviewed"),
+                                    (body, len(body) + 30, "submission_uncertain"),
+                                    (body[:-5], len(body), "submission_uncertain")):
+            with self.subTest(size=len(raw), declared=length), mock.patch.object(mod.urllib.request, "build_opener") as build:
+                sock = mock.Mock()
+                sock.makefile.return_value = io.BytesIO(
+                    b"HTTP/1.1 200 OK\r\nrequest-id: req_3\r\nContent-Length: %d\r\n\r\n" % length + raw)
+                response = http.client.HTTPResponse(sock)
+                response.begin()
+                build.return_value.open.return_value = response
+                result = mod.run_provider("claude", "test", "model", "synthetic", 1, 10)
+                self.assertEqual((result["status"], result["request_id"]), (status, "req_3"))
+                if status == "submission_uncertain":
+                    self.assertEqual(result["reason"], "transport_error")
+                    self.assertEqual(result["retry"], "not_attempted")
+                    self.assertNotIn("output", result)
+                build.return_value.open.assert_called_once()
 
     def test_usage_allowlist_and_strict_compatibility(self):
         self.assertIsNone(mod.sanitized_usage({"input_tokens": True, "output_tokens": -1, "arbitrary": 4}))

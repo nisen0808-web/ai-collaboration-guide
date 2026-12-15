@@ -122,7 +122,9 @@ def valid_model(model):
 
 def read_task(task_file, stdin_utf8):
     """Read UTF-8 strictly; Windows pipes require explicit source verification."""
-    if task_file:
+    if task_file is not None:
+        if task_file == "":
+            raise ValueError("empty_task_file_path")
         with Path(task_file).open("rb") as stream:
             raw = stream.read(MAX_TASK_BYTES + 1)
         if len(raw) > MAX_TASK_BYTES:
@@ -203,12 +205,17 @@ def request_json(url, headers, payload, timeout):
     # the provider may already have executed and billed the request.
     with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout) as response:
         request_id = response_request_id(getattr(response, "headers", None))
+        # HTTPResponse.read(n) can return a short body on early EOF without
+        # raising IncompleteRead. Capture the parsed length before read mutates it.
+        expected = getattr(response, "length", None)
         try:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
         except (OSError, http.client.HTTPException) as exc:
             raise ResponseInterrupted(request_id) from exc
     if len(raw) > MAX_RESPONSE_BYTES:
         raise InvalidProviderResponse("response_too_large", request_id)
+    if isinstance(expected, int) and len(raw) < expected:
+        raise ResponseInterrupted(request_id)
     try:
         data = _provider_json(raw)
     except (ValueError, RecursionError) as exc:
@@ -238,6 +245,7 @@ def classify_response(provider, data):
     if not isinstance(data, dict):
         return {"status": "invalid_response", "reason": "non_object_response"}
     texts, refusal_texts = [], []
+    invalid_reason = "missing_status"
     if provider == "claude":
         stop = data.get("stop_reason")
         blocks = data.get("content", [])
@@ -259,8 +267,13 @@ def classify_response(provider, data):
         blocks = data.get("output", [])
         if not isinstance(blocks, list):
             return {"status": "invalid_response", "reason": "invalid_output"}
+        unfinished_message = False
         for b in blocks:
-            if isinstance(b, dict) and b.get("type") == "message" and isinstance(b.get("content"), list):
+            if not isinstance(b, dict) or b.get("type") != "message":
+                continue
+            if b.get("status", "completed") != "completed":
+                unfinished_message = True
+            if isinstance(b.get("content"), list):
                 texts.extend(c.get("text") for c in b["content"]
                              if isinstance(c, dict) and c.get("type") == "output_text")
                 refusal_texts.extend(c.get("refusal") for c in b["content"]
@@ -271,6 +284,9 @@ def classify_response(provider, data):
             status = "invalid_response"
         elif refusal_texts or reason == "content_filter":
             status = "refused"
+        elif stop == "completed" and (unfinished_message or details is not None or data.get("error") is not None):
+            status = "invalid_response"
+            invalid_reason = "conflicting_status"
         elif stop == "completed":
             status = "complete_unreviewed"
         elif stop == "incomplete" and reason in ("max_output_tokens", "max_tokens", "length"):
@@ -285,7 +301,7 @@ def classify_response(provider, data):
         return {"status": "invalid_response", "reason": "completed_without_text"}
     result = {"status": status}
     if status == "invalid_response":
-        result["reason"] = "missing_status"
+        result["reason"] = invalid_reason
     if texts or refusal_texts:
         result["output"] = "\n".join(texts + refusal_texts)
     elif provider == "claude" and stop == "max_tokens":
@@ -456,6 +472,9 @@ def main(argv=None):
               "No requests sent.", file=sys.stderr)
         return 2
     except (OSError, UnicodeError, ValueError):
+        if args.task_file is not None:
+            print("Check the --task-file path and UTF-8 contents. No requests sent.", file=sys.stderr)
+            return 2
         print("Task input invalid or not verified as UTF-8; no requests sent. "
               "On Windows use --task-file or an interactive terminal; "
               "--stdin-utf8 only when the pipe is verified.", file=sys.stderr)

@@ -320,6 +320,139 @@ class AssignmentTests(unittest.TestCase):
         self.assertCountEqual([(item["status"], item["job_id"]) for item in receipts],
                               [("queued", "one"), ("submission_uncertain", None)])
 
+    def test_contradictory_receipt_cannot_be_recovered_after_restart(self):
+        plan = self.plan("team", sequence="grok_first")
+        adapter = self.adapters["grok"]
+        adapter.submit.side_effect = None
+        for index, wrong in enumerate(({"provider": "claude"}, {"request_key": "other"},
+                                       {"receipt_for": "other"}, {"task_id": "other"})):
+            key = f"source-{index}"
+            job = f"unrelated-{index}"
+            adapter.submit.return_value = {"status": "queued", "job_id": job, **wrong}
+            adapter.find_job.return_value = job
+            receipt = self.core.submit("grok", "work", key, assignment=plan)
+            self.assertEqual(receipt["status"], "submission_uncertain")
+            self.core = Coordinator(self.db, self.adapters)
+            live = self.core.result("grok", key)
+            self.assertEqual(live["reason"], "receipt_conflict")
+            self.assertFalse({"output", "review_ref", "quality_verification"} & live.keys())
+            self.assertTrue(self.core.submit("grok", "work", key, assignment=plan)["replayed"])
+            self.assertEqual(adapter.submit.call_count, index + 1)
+        adapter.find_job.assert_not_called()
+        adapter.poll.assert_not_called()
+
+    def test_late_conflicting_receipt_revokes_recovered_handoff(self):
+        plan = self.plan("team", sequence="grok_first")
+        adapter = self.adapters["grok"]
+        for index, wrong in enumerate(({"job_id": "other"}, {"task_id": "other"},
+                                       {"status": "not_submitted", "job_id": None})):
+            key, job = f"source-{index}", f"recovered-{index}"
+            entered, release = Event(), Event()
+
+            def delayed(task_id, **kw):
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError()
+                return {"status": "queued", "job_id": job, "task_id": task_id, **wrong}
+
+            adapter.submit.side_effect = delayed
+            adapter.find_job.return_value = job
+            reader = Coordinator(self.db, self.adapters)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                handle = pool.submit(self.core.submit, "grok", "work", key, assignment=plan)
+                try:
+                    self.assertTrue(entered.wait(10))
+                    old = reader.result("grok", key)["review_ref"]
+                finally:
+                    release.set()
+                receipt = handle.result(timeout=10)
+            self.assertEqual(receipt["status"], "submission_uncertain")
+            self.assertEqual(receipt["reason"], "receipt_conflict")
+            with reader._read_db(timeout=2) as conn:
+                self.assertIsNone(conn.execute("SELECT review_ref FROM work_assignments WHERE request_key=?",
+                                               (key,)).fetchone()[0])
+            with self.assertRaises(InputError):
+                reader.submit("claude", "next", "target", assignment=plan, after_key=key, after_ref=old)
+            restarted = Coordinator(self.db, self.adapters)
+            self.assertFalse({"output", "review_ref"} & restarted.result("grok", key).keys())
+            self.assertEqual(adapter.poll.call_count, index + 1)
+        self.adapters["claude"].submit.assert_not_called()
+
+    def test_receipt_conflict_during_lookup_or_poll_cannot_be_overwritten(self):
+        plan = self.plan("team", sequence="grok_first")
+        adapter = self.adapters["grok"]
+        reader = Coordinator(self.db, self.adapters)
+        for phase in ("find_job", "poll", "different_job"):
+            entered, resume, reading, finish = Event(), Event(), Event(), Event()
+
+            def delayed_submit(task_id, **kw):
+                entered.set()
+                if not resume.wait(10):
+                    raise TimeoutError()
+                if phase == "different_job":
+                    return {"status": "queued", "task_id": task_id, "job_id": "original"}
+                return {"status": "queued", "task_id": "wrong", "job_id": phase}
+
+            def delayed_read(*args):
+                reading.set()
+                if not finish.wait(10):
+                    raise TimeoutError()
+                return FINAL if phase == "poll" else phase
+
+            adapter.submit.side_effect = delayed_submit
+            adapter.find_job.return_value = phase
+            adapter.find_job.side_effect = None if phase == "poll" else delayed_read
+            adapter.poll.side_effect = delayed_read if phase == "poll" else None
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                submit = pool.submit(self.core.submit, "grok", "work", phase, assignment=plan)
+                try:
+                    self.assertTrue(entered.wait(10))
+                    read = pool.submit(reader.result, "grok", phase)
+                    self.assertTrue(reading.wait(10))
+                    resume.set()
+                    receipt = submit.result(timeout=10)
+                    if phase == "different_job":
+                        self.assertEqual(receipt["status"], "queued")
+                    else:
+                        self.assertEqual(receipt["reason"], "receipt_conflict")
+                finally:
+                    resume.set()
+                    finish.set()
+                live = read.result(timeout=10)
+            self.assertFalse({"output", "review_ref", "quality_verification"} & live.keys())
+            self.assertEqual(reader.get(phase)["reason"], "receipt_conflict")
+            expected = {"find_job": None, "poll": "poll", "different_job": "original"}
+            self.assertEqual(reader.get(phase)["job_id"], expected[phase])
+        adapter.poll.assert_called_once_with("poll")
+
+    def test_late_conflict_invalidates_pending_pair_review_but_preserves_completed_replay(self):
+        reader = Coordinator(self.db, self.adapters)
+        adapter = self.adapters["grok"]
+        for completed in (False, True):
+            key = f"pair-{completed}"
+            with patch.object(self.core, "_start_pair") as start:
+                self.core.submit_pair("a", "b", key, True)
+            tasks, jobs, _ = start.call_args.args
+            self.core._dispatch("claude", tasks["claude"], *jobs["claude"])
+            reader.result("claude", jobs["claude"][0])
+            child = jobs["grok"][0]
+            adapter.find_job.return_value = f"recovered-{key}"
+            ref = reader.result("grok", child)["review_ref"]
+            args = dict(request_key=key, claude_decision="rejected", grok_decision="accepted", grok_ref=ref)
+            if completed:
+                self.assertFalse(reader.review_and_finish(**args)["replayed"])
+            self.core._dispatch("grok", tasks["grok"], *jobs["grok"])
+            self.assertEqual(reader.get(child)["reason"], "receipt_conflict")
+            self.assertNotIn("output", reader.result("grok", child))
+            if completed:
+                self.assertTrue(reader.review_and_finish(**args)["replayed"])
+            else:
+                with reader._read_db(timeout=2) as conn:
+                    self.assertIsNone(conn.execute("SELECT review_ref FROM pair_members WHERE request_key=?",
+                                                   (child,)).fetchone()[0])
+                with self.assertRaises(InputError):
+                    reader.review_and_finish(**args)
+
     def test_wrong_job_and_invalid_unicode_do_not_complete_a_pair_member(self):
         receipt = self.invoke("submit_pair", **PAIR)
         key = receipt["members"]["claude"]["request_key"]

@@ -119,6 +119,35 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual(plan["sequence"], "single" if tier == "specialist" else order)
                 self.assertEqual(later, pending)
 
+    def test_negative_clauses_after_conjunctions(self):
+        for objective, lead in (
+            ("合并不必要的段落并联网核查", "grok"),
+            ("不必要的段落请整理", "claude"),
+            ("合并不用的段落并查询出处", "grok"),
+            ("翻译资料并不要再核查", "claude"),
+            ("翻译资料而且不用搜索", "claude"),
+            ("翻译资料但是不需要搜索", "claude"),
+            ("翻译文档，不需要搜索", "claude"),
+            ("不需要再核对，只翻译", "claude"),
+            ("翻译文档，但不要搜索", "claude"),
+            ("先翻译文档，然后不要再搜索", "claude"),
+            ("翻译文档并且不需要核实来源", "claude"),
+            ("不要翻译，也不要搜索，只解释这句话", "codex"),
+            ("查官网，别替我写报告", "grok"),
+            ("Explain this text and do not search the web", "codex"),
+            ("Translate it, and don't look up anything", "claude"),
+            ("Translate it, but please don’t search the web", "claude"),
+        ):
+            with self.subTest(objective=objective):
+                plan, later = plan_with_follow_up(objective)
+                self.assertEqual(plan["lead"], lead)
+                self.assertEqual(plan["providers"], [] if lead == "codex" else [lead])
+                self.assertEqual(later, [])
+        self.assertEqual(make_plan("翻译文档，但不要只翻译，还要核实来源")["sequence"], "claude_first")
+        self.assertEqual(make_plan("合并不用的模块并运行测试")["tier"], "team")
+        self.assertEqual(make_plan("Translate it and do not just translate, verify the source")["sequence"],
+                         "claude_first")
+
     def test_explicit_choices(self):
         for provider in ("claude", "grok"):
             for objective in ("Work", "Translate instructions", "Check one public source"):

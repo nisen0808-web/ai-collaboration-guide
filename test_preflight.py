@@ -11,6 +11,19 @@ import collaborate as m
 
 
 class PreflightChecks(unittest.TestCase):
+    def test_empty_task_file_never_falls_back_to_stdin(self):
+        for flags in (["--task-file", ""], ["--task-file="]):
+            stdin = io.StringIO("unintended task")
+            with self.subTest(flags=flags), mock.patch.object(sys, "stdin", stdin), \
+                 mock.patch("sys.stderr", io.StringIO()) as err, mock.patch.object(m, "ask_keys") as ask, \
+                 mock.patch.object(m, "request_json") as send, mock.patch.object(m.os, "getenv") as getenv:
+                self.assertEqual(m.main(["--confirm-paid", "--stdin-utf8", "--ask-keys", *flags]), 2)
+                self.assertEqual(stdin.tell(), 0)
+                self.assertIn("--task-file", err.getvalue())
+                getenv.assert_not_called()
+                ask.assert_not_called()
+                send.assert_not_called()
+
     def test_interactive_boundary_checks_utf8_before_keys_or_network(self):
         for platform, line in (("linux", "a" * 4095 + "\n"), ("linux", "文" * 1365 + "\n"),
                                ("linux", "no terminator"), ("darwin", "a" * 1023 + "\n")):
