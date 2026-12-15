@@ -15,9 +15,9 @@ import sys
 import time
 
 if __package__:
-    from .claude_adapter import _stored_model_quality, _stored_session_quality
+    from .claude_adapter import _stored_answer, _stored_model_quality, _stored_session_quality
 else:
-    from claude_adapter import _stored_model_quality, _stored_session_quality
+    from claude_adapter import _stored_answer, _stored_model_quality, _stored_session_quality
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 if __package__ and "." in __package__:
@@ -115,7 +115,7 @@ class ReadOnlyClaudeLedger:
                            "local_exit_confirmed": False, "release_basis": "operator_confirmed"})
         if status == "finished_uncertain":
             return attach({"status": "submission_uncertain", "error": error, "local_exit_confirmed": error not in _EXIT_UNCONFIRMED})
-        if status == "succeeded":
+        if status in ("succeeded", "incomplete"):
             expected = job_id + ".result.json"
             if output_file != expected:
                 return attach({"status": "submission_uncertain", "error": "result_unavailable"})
@@ -124,18 +124,7 @@ class ReadOnlyClaudeLedger:
                 if path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & 0x400:
                     raise ValueError("unsafe result")
                 result = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(result, dict) or not isinstance(result.get("output"), str):
-                    raise ValueError("invalid result")
-                quality = _stored_model_quality(result.get("quality_verification"))
-                if session_quality is not None:
-                    quality.update(session_quality)
-                projected = {"status": "succeeded", "output": result["output"],
-                             "model_verification": "unverified", "effort_verification": "unverified",
-                             "quality_verification": quality}
-                if result.get("truncated") is True:
-                    projected["truncated"] = True
-                if result.get("content_status") in ("incomplete", "refused"):
-                    projected["status"] = result["content_status"]
+                projected = _stored_answer(status, result, session_quality)
                 # Only a boolean explicitly written in this result can be
                 # projected. Older files must not acquire inferred evidence.
                 local_exit = result.get("local_exit_confirmed")

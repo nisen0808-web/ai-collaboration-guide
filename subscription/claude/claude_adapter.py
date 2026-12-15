@@ -20,6 +20,7 @@ _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}\Z")
 _EVIDENCE_MODEL = re.compile(r"claude-[A-Za-z0-9][A-Za-z0-9._-]{0,89}\Z")
 _MODEL_SOURCE = "cli_result_model_usage"
 _TASK_ID = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
+_SURROGATES = re.compile(r"[\ud800-\udfff]+")
 _EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 MIN_CLAUDE_VERSION = (2, 1, 285)
 PRELAUNCH_ERRORS = frozenset({
@@ -213,6 +214,25 @@ def _unambiguous_json(text: str) -> object:
     return json.loads(text, object_pairs_hook=unique_pairs, parse_constant=invalid_number)
 
 
+def _parse_result(stdout: str | bytes) -> tuple[dict, bool]:
+    """Keep damaged text only when it is confined to the answer field."""
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode("utf-8", errors="surrogateescape")
+    payload = _unambiguous_json(stdout)
+    if not isinstance(payload, dict):
+        raise ValueError("invalid result")
+    body = payload.get("result")
+    damaged = isinstance(body, str) and _SURROGATES.search(body) is not None
+    if damaged:
+        # Separate readable runs without inventing a character at either
+        # edge. A literal U+FFFD in valid text is never evidence of damage.
+        payload["result"] = "\ufffd".join(part for part in _SURROGATES.split(body) if part)
+    # Reject malformed keys or metadata, including JSON-escaped unpaired
+    # surrogates. Never salvage a raw envelope or use it as model evidence.
+    json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return payload, damaged
+
+
 def _error_refusal(payload: dict, exit_code: int | None) -> bool:
     """Recognize a declined turn in a success envelope with is_error=true."""
     # The SDK permits terminal_reason=api_error on refusals. An actual
@@ -291,6 +311,26 @@ def _stored_session_quality(value: object) -> dict:
             "client_evidence_status": status, "session_cleanup": cleanup}
 
 
+def _stored_answer(status: str, result: object, session_quality: dict | None) -> dict:
+    """Project the same answer and metadata from both ledger readers."""
+    if not isinstance(result, dict) or not isinstance(result.get("output"), str):
+        raise ValueError("invalid result")
+    answer = {"status": status, "output": result["output"]}
+    if status == "incomplete":
+        answer.update(error="invalid_provider_response", output_kind="partial")
+    else:
+        quality = _stored_model_quality(result.get("quality_verification"))
+        if session_quality is not None:
+            quality.update(session_quality)
+        answer.update(model_verification="unverified", effort_verification="unverified",
+                      quality_verification=quality)
+        if result.get("content_status") in ("incomplete", "refused"):
+            answer["status"] = result["content_status"]
+    if result.get("truncated") is True:
+        answer["truncated"] = True
+    return answer
+
+
 class ClaudeAdapter:
     """In-process asynchronous text worker; no durable replay after restart.
 
@@ -348,7 +388,7 @@ class ClaudeAdapter:
                 prior = self._jobs[task_id].get("status")
                 if prior in ("queued", "running", "submission_uncertain"):
                     return {"status": prior, "job_id": task_id, "replayed": True}
-                if prior in ("succeeded", "failed"):
+                if prior in ("succeeded", "failed", "incomplete"):
                     return {"status": "not_submitted", "reason": "already_submitted",
                             "job_id": task_id, "replayed": True, "existing_status": prior}
                 return {"status": "submission_uncertain", "job_id": task_id, "replayed": True}
@@ -474,9 +514,12 @@ class ClaudeAdapter:
         command.extend(["--session-id", session] if session else ["--no-session-persistence"])
         process_exit_confirmed = False
         try:
+            # Preserve invalid bytes through communicate(), including on
+            # Windows where decoding runs in a separate pipe-reader thread.
+            # Validate only after we have observed the local exit.
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, cwd=self.work_dir, env=env,
-                                       shell=False, text=True, encoding="utf-8", errors="replace",
+                                       shell=False, text=True, encoding="utf-8", errors="surrogateescape",
                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             try:
                 stdout, _stderr = process.communicate(input=task, timeout=self.timeout)
@@ -493,9 +536,9 @@ class ClaudeAdapter:
             # A declined turn can exit with code 1. Only its validated
             # refusal text may pass through the usual partial-result path.
             try:
-                payload = _unambiguous_json(stdout)
+                payload, damaged = _parse_result(stdout)
             except (TypeError, ValueError, RecursionError):
-                payload = None
+                payload, damaged = None, False
             session_quality = None
             if session:
                 session_quality = _stored_session_quality(None)
@@ -510,7 +553,7 @@ class ClaudeAdapter:
                 return
             if isinstance(payload, dict) and payload.get("is_error") is True:
                 if not _error_refusal(payload, process.returncode):
-                    error = _reported_error(payload) if process_exit_confirmed else None
+                    error = _reported_error(payload) if process_exit_confirmed and not damaged else None
                     self._update(job_id, status="failed" if error else "submission_uncertain",
                                  error=error or "invalid_provider_response",
                                  local_exit_confirmed=process_exit_confirmed)
@@ -529,6 +572,11 @@ class ClaudeAdapter:
                 return
             if session:
                 self._update(job_id, session_bound=True)
+            if damaged:
+                self._update(job_id, status="incomplete", error="invalid_provider_response",
+                             output=payload["result"], output_kind="partial",
+                             local_exit_confirmed=process_exit_confirmed)
+                return
             stop = payload.get("stop_reason")
             truncated = stop in ("max_tokens", "model_context_window_exceeded")
             # An exited CLI can return an empty success, a refusal, or a

@@ -2,7 +2,7 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 import tempfile
 import unittest
 from pathlib import Path
@@ -192,6 +192,123 @@ class AssignmentTests(unittest.TestCase):
         self.assert_unreserved("submit", dict(provider="claude", request_key="next", task="payload-F",
                                               assignment=assignment, after_key="single", after_ref=prior))
         self.adapters["claude"].submit.assert_not_called()
+
+    def test_wrong_job_never_supplies_content_or_an_ordered_reference(self):
+        plan = self.plan("team", sequence="grok_first")
+        self.invoke("submit", **SINGLE, assignment=plan)
+        source = dict(provider="grok", request_key="single")
+        poll = self.adapters["grok"].poll
+        for wrong in ("other-job", None, 7, ""):
+            with self.subTest(job=wrong):
+                poll.return_value = dict(FINAL, job_id="grok")
+                ref = self.invoke("result", **source)["review_ref"]
+                poll.return_value = dict(FINAL, job_id=wrong, output="unrelated body")
+                failed = self.invoke("result", **source)
+                self.assertEqual(failed["poll_error"], "provider_state_inconsistent")
+                self.assertFalse({"output", "review_ref", "quality_verification"} & failed.keys())
+                self.assertNotIn("unrelated body", json.dumps(failed))
+                self.assert_unreserved("submit", dict(provider="claude", request_key="next", task="task",
+                    assignment=plan, after_key="single", after_ref=ref))
+        self.adapters["claude"].submit.assert_not_called()
+
+    def test_wrong_job_and_invalid_unicode_do_not_complete_a_pair_member(self):
+        receipt = self.invoke("submit_pair", **PAIR)
+        key = receipt["members"]["claude"]["request_key"]
+        for invalid in (dict(FINAL, job_id="other"), dict(FINAL, output="\ud800")):
+            self.adapters["claude"].poll.return_value = invalid
+            result = self.invoke("result", provider="claude", request_key=key)
+            self.assertNotIn("review_ref", result)
+            self.assertNotIn("output", result)
+            self.assertEqual(self.core.get(key)["status"], "queued")
+        self.adapters["claude"].poll.return_value = dict(FINAL, output="a\ufffdb")
+        result = self.invoke("result", provider="claude", request_key=key)
+        self.assertIn("review_ref", result)
+        self.assertEqual(result["output"], "a\ufffdb")
+
+    def test_explicit_partial_body_cannot_earn_a_ticket_from_success_status(self):
+        plan = self.plan("team", sequence="grok_first")
+        self.invoke("submit", **SINGLE, assignment=plan)
+        self.adapters["grok"].poll.return_value = dict(FINAL, output_kind="partial")
+        result = self.invoke("result", provider="grok", request_key="single")
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["output_kind"], "partial")
+        self.assertEqual(result["output"], FINAL["output"])
+        self.assertNotIn("review_ref", result)
+
+    def _overlap(self, key, early, late):
+        # Separate coordinators exercise the shared ledger, not an in-memory lock.
+        entered, resume = Event(), Event()
+        def delayed(job):
+            entered.set()
+            if not resume.wait(10):
+                raise TimeoutError()
+            if isinstance(early, Exception):
+                raise early
+            return early
+        slow = Mock()
+        slow.poll.side_effect = delayed
+        reader = Coordinator(self.db, {"grok": slow})
+        self.adapters["grok"].poll.return_value = late
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            older = pool.submit(reader.result, "grok", key)
+            try:
+                self.assertTrue(entered.wait(10))
+                newer = self.core.result("grok", key)
+            finally:
+                resume.set()
+            stale = older.result(timeout=10)
+        self.assertNotIn("output", stale)
+        self.assertNotIn("review_ref", stale)
+        if newer.get("status") in ("failed", "incomplete", "refused"):
+            self.assertEqual(stale["status"], newer["status"])
+        with self.core._read_db(timeout=2) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM result_reads").fetchone()[0], 0)
+        return newer
+
+    def test_old_success_cannot_promote_an_incomplete_answer(self):
+        plan = self.plan("team", sequence="grok_first")
+        self.invoke("submit", **SINGLE, assignment=plan)
+        partial = dict(status="incomplete", error="invalid_provider_response",
+                       output="fragment", local_exit_confirmed=True)
+        result = self._overlap("single", FINAL, partial)
+        self.assertEqual(result["output_kind"], "partial")
+        self.assertEqual(result["error"], "invalid_provider_response")
+        self.assertNotIn("review_ref", result)
+        self.assertEqual(self.core.get("single")["status"], "incomplete")
+
+    def test_late_progress_or_read_error_cannot_revoke_ordered_handoff(self):
+        plan = self.plan("team", sequence="grok_first")
+        for i, old in enumerate(({"status": "running"}, OSError(), dict(FINAL, output="old"))):
+            key = f"source-{i}"
+            self.core.submit("grok", "first", key, assignment=plan)
+            new = self._overlap(key, old, FINAL)
+            self.core.submit("claude", "second", f"target-{i}", assignment=plan,
+                             after_key=key, after_ref=new["review_ref"])
+        self.assertEqual(self.adapters["claude"].submit.call_count, 3)
+
+    def test_late_success_does_not_resurrect_a_revoked_pair_reference(self):
+        receipt = self.invoke("submit_pair", **PAIR)
+        key = receipt["members"]["grok"]["request_key"]
+        other = receipt["members"]["claude"]["request_key"]
+        self.core.result("claude", other)
+        first = self.core.result("grok", key)["review_ref"]
+        self.assertNotIn("review_ref", self._overlap(key, FINAL, dict(FINAL, job_id="wrong")))
+        with self.assertRaises(InputError):
+            self.core.review_and_finish("pair", "rejected", "accepted", grok_ref=first)
+        current = self._overlap(key, {"status": "running"}, FINAL)
+        closed = self.core.review_and_finish("pair", "rejected", "accepted", grok_ref=current["review_ref"])
+        self.assertEqual(closed["status"], "completed")
+
+    def test_existing_ledger_and_orphaned_reader_recover_without_new_submission(self):
+        plan = self.plan("team", sequence="grok_first")
+        self.invoke("submit", **SINGLE, assignment=plan)
+        with self.core._db() as conn:
+            conn.execute("DROP TABLE result_reads")  # Simulate the pre-upgrade schema.
+        restarted = Coordinator(self.db, self.adapters)
+        with restarted._db() as conn:
+            conn.execute("INSERT INTO result_reads VALUES ('single', 'abandoned')")
+        self.assertIn("review_ref", restarted.result("grok", "single"))
+        self.adapters["grok"].submit.assert_called_once()
 
     def test_assigned_pair_children_cannot_replay_as_plain_tasks(self):
         assignment = self.plan("team", sequence="parallel", lead="claude")

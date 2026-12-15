@@ -310,6 +310,11 @@ class Coordinator:
                 request_key TEXT PRIMARY KEY, assignment TEXT NOT NULL,
                 after_key TEXT UNIQUE, review_ref TEXT
             )""")
+            # Multiple hosts may read one job concurrently. Keep only the most
+            # recent poll in flight, never a lock across an adapter call.
+            conn.execute("""CREATE TABLE IF NOT EXISTS result_reads (
+                request_key TEXT PRIMARY KEY, token TEXT NOT NULL
+            )""")
 
     def status(self, scope="team") -> dict:
         if scope not in ("claude", "grok", "team"):
@@ -690,9 +695,31 @@ class Coordinator:
                     current = self.get(request_key)
         if not current.get("job_id"):
             return current
+
+        # Register before polling. A new read replaces a crashed reader too.
+        # Claim the token in the same transaction as recording the result or
+        # invalidating a receipt, so late responses can do neither.
+        token = uuid.uuid4().hex
+        with self._db() as conn:
+            conn.execute("INSERT OR REPLACE INTO result_reads VALUES (?, ?)", (request_key, token))
+
+        def claim_read(conn):
+            return conn.execute("DELETE FROM result_reads WHERE request_key=? AND token=?",
+                                (request_key, token)).rowcount == 1
+
+        def superseded(conn):
+            row = conn.execute("SELECT status,reason FROM requests WHERE request_key=?",
+                               (request_key,)).fetchone()
+            latest = {**current, **dict(row)}
+            if latest["status"] in REVIEWABLE - {"succeeded"}:
+                return {**latest, "poll_error": "provider_state_inconsistent"}
+            return _result_unavailable(latest, "provider_state_inconsistent")
+
         def unavailable(reason):
             # A previous receipt must not authorize a new review after a bad read.
             with self._db() as conn:
+                if not claim_read(conn):
+                    return superseded(conn)
                 conn.execute("UPDATE pair_members SET review_ref=NULL WHERE request_key=? "
                              "AND decision IS NULL AND review_ref IS NOT NULL", (request_key,))
                 conn.execute("UPDATE work_assignments SET review_ref=NULL WHERE request_key=? "
@@ -708,6 +735,12 @@ class Coordinator:
             valid = REVIEWABLE | {"queued", "running", "submission_uncertain"}
             if not isinstance(response, dict) or response.get("status") not in valid:
                 raise ValueError("invalid response")
+            # Some legacy adapters do not echo the ID. An explicit ID must
+            # match the original job before we accept any text or evidence.
+            if "job_id" in response and (not isinstance(response["job_id"], str)
+                                         or response["job_id"] != current["job_id"]):
+                reason = "provider_state_inconsistent"
+                raise ValueError("mismatched job")
             observed = response["status"]
             # A generic later not-submitted response cannot prove that the
             # original receipt did not represent a real provider request.
@@ -719,8 +752,12 @@ class Coordinator:
             if observed == "succeeded" and not isinstance(response.get("output"), str):
                 reason = "incomplete_result"
                 raise ValueError("missing output")
-            if "output" in response and not isinstance(response["output"], str):
-                raise ValueError("invalid output")
+            if "output" in response:
+                if not isinstance(response["output"], str):
+                    raise ValueError("invalid output")
+                # JSON escape sequences can produce isolated surrogate code
+                # points even after the wire bytes were decoded strictly.
+                response["output"].encode("utf-8")
             if "truncated" in response and type(response["truncated"]) is not bool:
                 raise ValueError("invalid truncation flag")
             truncated_success = observed == "succeeded" and response.get("truncated") is True
@@ -733,13 +770,16 @@ class Coordinator:
                 content = response.get("content_status")
                 if content in ("incomplete", "refused"):
                     observed = content
-                elif content is not None or not response["output"].strip():
+                elif (content is not None or not response["output"].strip()
+                      or response.get("output_kind", "final") != "final"):
                     observed = "incomplete"
         except Exception:
             # Never expose exception text (which might contain credentials).
             return unavailable(reason)
         terminals = REVIEWABLE
         with self._db() as conn:
+            if not claim_read(conn):
+                return superseded(conn)
             # A late stale poll must not overwrite any terminal result.
             conn.execute("UPDATE requests SET status = ?, reason = CASE WHEN ? THEN 'truncated_output' "
                          "WHEN ? THEN 'state_write_failed' WHEN ? THEN NULL ELSE reason END "

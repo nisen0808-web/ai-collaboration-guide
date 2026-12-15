@@ -122,6 +122,43 @@ class DurableTests(unittest.TestCase):
         with patch("durable_claude.subprocess.Popen", side_effect=AssertionError("started")):
             self.assertEqual(a.submit("task", "other"), {"status": "not_submitted", "reason": "provider_busy"})
 
+    def test_worker_persists_only_readable_partial_without_client_evidence(self):
+        adapter = self.adapter(session_evidence=True, max_concurrency=1)
+        with patch("durable_claude.subprocess.Popen") as spawn:
+            self.assertEqual(adapter.submit("task", "damaged")["status"], "queued")
+        raw = spawn.return_value.stdin.write.call_args.args[0]
+        session = json.loads(raw)["session_id"]
+        auth = SimpleNamespace(returncode=0, stdout=json.dumps(
+            {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}))
+        payload = dict(type="result", subtype="success", is_error=False, result="answer!",
+                       modelUsage={"claude-synthetic": {"inputTokens": 1, "outputTokens": 1}},
+                       session_id=session, extra="sensitive")
+        proc = Mock(returncode=0)
+        proc.communicate.return_value = (json.dumps(payload).encode().replace(b"answer!", b"answer\xff"), b"sensitive")
+        with patch("durable_claude.sys.stdin", SimpleNamespace(buffer=io.BytesIO(raw))), \
+             patch("durable_claude.time", SimpleNamespace(time=time.time, sleep=lambda _: time.sleep(.005))), \
+             patch("claude_adapter.check_client", return_value=("2.1.285", None)), \
+             patch("claude_adapter.subprocess.run", return_value=auth), \
+             patch("claude_adapter.subprocess.Popen", return_value=proc) as launch, \
+             patch("session_evidence.prepare_session_evidence", return_value=True), \
+             patch("session_evidence.collect_session_evidence") as collect:
+            durable._run_worker(str(self.state), "damaged")
+            self.assertTrue(self.adapter().submit("task", "damaged")["replayed"])
+        launch.assert_called_once()
+        collect.assert_not_called()
+        for ledger in (self.adapter(), ReadOnlyClaudeLedger(self.state)):
+            result = ledger.poll("damaged")
+            self.assertEqual(result["status"], "incomplete")
+            self.assertEqual(result["output_kind"], "partial")
+            self.assertEqual(result["output"], "answer")
+            self.assertTrue(result["local_exit_confirmed"])
+            self.assertEqual(ledger.status()["local_active"], 0)
+            self.assertNotIn("quality_verification", result)
+            self.assertNotIn(session, repr(result))
+        saved = json.loads((self.state / "damaged.result.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved, {"output": "answer", "local_exit_confirmed": True, "content_status": "incomplete"})
+        self.assertNotIn(b"sensitive", adapter.db.read_bytes())
+
     def test_success_without_result_file_is_uncertain(self):
         a = self.adapter()
         self.insert("missing-output", "succeeded")

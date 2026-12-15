@@ -129,6 +129,50 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "not_submitted")
         self.assertEqual(self.instance.status()["local_available_slots"], 2)
 
+    def test_invalid_utf8_is_partial_even_after_waiting_for_slow_process(self):
+        for i, (raw, expected) in enumerate(((b"\xe4\xb8", ""), (b"start\xffend", "start\ufffdend"),
+                                              (b"ok\xe4\xb8", "ok"), (b"\xef\xbf\xbd", None))):
+            def child(argv, **kwargs):
+                kwargs["stdout"].write(raw)
+                return mock.Mock(wait=mock.Mock(side_effect=[subject.subprocess.TimeoutExpired(argv, 1), 0]))
+            with self.subTest(raw=raw), \
+                 mock.patch.object(subject.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(self.report).encode())), \
+                 mock.patch.object(subject.subprocess, "Popen", side_effect=child) as launch, \
+                 mock.patch.object(subject.session_evidence, "preflight", return_value=True), \
+                 mock.patch.object(subject.session_evidence, "collect", return_value={}) as collected:
+                receipt = self.instance.submit("task", f"utf8-{i}")
+                self.available(2)
+                result = self.instance.poll(receipt["job_id"])
+                self.assertTrue(self.instance.submit("task", f"utf8-{i}")["replayed"])
+                launch.assert_called_once()
+                self.assertTrue(result["local_exit_confirmed"])
+                if expected is None:
+                    self.assertEqual(result["status"], "succeeded")
+                    self.assertEqual(result["output"], "\ufffd")
+                else:
+                    collected.assert_not_called()
+                    self.assertEqual(result["status"], "incomplete")
+                    self.assertEqual(result["error"], "invalid_provider_response")
+                    self.assertEqual(result["output_kind"], "partial")
+                    self.assertEqual(result["output"], expected)
+                    self.assertNotIn("quality_verification", result)
+
+    def test_size_limit_splits_a_character_without_introducing_replacement_text(self):
+        def child(argv, **kwargs):
+            kwargs["stdout"].write("ok中文".encode("utf-8"))
+            return mock.Mock(wait=mock.Mock(return_value=0))
+        with mock.patch.object(subject, "_MAX_RESULT_BYTES", 4), \
+             mock.patch.object(subject.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(self.report).encode())), \
+             mock.patch.object(subject.subprocess, "Popen", side_effect=child), \
+             mock.patch.object(subject.session_evidence, "preflight", return_value=True), \
+             mock.patch.object(subject.session_evidence, "collect") as collected:
+            receipt = self.instance.submit("task", "split")
+            self.available(2)
+            result = self.instance.poll(receipt["job_id"])
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["output"], "ok")
+        collected.assert_not_called()
+
     def test_cli_receives_each_new_canonical_effort_unchanged(self):
         for effort in ("none", "minimal", "max"):
             with self.subTest(effort=effort), \

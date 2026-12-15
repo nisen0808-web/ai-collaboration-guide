@@ -433,6 +433,48 @@ class DurableTests(unittest.TestCase):
         self.assertEqual(adapter.submit("synthetic task", "task-1")["job_id"], receipt["job_id"])
         self.assertEqual(launch.call_count, 1)
 
+    def test_invalid_utf8_stays_partial_after_restart_and_cannot_be_promoted(self):
+        adapter = self.adapter()
+        with mock.patch.object(subject.subprocess, "Popen"):
+            job_id = adapter.submit("task", "invalid-output")["job_id"]
+        module = sys.modules[subject.GrokAdapter.__module__]
+        report = {name: [] for name in module._INSPECT_KEYS}
+        def child(argv, **kwargs):
+            kwargs["stdout"].write(b"readable\xe4\xb8")
+            return mock.Mock(wait=mock.Mock(side_effect=[subprocess.TimeoutExpired(argv, 1), 0]))
+        with mock.patch.object(module.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(report).encode())), \
+             mock.patch.object(module.subprocess, "Popen", side_effect=child) as launch, \
+             mock.patch.object(module.session_evidence, "preflight", return_value=True), \
+             mock.patch.object(module.session_evidence, "collect") as collected:
+            self.assertEqual(subject.worker_main(str(self.root), job_id), 0)
+            fresh = self.adapter()
+            self.assertTrue(fresh.submit("task", "invalid-output")["replayed"])
+        launch.assert_called_once()
+        collected.assert_not_called()
+        result = fresh.poll(job_id)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["output_kind"], "partial")
+        self.assertEqual(result["output"], "readable")
+        self.assertTrue(result["local_exit_confirmed"])
+        self.assertNotIn("quality_verification", result)
+        self.assertEqual(fresh.status()["local_available_slots"], 1)
+        self.assertFalse(fresh.ledger.store(job_id, {**result, "status": "succeeded"}))
+
+    def test_partial_ledger_state_requires_an_answer_and_confirmed_exit(self):
+        ledger = self.adapter().ledger
+        _, job = ledger.reserve("task", "digest", 1)
+        self.assertTrue(ledger.claim(job))
+        partial = {"status": "incomplete", "job_id": job, "local_exit_confirmed": True,
+                   "error": "invalid_provider_response", "output_kind": "partial",
+                   "output": "ok", "truncated": False}
+        for changed in ({"output": None}, {"output_kind": "final"}, {"local_exit_confirmed": False},
+                        {"release_basis": "operator_confirmed"}, {"quality_verification": {"verified": True}}):
+            with self.subTest(override=changed):
+                self.assertFalse(ledger.store(job, {**partial, **changed}))
+                self.assertEqual(ledger.capacity(), 1)
+        self.assertTrue(ledger.store(job, partial))
+        self.assertEqual(ledger.capacity(), 0)
+
     def test_worker_saves_answer_before_client_evidence_and_keeps_it_on_failure(self):
         adapter = self.adapter()
         with mock.patch.object(subject.subprocess, "Popen", return_value=mock.Mock(pid=123)) as launch:

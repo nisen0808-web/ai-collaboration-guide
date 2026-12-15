@@ -21,11 +21,13 @@ import time
 import uuid
 
 if __package__:
-    from .claude_adapter import ClaudeAdapter, PRELAUNCH_ERRORS, child_environment, _absolute, _stored_model_quality, _stored_session_quality
+    from .claude_adapter import (ClaudeAdapter, PRELAUNCH_ERRORS, child_environment, _absolute,
+                                 _stored_answer, _stored_model_quality, _stored_session_quality)
 else:
     # Detached execution uses this file as a script; Python then adds its
     # containing directory rather than the package parent to sys.path.
-    from claude_adapter import ClaudeAdapter, PRELAUNCH_ERRORS, child_environment, _absolute, _stored_model_quality, _stored_session_quality
+    from claude_adapter import (ClaudeAdapter, PRELAUNCH_ERRORS, child_environment, _absolute,
+                                _stored_answer, _stored_model_quality, _stored_session_quality)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 if __package__ and "." in __package__:
@@ -450,7 +452,7 @@ class DurableClaudeAdapter:
             if session_quality is not None:
                 result["quality_verification"] = {**_stored_model_quality(None), **session_quality}
             return result
-        if status == "succeeded":
+        if status in ("succeeded", "incomplete"):
             # Only the expected fixed filename inside the private state root is
             # accepted. A missing/corrupt output does not authorize a retry.
             expected = job_id + ".result.json"
@@ -464,18 +466,7 @@ class DurableClaudeAdapter:
                 if path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & 0x400:
                     raise ValueError("unsafe result path")
                 result = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(result, dict) or not isinstance(result.get("output"), str):
-                    raise ValueError("invalid result")
-                quality = _stored_model_quality(result.get("quality_verification"))
-                if session_quality is not None:
-                    quality.update(session_quality)
-                safe = {"status": "succeeded", "output": result["output"],
-                        "model_verification": "unverified",
-                        "effort_verification": "unverified", "quality_verification": quality}
-                if result.get("truncated") is True:
-                    safe["truncated"] = True
-                if result.get("content_status") in ("incomplete", "refused"):
-                    safe["status"] = result["content_status"]
+                safe = _stored_answer(status, result, session_quality)
                 local_exit = _stored_local_exit(result, error)
                 if local_exit is not None:
                     safe["local_exit_confirmed"] = local_exit
@@ -586,21 +577,25 @@ def _run_worker(state_dir: str, job_id: str) -> None:
                 with _connect(db) as con:
                     con.execute("UPDATE session_evidence_intents SET quality_json=? WHERE job_id=?",
                                 (json.dumps(safe_session, ensure_ascii=True), job_id))
-            if status == "succeeded":
+            if status in ("succeeded", "incomplete"):
                 filename = job_id + ".result.json"
-                # A new successful result must have positive, non-conflicting
+                # A new terminal result must have positive, non-conflicting
                 # local process-exit evidence before it can free the slot.
                 # Older persisted successes remain readable without inferring it.
                 if not _confirmed_exit(result) or (session_evidence and result.get("session_bound") is not True):
                     update("submission_uncertain", "invalid_provider_response")
                     return
                 try:
-                    saved = {"output": result["output"],
-                             "quality_verification": _stored_model_quality(result.get("quality_verification"), message["model"])}
+                    saved = {"output": result["output"]}
+                    if status == "succeeded":
+                        saved["quality_verification"] = _stored_model_quality(
+                            result.get("quality_verification"), message["model"])
+                        if result.get("content_status") in ("incomplete", "refused"):
+                            saved["content_status"] = result["content_status"]
+                    else:
+                        saved["content_status"] = "incomplete"
                     if result.get("truncated") is True:
                         saved["truncated"] = True
-                    if result.get("content_status") in ("incomplete", "refused"):
-                        saved["content_status"] = result["content_status"]
                     local_exit = _stored_local_exit(result)
                     if local_exit is not None:
                         saved["local_exit_confirmed"] = local_exit
@@ -613,6 +608,11 @@ def _run_worker(state_dir: str, job_id: str) -> None:
                     durable_status = ("finished_uncertain" if _confirmed_exit(result)
                                       else "submission_uncertain")
                     update(durable_status, "result_unavailable")
+                    return
+                if status == "incomplete":
+                    # Bind damage to the ledger, independently of the body.
+                    # There is no trustworthy result for session collection.
+                    update("incomplete", "invalid_provider_response", filename)
                     return
                 if not commit_result(filename, session_evidence):
                     return

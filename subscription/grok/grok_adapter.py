@@ -7,9 +7,11 @@ policy and client configuration can affect routing and billing.
 """
 from __future__ import annotations
 
+import codecs
 import hashlib
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import threading
@@ -42,6 +44,18 @@ _REMOVE_TOOLS = ",".join((
     "write", "web_search", "web_fetch", "x_search", "task", "Agent", "lsp",
     "bash", "read", "edit", "glob",
 ))
+
+
+def _decode_output(data: bytes, truncated: bool) -> tuple[str, bool]:
+    """Validate the stored prefix without mistaking our byte cap for bad UTF-8."""
+    try:
+        # Only a local size limit may leave a valid character in progress.
+        return codecs.utf_8_decode(data, "strict", not truncated)[0], False
+    except UnicodeDecodeError:
+        # Keep readable runs separate, dropping broken bytes at either edge.
+        # This preserves a genuine U+FFFD and never exposes surrogate escapes.
+        parts = re.split(r"[\udc80-\udcff]+", data.decode("utf-8", errors="surrogateescape"))
+        return "\ufffd".join(part for part in parts if part), True
 
 
 class GrokAdapter:
@@ -277,28 +291,32 @@ class GrokAdapter:
                 self._update(job_id, status="submission_uncertain", phase="waiting",
                              error="process_still_running", local_exit_confirmed=False)
                 return
+            with output.open("rb") as result_file:
+                data = result_file.read(_MAX_RESULT_BYTES + 1)
+            truncated = len(data) > _MAX_RESULT_BYTES
+            text, damaged = _decode_output(data[:_MAX_RESULT_BYTES], truncated)
             if code != 0:
                 # A non-zero local exit does not establish what the remote
                 # service received. Keep any body explicitly partial and
                 # retain the file even if persisting metadata fails.
                 preserve_output = True
-                with output.open("rb") as result_file:
-                    data = result_file.read(_MAX_RESULT_BYTES + 1)
                 details = {"status": "submission_uncertain", "phase": "completed",
                            "error": "cli_failed", "exit_code": code,
                            "local_exit_confirmed": True}
                 if data:
-                    details.update(output=data[:_MAX_RESULT_BYTES].decode("utf-8", errors="replace"),
-                                   truncated=len(data) > _MAX_RESULT_BYTES, output_kind="partial")
+                    details.update(output=text, truncated=truncated, output_kind="partial")
                 self._update(job_id, **details)
                 return
-            with output.open("rb") as result_file:
-                data = result_file.read(_MAX_RESULT_BYTES + 1)
+            if damaged:
+                saved = self._update(job_id, status="incomplete", phase="completed",
+                                     error="invalid_provider_response", local_exit_confirmed=True,
+                                     output=text, output_kind="partial", truncated=truncated)
+                preserve_output = saved is not True
+                return
             if not data.strip():
                 self._update(job_id, status="submission_uncertain", phase="completed",
                              error="empty_result", local_exit_confirmed=True)
                 return
-            truncated = len(data) > _MAX_RESULT_BYTES
             # Persist the answer before examining any optional client records.
             # A crash or filesystem failure during evidence collection cannot
             # erase a completed result or cause a new provider submission.
@@ -307,7 +325,7 @@ class GrokAdapter:
                        "observed_model": None, "observed_effort": None,
                        "evidence_source": "official_grok_client_session", "server_effort_verified": False}
             saved = self._update(job_id, status="succeeded", phase="completed", error=None,
-                                 output=data[:_MAX_RESULT_BYTES].decode("utf-8", errors="replace"),
+                                 output=text,
                                  truncated=truncated, quality_verified=False, billing_verified=False,
                                  quality_verification=pending, local_exit_confirmed=True)
             if saved is not True:

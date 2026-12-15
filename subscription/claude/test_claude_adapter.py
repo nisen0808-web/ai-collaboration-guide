@@ -142,6 +142,82 @@ class ClaudeAdapterTests(unittest.TestCase):
                 self.assertEqual(result["output"], body)
                 self.assertEqual(result[field], expected)
 
+    def test_damaged_utf8_is_partial_but_valid_replacement_character_is_not(self):
+        envelope = dict(json.loads(self.ok.stdout), result="BODY", private="sensitive",
+                        modelUsage={"claude-synthetic": {"inputTokens": 1, "outputTokens": 1}})
+        raw = json.dumps(envelope).encode()
+        for body, expected in ((b"\xff", ""), (b"one\xfftwo", "one\ufffdtwo"),
+                               (b"answer\xe4\xb8", "answer"), (b"ok\\ud800", "ok"),
+                               (b"\xef\xbf\xbd", None), (b"\\ufffd", None)):
+            with self.subTest(body=body):
+                adapter = ClaudeAdapter(*self.options, enabled=True)
+                proc = Mock(returncode=0)
+                proc.communicate.return_value = (raw.replace(b"BODY", body), b"sensitive")
+                with patch("claude_adapter.subprocess.run", return_value=self.auth), \
+                     patch("claude_adapter.subprocess.Popen", return_value=proc) as launch:
+                    adapter.submit("task", "id")
+                    result = self.wait_job(adapter, "id")
+                    self.assertTrue(adapter.submit("task", "id")["replayed"])
+                launch.assert_called_once()
+                self.assertTrue(result["local_exit_confirmed"])
+                self.assertNotIn("sensitive", repr(result))
+                if expected is None:
+                    self.assertEqual(result["status"], "succeeded")
+                    self.assertEqual(result["output"], "\ufffd")
+                    self.assertTrue(result["quality_verification"]["model_usage_matches_requested"])
+                else:
+                    self.assertEqual(result["status"], "incomplete")
+                    self.assertEqual(result["error"], "invalid_provider_response")
+                    self.assertEqual(result["output_kind"], "partial")
+                    self.assertEqual(result["output"], expected)
+                    self.assertNotIn("recorded_model", repr(result))
+
+    def test_invalid_envelope_never_exposes_raw_or_diagnostic_text(self):
+        for raw in (b'{"type":"result","subtype":"success","is_error":false,'
+                    b'"result":"private","metadata":{"bad":"\xff"}}',
+                    b'{"type":"result","subtype":"success","is_error":false,'
+                    b'"result":"private\xff","result":"other"}',
+                    b'{"type":"result","subtype":"success","is_error":true,'
+                    b'"result":"private\xff","api_error_status":429}',
+                    b'{"result":"private\xff'):
+            with self.subTest(raw=raw):
+                adapter = ClaudeAdapter(*self.options, enabled=True)
+                proc = Mock(returncode=0)
+                proc.communicate.return_value = (raw, b"private")
+                with patch("claude_adapter.subprocess.run", return_value=self.auth), \
+                     patch("claude_adapter.subprocess.Popen", return_value=proc):
+                    adapter.submit("task", "id")
+                    result = self.wait_job(adapter, "id")
+                self.assertEqual(result["status"], "submission_uncertain")
+                self.assertEqual(result["error"], "invalid_provider_response")
+                self.assertTrue(result["local_exit_confirmed"])
+                self.assertNotIn("output", result)
+                self.assertNotIn("private", repr(result))
+
+    def test_real_local_pipe_keeps_damaged_bytes_distinct_from_valid_text(self):
+        Path(self.work).mkdir()
+        Path(self.profile).mkdir()
+        adapter = ClaudeAdapter(*self.options, enabled=True, max_concurrency=1)
+        original_popen = subprocess.Popen
+        def fake_cli(_command, **kwargs):
+            raw = self.ok.stdout.encode().replace(b"synthetic response", b"\xef\xbf\xbd ok\xff")
+            code = f"import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write({raw!r})"
+            return original_popen([sys.executable, "-B", "-c", code], **kwargs)
+        with patch("claude_adapter.subprocess.run", return_value=self.auth), \
+             patch("claude_adapter.subprocess.Popen", side_effect=fake_cli) as launch:
+            adapter.submit("task", "pipe")
+            for _ in range(300):
+                if adapter.status()["local_active"] == 0:
+                    break
+                time.sleep(.01)
+            self.assertEqual(adapter.status()["local_active"], 0)
+            result = adapter.poll("pipe")
+            self.assertTrue(adapter.submit("task", "pipe")["replayed"])
+        launch.assert_called_once()
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["output"], "\ufffd ok")
+        self.assertTrue(result["local_exit_confirmed"])
+
     def test_thread_construction_failure_releases_local_slot(self):
         adapter = ClaudeAdapter(*self.options, enabled=True)
         with patch("claude_adapter.threading.Thread", side_effect=RuntimeError("private")):

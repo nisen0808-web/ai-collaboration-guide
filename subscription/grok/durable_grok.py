@@ -41,7 +41,7 @@ else:
 # identity fields are empty. New proven failures use _PRELAUNCH_ABORTED.
 _ACTIVE = ("dispatching", "queued", "running", "submission_uncertain", "not_submitted")
 _PRELAUNCH_ABORTED = "prelaunch_aborted_v1"
-_TERMINAL = ("succeeded", "failed")
+_TERMINAL = ("succeeded", "failed", "incomplete")
 _EXIT_UNCONFIRMED = ("process_exit_unconfirmed", "process_still_running",
                      "worker_identity_unconfirmed", "operator_released")
 _SCHEMA = """CREATE TABLE IF NOT EXISTS jobs (
@@ -154,6 +154,13 @@ def _confirmed_exit(result: dict) -> bool:
     return result.get("local_exit_confirmed") is True and result.get("error") not in _EXIT_UNCONFIRMED
 
 
+def _valid_partial(result: dict) -> bool:
+    return (_confirmed_exit(result) and result.get("release_basis") is None
+            and result.get("error") == "invalid_provider_response"
+            and result.get("output_kind") == "partial" and isinstance(result.get("output"), str)
+            and type(result.get("truncated")) is bool and "quality_verification" not in result)
+
+
 def _consistent_record(job_id: str, state: str, worker_pid: int | None,
                        worker_identity: str | None, result: object) -> bool:
     """Validate the local state/result pairing before releasing or reporting it.
@@ -178,6 +185,8 @@ def _consistent_record(job_id: str, state: str, worker_pid: int | None,
         return status == state
     if state == "finished_uncertain":
         return status == "submission_uncertain" and _confirmed_exit(result)
+    if state == "incomplete":
+        return status == "incomplete" and _valid_partial(result)
     if state == "operator_released":
         return (status == "submission_uncertain" and result.get("error") == "operator_released"
                 and result.get("release_basis") == "operator_confirmed"
@@ -262,7 +271,9 @@ class _Ledger:
         conservatively without resubmitting.
         """
         if (not _valid_id(job_id) or not isinstance(state, dict) or state.get("job_id") != job_id or
-                state.get("status") not in ("queued", "running", "succeeded", "failed", "submission_uncertain")):
+                state.get("status") not in ("queued", "running", "submission_uncertain", *_TERMINAL)):
+            return False
+        if state["status"] == "incomplete" and not _valid_partial(state):
             return False
         # Do not preserve a contradictory claim as a confirmed exit. The
         # fixed error says the exit was not confirmed even if a buggy producer
@@ -297,7 +308,7 @@ class _Ledger:
             if not _consistent_record(job_id, row["state"], row["worker_pid"], row["worker_identity"], previous):
                 return False
             old_state = row["state"]
-            if old_state in ("failed", "finished_uncertain", "operator_released", _PRELAUNCH_ABORTED, "not_submitted"):
+            if old_state in ("failed", "incomplete", "finished_uncertain", "operator_released", _PRELAUNCH_ABORTED, "not_submitted"):
                 return False
             if old_state == "succeeded":
                 if durable_state != "succeeded":
@@ -314,10 +325,10 @@ class _Ledger:
                         return False
             else:
                 transitions = {
-                    "dispatching": {"queued", "running", "succeeded", "failed", "submission_uncertain", "finished_uncertain"},
-                    "queued": {"queued", "running", "succeeded", "failed", "submission_uncertain", "finished_uncertain"},
-                    "running": {"running", "succeeded", "failed", "submission_uncertain", "finished_uncertain"},
-                    "submission_uncertain": {"submission_uncertain", "finished_uncertain", "succeeded"},
+                    "dispatching": {"queued", "running", "submission_uncertain", "finished_uncertain", *_TERMINAL},
+                    "queued": {"queued", "running", "submission_uncertain", "finished_uncertain", *_TERMINAL},
+                    "running": {"running", "submission_uncertain", "finished_uncertain", *_TERMINAL},
+                    "submission_uncertain": {"submission_uncertain", "finished_uncertain", "succeeded", "incomplete"},
                 }
                 if durable_state not in transitions.get(old_state, set()):
                     return False
