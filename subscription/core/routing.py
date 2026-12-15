@@ -8,10 +8,10 @@ _SEQUENCES = ("parallel", "claude_first", "grok_first")
 _INDEPENDENT = re.compile(
     r"(?P<review>\bindependent(?:ly)? (?:review|verif|check|audit|test|validat)|"
     r"\b(?:review|verify|check|audit|validate|test)\b[^,.;，。；]{0,48}?\bindependently\b|"
-    r"独立地?(?:审|复核|核|验|检|测试)|交叉(?:核|验|检))|"
+    r"(?:独立地?|交叉)(?:审|复核|复查|核|验|检|测试|校核|校验|比对))|"
     r"(?P<calculation>\bindependent (?:calculations?|computations?)\b|"
-    r"\bindependently (?:calculate|compute)\b|"
-    r"\b(?:calculate|compute)\b[^,.;，。；]{0,48}?\bindependently\b|"
+    r"\bindependently (?:calculate|compute|calculating|computing)\b|"
+    r"\b(?:calculate|compute|calculating|computing)\b[^,.;，。；]{0,48}?\bindependently\b|"
     r"独立地?(?:计算(?!机|器)|复算|算出))|\bindependently\b"
 )
 _TEAM = re.compile(

@@ -106,6 +106,11 @@ class AssignmentTests(unittest.TestCase):
             ("Research then write a report and finally independent computations",
              "grok_first", ["independent_calculation"]),
             ("先核实，再写报告，最后校核数据", "grok_first", ["verification"]),
+            ("先核实，再写报告，最后独立校核数据", "grok_first", ["independent_review"]),
+            ("Research then write a report, finally independently computing the sum",
+             "grok_first", ["independent_calculation"]),
+            ("Research then write a report, finally calculating the sum independently",
+             "grok_first", ["independent_calculation"]),
             ("先查证，再写报告，最后再验证", "grok_first", ["verification"]),
         ):
             with self.subTest(text=text):
@@ -121,6 +126,7 @@ class AssignmentTests(unittest.TestCase):
 
     def test_first_stage_independence_cannot_be_deferred_by_later_steps(self):
         for text in ("Review it independently, then write a report",
+                     "独立校核数据", "独立校验", "独立复查", "独立比对", "交叉核对",
                      "independent computation", "independent computations",
                      "independent calculation", "independent calculations",
                      "independently compute the sum", "calculate the sum independently",
