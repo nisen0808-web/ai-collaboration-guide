@@ -25,8 +25,18 @@ class PairTests(unittest.TestCase):
                                          "local_exit_confirmed": True}
         self.c = Coordinator(self.db, self.adapters)
 
-    def send(self):
-        return self.c.submit_pair("first-body", "second-body", "batch", True)
+    def send(self, *, wait_for_receipts=False):
+        # submit_pair can return a partial snapshot after 0.5 s. Result tests
+        # need both mock dispatchers to finish writing their receipts. Each
+        # slot is acquired before thread start and released after dispatch.
+        slots = ({name: threading.BoundedSemaphore(1) for name in self.adapters}
+                 if wait_for_receipts else None)
+        pair = self.c.submit_pair("first-body", "second-body", "batch", True, slots=slots)
+        if slots is not None:
+            for name, slot in slots.items():
+                self.assertTrue(slot.acquire(timeout=5), f"{name} mock dispatch did not finish")
+                slot.release()
+        return pair
 
     def read(self, name):
         key = self.c.snapshot("batch")["members"][name]["request_key"]
@@ -57,7 +67,7 @@ class PairTests(unittest.TestCase):
 
         for adapter in self.adapters.values():
             adapter.submit.side_effect = submit
-        self.send()
+        self.send(wait_for_receipts=True)
         self.assertEqual(seen, [(3, 2), (3, 2)])
 
     def test_parallel_replay_restart_and_single_key_collisions(self):
@@ -124,7 +134,7 @@ class PairTests(unittest.TestCase):
 
     def test_private_text_not_in_ledger_or_passive_snapshot(self):
         self.adapters["grok"].submit.side_effect = RuntimeError("sensitive-diagnostic")
-        self.send()
+        self.send(wait_for_receipts=True)
         ref = self.read("claude")["review_ref"]
         for adapter in self.adapters.values():
             adapter.reset_mock()
@@ -157,7 +167,7 @@ class PairTests(unittest.TestCase):
                 self.assertFalse(missing.exists())
 
     def test_review_requires_latest_result_and_both_decisions_are_atomic(self):
-        self.send()
+        self.send(wait_for_receipts=True)
         old = self.read("claude")["review_ref"]
         ref = self.read("claude")["review_ref"]
         with self.assertRaises(InputError):
@@ -182,7 +192,7 @@ class PairTests(unittest.TestCase):
             adapter.submit.assert_called_once()
 
     def test_failed_or_inconsistent_read_invalidates_previous_reference(self):
-        self.send()
+        self.send(wait_for_receipts=True)
         self.read("grok")
         adapter = self.adapters["claude"]
         good = adapter.poll.return_value
@@ -198,16 +208,23 @@ class PairTests(unittest.TestCase):
                 self.finish(ref)
 
     def test_observed_limit_and_truncated_output_cannot_be_accepted(self):
-        self.send()
+        self.send(wait_for_receipts=True)
         self.adapters["claude"].poll.return_value = {"status": "rate_limited", "error": "quota_exceeded"}
         self.adapters["grok"].poll.return_value.update(truncated=True)
-        self.assertEqual(self.read("claude")["error"], "quota_exceeded")
-        self.assertEqual(self.read("grok")["output_kind"], "partial")
+        claude = self.read("claude")
+        grok = self.read("grok")
+        self.assertEqual(claude["error"], "quota_exceeded")
+        self.assertEqual(grok["output_kind"], "partial")
+        for reply in (claude, grok):
+            self.assertNotIn("review_ref", reply)
+        for adapter in self.adapters.values():
+            adapter.submit.assert_called_once()
+            adapter.poll.assert_called_once()
         with self.assertRaises(InputError):
             self.finish("a" * 32)
 
     def test_one_failure_preserved_after_partial_content_acceptance(self):
-        self.send()
+        self.send(wait_for_receipts=True)
         self.adapters["grok"].poll.return_value = {"status": "timed_out"}
         self.read("grok")
         success = self.read("claude")
