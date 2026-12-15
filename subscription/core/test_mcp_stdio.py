@@ -14,6 +14,26 @@ from coordinator import Coordinator
 from mcp_stdio import MAX_LINE_BYTES, handle, serve
 
 
+class OutputQueue:
+    """Track replies from blocked workers even after the server's EOF deadline."""
+
+    def __init__(self, blocked_ids):
+        self.items = queue.Queue()
+        self.pending = set(blocked_ids)
+        self.completed = threading.Event()
+
+    def write(self, data):
+        # serve serializes writes. A reply follows the final ledger close.
+        reply = json.loads(data)
+        self.items.put(reply)
+        self.pending.discard(reply["id"])
+        if not self.pending:
+            self.completed.set()
+
+    def flush(self):
+        pass
+
+
 class MCPTests(unittest.TestCase):
     def test_bad_frames_do_not_dispatch_or_break_next_request(self):
         core = Mock()
@@ -157,14 +177,6 @@ serve(Coordinator(sys.argv[1], {"grok":Adapter()}), sys.stdin, sys.stdout)
             def send(self, message):
                 self.items.put(json.dumps(message) + "\n")
 
-        class OutputQueue:
-            def __init__(self):
-                self.items = queue.Queue()
-            def write(self, data):
-                self.items.put(json.loads(data))
-            def flush(self):
-                pass
-
         entered = threading.Event()
         release = threading.Event()
         def hanging(**kw):
@@ -175,7 +187,7 @@ serve(Coordinator(sys.argv[1], {"grok":Adapter()}), sys.stdin, sys.stdout)
         with tempfile.TemporaryDirectory() as tmp:
             core = Coordinator(Path(tmp) / "db", {"claude": hanging,
                 "grok": lambda **kw: {"status": "queued", "job_id": "grok-job"}})
-            inp, out = InputQueue(), OutputQueue()
+            inp, out = InputQueue(), OutputQueue({1})
             server = threading.Thread(target=serve, args=(core, inp, out))
             server.start()
             try:
@@ -193,7 +205,9 @@ serve(Coordinator(sys.argv[1], {"grok":Adapter()}), sys.stdin, sys.stdout)
             finally:
                 release.set()
                 inp.items.put(None)
+                drained = out.completed.wait(10)
                 server.join(4)
+            self.assertTrue(drained, "Missing reply after releasing the blocked submit")
             self.assertFalse(server.is_alive())
 
     def test_saturated_claude_does_not_consume_grok_or_control_slots(self):
@@ -204,11 +218,6 @@ serve(Coordinator(sys.argv[1], {"grok":Adapter()}), sys.stdin, sys.stdout)
                     item = self.items.get(timeout=5)
                     if item is None: return
                     yield json.dumps(item) + "\n"
-
-        class OutputQueue:
-            def __init__(self): self.items = queue.Queue()
-            def write(self, data): self.items.put(json.loads(data))
-            def flush(self): pass
 
         entered = threading.Event()
         release = threading.Event()
@@ -230,7 +239,7 @@ serve(Coordinator(sys.argv[1], {"grok":Adapter()}), sys.stdin, sys.stdout)
         with tempfile.TemporaryDirectory() as tmp:
             core = Coordinator(Path(tmp) / "db", {"claude": hanging,
                 "grok": lambda **kw: {"status": "queued", "job_id": "grok-job"}})
-            inp, out = InputQueue(), OutputQueue()
+            inp, out = InputQueue(), OutputQueue({1, 2})
             server = threading.Thread(target=serve, args=(core, inp, out))
             server.start()
             try:
@@ -251,7 +260,9 @@ serve(Coordinator(sys.argv[1], {"grok":Adapter()}), sys.stdin, sys.stdout)
             finally:
                 release.set()
                 inp.items.put(None)
+                drained = out.completed.wait(10)
                 server.join(4)
+            self.assertTrue(drained, "Missing replies after releasing blocked submits")
             self.assertFalse(server.is_alive())
 
     def test_saturated_result_poll_does_not_block_other_result_or_status(self):
@@ -262,10 +273,7 @@ serve(Coordinator(sys.argv[1], {"grok":Adapter()}), sys.stdin, sys.stdout)
                     item = self.items.get(timeout=5)
                     if item is None: return
                     yield json.dumps(item) + "\n"
-        class OutputQueue:
-            def __init__(self): self.items = queue.Queue()
-            def write(self, data): self.items.put(json.loads(data))
-            def flush(self): pass
+
         entered, release, gate = threading.Event(), threading.Event(), threading.Lock()
         calls = []
         class Claude:
@@ -285,7 +293,7 @@ serve(Coordinator(sys.argv[1], {"grok":Adapter()}), sys.stdin, sys.stdout)
             core = Coordinator(Path(tmp) / "db", {"claude": Claude(), "grok": Grok()})
             core.submit("claude", "task", "c")
             core.submit("grok", "task", "g")
-            inp, out = InputQueue(), OutputQueue()
+            inp, out = InputQueue(), OutputQueue({1, 2})
             server = threading.Thread(target=serve, args=(core, inp, out))
             server.start()
             try:
@@ -304,7 +312,9 @@ serve(Coordinator(sys.argv[1], {"grok":Adapter()}), sys.stdin, sys.stdout)
             finally:
                 release.set()
                 inp.items.put(None)
+                drained = out.completed.wait(10)
                 server.join(4)
+            self.assertTrue(drained, "Missing replies after releasing blocked polls")
             self.assertFalse(server.is_alive())
 
 
