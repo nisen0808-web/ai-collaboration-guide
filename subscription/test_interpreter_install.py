@@ -117,6 +117,26 @@ class InterpreterInstallTests(unittest.TestCase):
             self.assertEqual(self.install("--python-cli", stable.name), 0)
         self.assertEqual(self.registered_command(run)[5], ai_team._cli_path(stable))
 
+    def test_bare_python_never_probes_implicit_project_launcher(self):
+        decoy = self.launcher("project/python.cmd" if os.name == "nt" else "project/python")
+        tools = self.root / "tools"
+        tools.mkdir()
+        previous = Path.cwd()
+        try:
+            os.chdir(decoy.parent)
+            with patch.dict(os.environ, {"PATH": str(tools), "PATHEXT": ".EXE;.CMD"}), \
+                 patch.object(ai_team.subprocess, "run", side_effect=self.successful_run) as run:
+                os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+                self.assertEqual(self.install("--python-cli", "python"), 1)
+                run.assert_not_called()
+                self.assert_no_installation()
+                trusted = self.launcher("tools/python.exe" if os.name == "nt" else "tools/python")
+                self.assertEqual(self.install("--python-cli", "python"), 0)
+                self.assertTrue(os.path.samefile(run.call_args_list[0].args[0][0], trusted))
+                self.assertTrue(os.path.samefile(self.registered_command(run)[5], trusted))
+        finally:
+            os.chdir(previous)
+
     def test_explicit_real_python_passes_offline_probe_before_registration(self):
         real_run = subprocess.run
         selected = sys.executable

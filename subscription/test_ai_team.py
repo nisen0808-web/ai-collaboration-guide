@@ -605,6 +605,7 @@ class EntryPointTests(unittest.TestCase):
             self.assertTrue(Path(tmp, "codex-install-attempt.txt").exists())
             self.assertNotIn("Added MCP server", stdout.getvalue())
             self.assertIn("Could not confirm", stderr.getvalue())
+            self.assertIn("both installation markers", stderr.getvalue())
 
     def test_concurrent_install_attempt_only_invokes_codex_once(self):
         with tempfile.TemporaryDirectory() as tmp:

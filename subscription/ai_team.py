@@ -67,12 +67,11 @@ def _cli_path(path: str | Path) -> str:
         return absolute
 
 
-def executable(name: str) -> str | None:
+def _find_launcher(name: str) -> str | None:
     """Locate a launcher without running it or resolving its final symlink."""
     name = os.path.expanduser(name)
     if os.name != "nt":
-        found = shutil.which(name)
-        return _cli_path(found) if found else None
+        return shutil.which(name)
 
     # On Windows shutil.which may implicitly prefer the working directory
     # over PATH. Never pin a project-local namesake for a bare command.
@@ -91,8 +90,13 @@ def executable(name: str) -> str | None:
         for ext in extensions:
             path = candidate + ext
             if os.path.isfile(path) and os.access(path, os.X_OK):
-                return _cli_path(path)
+                return path
     return None
+
+
+def executable(name: str) -> str | None:
+    found = _find_launcher(name)
+    return _cli_path(found) if found else None
 
 
 _MIN_PYTHON = (3, 11)
@@ -120,7 +124,7 @@ def installation_python(selected: str | None) -> str | None:
         else:
             if not selected:
                 return None
-            found = shutil.which(os.fspath(Path(selected).expanduser()))
+            found = _find_launcher(selected)
             if not found:
                 return None
         launcher = _cli_path(found)
@@ -486,9 +490,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             except FileExistsError:
-                print("A previous installation attempt exists. This attempt did not add a server; "
-                      "check Codex before removing codex-install-attempt.txt "
-                      "from this tool's data directory and trying again.", file=sys.stderr)
+                print(previous_attempt, file=sys.stderr)
                 return 1
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 stream.write(name + "\n")
@@ -509,8 +511,8 @@ def main(argv: list[str] | None = None) -> int:
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        check=False, shell=False, env=codex_env)
             if completed.returncode:
-                print("Could not confirm the MCP server was added. Check Codex before "
-                      "removing the local installation marker or retrying.", file=sys.stderr)
+                print("Could not confirm the MCP server was added. Check Codex and both "
+                      "installation markers before retrying. See CODEX_SETUP.md.", file=sys.stderr)
                 return 1
             print(f"Added MCP server {name}. Restart the Codex connection to load it.")
             return 0
