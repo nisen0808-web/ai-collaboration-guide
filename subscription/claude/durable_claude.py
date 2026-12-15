@@ -22,12 +22,12 @@ import uuid
 
 if __package__:
     from .claude_adapter import (ClaudeAdapter, PRELAUNCH_ERRORS, child_environment, _absolute,
-                                 _stored_answer, _stored_model_quality, _stored_session_quality)
+                                 _stored_answer, _stored_model_quality, _stored_session_quality, _valid_task)
 else:
     # Detached execution uses this file as a script; Python then adds its
     # containing directory rather than the package parent to sys.path.
     from claude_adapter import (ClaudeAdapter, PRELAUNCH_ERRORS, child_environment, _absolute,
-                                _stored_answer, _stored_model_quality, _stored_session_quality)
+                                _stored_answer, _stored_model_quality, _stored_session_quality, _valid_task)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 if __package__ and "." in __package__:
@@ -316,7 +316,7 @@ class DurableClaudeAdapter:
     def submit(self, task: str, task_id: str) -> dict:
         if not self.enabled:
             return {"status": "not_submitted", "reason": "adapter_unavailable"}
-        if not isinstance(task, str) or not task.strip() or len(task) > 100_000:
+        if not _valid_task(task):
             return {"status": "not_submitted", "reason": "invalid_task"}
         if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
             return {"status": "not_submitted", "reason": "invalid_task_id"}

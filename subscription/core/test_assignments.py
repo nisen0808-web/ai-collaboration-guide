@@ -93,6 +93,47 @@ class AssignmentTests(unittest.TestCase):
         for adapter in self.adapters.values():
             self.assertFalse(adapter.mock_calls)
 
+    def test_follow_up_checks_do_not_reverse_the_first_two_stages(self):
+        for text, order, pending in (
+            ("research the topic, then write the report, and finally review it independently",
+             "grok_first", ["independent_review"]),
+            ("先检索资料，然后写报告，最后独立复核，并独立计算预算",
+             "grok_first", ["independent_review", "independent_calculation"]),
+            ("先检索资料，然后写报告，最后验证", "grok_first", ["verification"]),
+            ("先起草报告，然后查证数据，最后独立计算预算", "claude_first", ["independent_calculation"]),
+            ("Research then draft a report, finally check the numbers",
+             "grok_first", ["verification"]),
+            ("Research then write a report and finally independent computations",
+             "grok_first", ["independent_calculation"]),
+            ("先核实，再写报告，最后校核数据", "grok_first", ["verification"]),
+            ("先查证，再写报告，最后再验证", "grok_first", ["verification"]),
+        ):
+            with self.subTest(text=text):
+                preview = self.invoke("plan", objective=text)
+                self.assertEqual(preview["assignment"]["sequence"], order)
+                self.assertEqual(preview["follow_up"], pending)
+                self.assertNotIn("follow_up", preview["assignment"])
+                self.assertEqual(self.invoke("plan", objective=text, sequence=order), preview)
+                self.assertFalse(preview["dispatched"])
+                self.assertNotIn(text, json.dumps(preview, ensure_ascii=False))
+        for adapter in self.adapters.values():
+            self.assertFalse(adapter.mock_calls)
+
+    def test_first_stage_independence_cannot_be_deferred_by_later_steps(self):
+        for text in ("Review it independently, then write a report",
+                     "independent computation", "independent computations",
+                     "independent calculation", "independent calculations",
+                     "independently compute the sum", "calculate the sum independently",
+                     "research then write the report independently",
+                     "先独立计算预算，再核实材料并撰写报告，最后复核",
+                     "Verify the sources independently and then draft a report"):
+            with self.subTest(text=text):
+                plan = self.invoke("plan", objective=text)
+                self.assertEqual(plan["assignment"]["sequence"], "parallel")
+                self.assertNotIn("follow_up", plan)
+                self.assertEqual(self.invoke("plan", reject=True, objective=text,
+                                             sequence="grok_first")["error"], "invalid_assignment")
+
     def test_status_probes_only_requested_providers(self):
         self.invoke("status", reject=True, scope="invalid")
         for options in ({"scope": "claude"}, {"scope": "grok"}, {"scope": "team"}, {}):

@@ -54,7 +54,8 @@ TOOLS = [
     {"name": "collab_plan",
      "description": ("Plan locally without probing, storing the objective or dispatching. Check the suggestion "
                      "against the user's intent, risk and permissions. Use tier, lead, specialist or sequence "
-                     "to correct it before dispatch. For direct work do not call another collaboration tool."),
+                     "to correct it before dispatch. Plan follow_up items separately after the first stages. "
+                     "For direct work do not call another collaboration tool."),
      "annotations": {"readOnlyHint": True, "openWorldHint": False},
      "inputSchema": {"type": "object", "properties": _PLAN, "required": ["objective"],
                      "additionalProperties": False}},

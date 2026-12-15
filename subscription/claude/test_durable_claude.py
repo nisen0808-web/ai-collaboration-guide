@@ -122,6 +122,18 @@ class DurableTests(unittest.TestCase):
         with patch("durable_claude.subprocess.Popen", side_effect=AssertionError("started")):
             self.assertEqual(a.submit("task", "other"), {"status": "not_submitted", "reason": "provider_busy"})
 
+    def test_invalid_task_unicode_rejected_before_reservation_and_worker_launch(self):
+        adapter = self.adapter(session_evidence=True)
+        with patch("durable_claude.subprocess.Popen") as launch:
+            for task in ("one\ud800", "\udcfftwo"):
+                self.assertEqual(adapter.submit(task, "invalid"),
+                                 {"status": "not_submitted", "reason": "invalid_task"})
+        launch.assert_not_called()
+        self.assertIsNone(adapter.find_job("invalid"))
+        self.assertEqual(adapter.status()["local_active"], 0)
+        with durable._connect(adapter.db) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM session_evidence_intents").fetchone()[0], 0)
+
     def test_worker_persists_only_readable_partial_without_client_evidence(self):
         adapter = self.adapter(session_evidence=True, max_concurrency=1)
         with patch("durable_claude.subprocess.Popen") as spawn:
@@ -132,7 +144,7 @@ class DurableTests(unittest.TestCase):
             {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}))
         payload = dict(type="result", subtype="success", is_error=False, result="answer!",
                        modelUsage={"claude-synthetic": {"inputTokens": 1, "outputTokens": 1}},
-                       session_id=session, extra="sensitive")
+                       session_id=session, extra="sensitive", stop_reason="max_tokens")
         proc = Mock(returncode=0)
         proc.communicate.return_value = (json.dumps(payload).encode().replace(b"answer!", b"answer\xff"), b"sensitive")
         with patch("durable_claude.sys.stdin", SimpleNamespace(buffer=io.BytesIO(raw))), \
@@ -151,12 +163,14 @@ class DurableTests(unittest.TestCase):
             self.assertEqual(result["status"], "incomplete")
             self.assertEqual(result["output_kind"], "partial")
             self.assertEqual(result["output"], "answer")
+            self.assertTrue(result["truncated"])
             self.assertTrue(result["local_exit_confirmed"])
             self.assertEqual(ledger.status()["local_active"], 0)
             self.assertNotIn("quality_verification", result)
             self.assertNotIn(session, repr(result))
         saved = json.loads((self.state / "damaged.result.json").read_text(encoding="utf-8"))
-        self.assertEqual(saved, {"output": "answer", "local_exit_confirmed": True, "content_status": "incomplete"})
+        self.assertEqual(saved, {"output": "answer", "local_exit_confirmed": True,
+                                 "content_status": "incomplete", "truncated": True})
         self.assertNotIn(b"sensitive", adapter.db.read_bytes())
 
     def test_success_without_result_file_is_uncertain(self):

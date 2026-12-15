@@ -7,9 +7,12 @@ _EXTERNAL = ("claude", "grok")
 _SEQUENCES = ("parallel", "claude_first", "grok_first")
 _INDEPENDENT = re.compile(
     r"(?P<review>\bindependent(?:ly)? (?:review|verif|check|audit|test|validat)|"
+    r"\b(?:review|verify|check|audit|validate|test)\b[^,.;，。；]{0,48}?\bindependently\b|"
     r"独立地?(?:审|复核|核|验|检|测试)|交叉(?:核|验|检))|"
-    r"\bindependently\b|\bindependent (?:calculations?|computations?)\b|"
-    r"独立地?(?:计算(?!机|器)|复算|算出)"
+    r"(?P<calculation>\bindependent (?:calculations?|computations?)\b|"
+    r"\bindependently (?:calculate|compute)\b|"
+    r"\b(?:calculate|compute)\b[^,.;，。；]{0,48}?\bindependently\b|"
+    r"独立地?(?:计算(?!机|器)|复算|算出))|\bindependently\b"
 )
 _TEAM = re.compile(
     r"\b(?:high[- ]risk|multi[- ]source|(?:multiple|several|two|three|[2-9]) (?:\w+ )?sources|"
@@ -28,6 +31,10 @@ _ORDERED = re.compile(
     r"后(?=写|起草|撰写|核|改写|翻译|整理|总结|校对|查|根据|依据)|再|" + _FINAL_STEP.pattern
 )
 _CLAUSES = re.compile(r"[,;，；。]|\.(?=\s)|\band\b|并(?!发|行)|" + _ORDERED.pattern)
+_VERIFY = re.compile(
+    r"[\s,:，：]*(?:\b(?:review|verify|check|audit|validate|fact-check)\b|"
+    r"核对|核查|核实|查证|复核|审核|审查|检验|验证|检查|校核)"
+)
 _USING = re.compile(
     r"(?:(?:根据|依据|参照|基于|使用|利用|结合|^用)(?:上述|已有|之前|刚才)?|\b(?:using|based on)(?: the)?)\s*$"
 )
@@ -95,16 +102,32 @@ def _after_production(prefix):
     return bool(final and _NUMBERED_STEPS.search(prefix, 0, final.start()))
 
 
-def _suggest(text):
-    text = _QUOTED.sub('""', text)
+def _split_stages(text):
+    """Keep later checks out of the two-party handoff, without losing them."""
     independent = _INDEPENDENT.search(text)
-    parallel_required = bool(independent)
-    # Only a review *after* both production steps belongs to a later plan.
-    # A sequence word later in the request cannot waive independent review.
-    if independent and independent.group("review"):
-        before_review = text[:independent.start()]
-        if _after_production(before_review):
-            text, parallel_required = before_review, False
+    end = independent.start() if independent else len(text)
+    prefix = text[:end]
+    # A trailing bare adverb can qualify the current action ("write it
+    # independently"). Only defer a distinct review or calculation.
+    if independent and (not independent.lastgroup or not _after_production(prefix)):
+        return text, [], True
+    pending = []
+    # A third verification step must not reverse an already ordered pair.
+    for marker in _ORDERED.finditer(prefix):
+        if _VERIFY.match(prefix, marker.end()) and _after_production(prefix[:marker.end()]):
+            prefix = prefix[:marker.start()]
+            pending.append("verification")
+            break
+    for match in _INDEPENDENT.finditer(text, end):
+        kind = "independent_" + (match.lastgroup or "work")
+        if kind not in pending:
+            pending.append(kind)
+    return prefix, pending, False
+
+
+def _suggest(text):
+    objective = _QUOTED.sub('""', text)
+    text, pending, parallel_required = _split_stages(objective)
     actions = _actions(text)
     work = [a for a in actions if a != "direct"]
     last = work[-1] if work else None
@@ -116,12 +139,13 @@ def _suggest(text):
     if not parallel_required and _handoff(work):
         sequence = "grok_first" if lead == "claude" else "claude_first"
     direct_only = bool(actions) and not work
-    if (independent or _TEAM.search(text) or (not direct_only and _COMPLEX.search(text)) or sequence != "parallel"
+    if (parallel_required or pending or _TEAM.search(objective)
+            or (not direct_only and _COMPLEX.search(objective)) or sequence != "parallel"
             or any(a in ("code", "writing", "research") for a in work)):
         tier = "team"
     else:
         tier = "specialist" if work else "direct"
-    return tier, lead, sequence, parallel_required
+    return tier, lead, sequence, parallel_required, pending
 
 
 def _roles(lead, providers, sequence):
@@ -149,7 +173,12 @@ def _roles(lead, providers, sequence):
     return roles
 
 
-def make_plan(objective, *, tier="auto", lead="auto", specialist="auto", sequence="auto"):
+def make_plan(objective, **options):
+    """Keep the original first-stage interface for direct library callers."""
+    return plan_with_follow_up(objective, **options)[0]
+
+
+def plan_with_follow_up(objective, *, tier="auto", lead="auto", specialist="auto", sequence="auto"):
     """Suggest a plan without dispatching work, changing permissions or retaining input."""
     if (not isinstance(objective, str) or not 1 <= len(objective) <= 2000
             or not objective.strip() or re.search(r"[\ud800-\udfff]", objective)):
@@ -163,7 +192,7 @@ def make_plan(objective, *, tier="auto", lead="auto", specialist="auto", sequenc
         if not isinstance(value, str) or value not in ("auto", *choices):
             raise ValueError("invalid " + name)
 
-    level, owner, order, parallel_required = _suggest(" ".join(objective.casefold().split()))
+    level, owner, order, parallel_required, pending = _suggest(" ".join(objective.casefold().split()))
     if tier == "auto":
         if specialist != "auto" or (level == "direct" and lead in _EXTERNAL and sequence == "auto"):
             tier = "specialist"
@@ -194,4 +223,4 @@ def make_plan(objective, *, tier="auto", lead="auto", specialist="auto", sequenc
     if lead != "codex" and lead not in providers:
         raise ValueError("lead must participate")
     return {"tier": tier, "lead": lead, "providers": providers,
-            "roles": _roles(lead, providers, sequence), "sequence": sequence}
+            "roles": _roles(lead, providers, sequence), "sequence": sequence}, pending

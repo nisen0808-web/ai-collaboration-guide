@@ -60,6 +60,11 @@ def valid_effort(effort: object) -> bool:
     return isinstance(effort, str) and effort in _EFFORTS
 
 
+def _valid_task(task: object) -> bool:
+    return (isinstance(task, str) and len(task) <= 100_000 and bool(task.strip())
+            and _SURROGATES.search(task) is None)
+
+
 def _absolute(path) -> str:
     if not isinstance(path, (str, os.PathLike)):
         raise ValueError("invalid path")
@@ -370,7 +375,7 @@ class ClaudeAdapter:
     def submit(self, task: str, task_id: str, *, _session_id: str | None = None) -> dict:
         if not self.enabled:
             return {"status": "not_submitted", "reason": "adapter_unavailable"}
-        if not isinstance(task, str) or not task.strip() or len(task) > 100000:
+        if not _valid_task(task):
             return {"status": "not_submitted", "reason": "invalid_task"}
         if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
             return {"status": "not_submitted", "reason": "invalid_task_id"}
@@ -572,13 +577,13 @@ class ClaudeAdapter:
                 return
             if session:
                 self._update(job_id, session_bound=True)
+            stop = payload.get("stop_reason")
+            truncated = stop in ("max_tokens", "model_context_window_exceeded")
             if damaged:
                 self._update(job_id, status="incomplete", error="invalid_provider_response",
                              output=payload["result"], output_kind="partial",
-                             local_exit_confirmed=process_exit_confirmed)
+                             local_exit_confirmed=process_exit_confirmed, truncated=truncated)
                 return
-            stop = payload.get("stop_reason")
-            truncated = stop in ("max_tokens", "model_context_window_exceeded")
             # An exited CLI can return an empty success, a refusal, or a
             # partial answer. Keep the body without treating it as final.
             completion = {}

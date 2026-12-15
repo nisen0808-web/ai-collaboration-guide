@@ -142,6 +142,18 @@ class ClaudeAdapterTests(unittest.TestCase):
                 self.assertEqual(result["output"], body)
                 self.assertEqual(result[field], expected)
 
+    def test_invalid_task_unicode_rejected_before_reserving_or_starting(self):
+        adapter = ClaudeAdapter(*self.options, enabled=True, session_evidence=True)
+        with patch("claude_adapter.threading.Thread") as worker, \
+             patch("claude_adapter.subprocess.Popen") as launch:
+            for task in ("one\ud800", "\udcfftwo"):
+                self.assertEqual(adapter.submit(task, "invalid"),
+                                 {"status": "not_submitted", "reason": "invalid_task"})
+        worker.assert_not_called()
+        launch.assert_not_called()
+        self.assertEqual(adapter.status()["local_active"], 0)
+        self.assertEqual(adapter.poll("invalid")["error"], "unknown_job")
+
     def test_damaged_utf8_is_partial_but_valid_replacement_character_is_not(self):
         envelope = dict(json.loads(self.ok.stdout), result="BODY", private="sensitive",
                         modelUsage={"claude-synthetic": {"inputTokens": 1, "outputTokens": 1}})
@@ -171,6 +183,24 @@ class ClaudeAdapterTests(unittest.TestCase):
                     self.assertEqual(result["output_kind"], "partial")
                     self.assertEqual(result["output"], expected)
                     self.assertNotIn("recorded_model", repr(result))
+
+    def test_damaged_and_truncated_result_retains_both_signals(self):
+        for stop in ("max_tokens", "model_context_window_exceeded"):
+            with self.subTest(stop=stop):
+                adapter = ClaudeAdapter(*self.options, enabled=True)
+                payload = dict(json.loads(self.ok.stdout), stop_reason=stop, result="answer!",
+                               modelUsage={"claude-synthetic": {"inputTokens": 1, "outputTokens": 1}})
+                proc = Mock(returncode=0)
+                proc.communicate.return_value = (json.dumps(payload).encode().replace(b"!", b"\xff"), b"")
+                with patch("claude_adapter.subprocess.run", return_value=self.auth), \
+                     patch("claude_adapter.subprocess.Popen", return_value=proc):
+                    adapter.submit("task", "id")
+                    result = self.wait_job(adapter, "id")
+                self.assertEqual(result["status"], "incomplete")
+                self.assertEqual(result["output"], "answer")
+                self.assertEqual(result["output_kind"], "partial")
+                self.assertTrue(result["truncated"])
+                self.assertNotIn("quality_verification", result)
 
     def test_invalid_envelope_never_exposes_raw_or_diagnostic_text(self):
         for raw in (b'{"type":"result","subtype":"success","is_error":false,'

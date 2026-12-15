@@ -179,6 +179,8 @@ python legacy_reconcile.py release <账本路径> <私有对账单路径> --atte
 
 可选项默认 `auto`。建议基于中英文任务描述，可能误判。Codex 根据用户指示、授权范围、实际风险和依赖核对建议，必要时在提交前调整参数。规划不会授予联网、文件访问或额外付费权限。普通文字客户端无法获取原始来源时，应由主控提供获准分享的资料或说明证据不足。
 
+如果目标是“先检索资料，然后写报告，最后独立复核，并独立计算预算”，预览会建议 `grok_first`，另在 `follow_up` 中列出 `independent_review` 和 `independent_calculation`。普通验证用 `verification`，其他独立工作用 `independent_work`。这些提示只在预览中出现，不写入账本，也不会自动创建任务。Codex 要对照原要求保留后续工作，在前两步完成后另行规划。同阶段的独立任务仍须并行。
+
 - **直接答**。返回 `scope=none` 时不再查状态或派单。
 - **单家或并行**。把其余范围传给 `collab_status` 的 `scope`，可选 `claude`、`grok` 或 `team`。省略时仍检查两家。按 `roles` 分别编写任务，只将 `assignment` 对象原样随 `collab_submit` 或 `collab_submit_pair` 传入。服务给每个成员加上自己的职责说明，不转发规划目标和另一份任务。
 - **按顺序**。上例先用 `collab_submit` 提交给 Grok。用 `collab_result` 取回第一步，核对内容、证据和本机退出状态。确认采纳后，第二次 `collab_submit` 给 Claude，使用新的请求键和相同的 `assignment`，并传入 `after_key`（第一步请求键）和 `after_ref`（第一步最新的 `review_ref`）。自行选择已获准分享的内容写入第二份任务。系统不会把上一份回答自动转给下一家。
