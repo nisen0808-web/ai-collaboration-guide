@@ -5,7 +5,7 @@
 
 **[下载 0.3.4 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.3.4.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.3.4/subscription/CODEX_SETUP.md) · [发布说明](https://github.com/nisen0808-web/ai-collaboration-guide/releases/tag/v0.3.4) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.3.4/subscription/EVIDENCE.md)
 
-**本次更新**　修复了 Windows 临时目录较深时 4 项 Grok 离线测试报错的问题。在相同目录深度下连续跑了 5 轮，每轮 633 项通过、21 项按环境跳过、0 项失败。已正常使用上一版的用户无需重新安装、登录或更改协作规则。
+**本次更新**　修复了 Windows 临时目录较深时 4 项 Grok 离线测试报错的问题。在相同目录深度下连续跑了 5 轮，每轮 633 项通过、21 项按环境跳过、0 项失败。继续使用 v0.3.3 无需重装，连接回执仍显示 `0.3.3`。下文的 `0.3.4` 版本检查适用于新装或已升级到本版的连接。
 
 复现本版请使用上面的 ZIP 或检出 `v0.3.4`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
 
