@@ -1,13 +1,17 @@
-# Codex + Claude + Grok 本机协作
+# Codex + Claude + Grok 本机协作 · 0.3.3 测试版
 
 [![客户端离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml)
 [![API 示例离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml)
+
+**[下载 0.3.3 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.3.3.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.3.3/subscription/CODEX_SETUP.md) · [发布说明](https://github.com/nisen0808-web/ai-collaboration-guide/releases/tag/v0.3.3) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.3.3/subscription/EVIDENCE.md)
+
+需要复现本版时，请解压上面的压缩包或检出 `v0.3.3`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
 
 把仓库链接和下面的[配置说明](#直接交给你的-codex)发给你电脑上的 Codex。配置完成后，你只需说明想拿到什么结果。**0.3.3 支持按任务选组长、自动分工。** 小事直接答，需要一项专长就找一家，复杂项目再让三家配合。
 
 例如，“翻译安装说明”可以由 Claude 领队，“开发一个翻译软件”由 Codex 领队，“比对多个公开来源”由 Grok 领队。组长提出方案、分工和验收标准。Codex 始终负责在本机操作、实际派单、核对结果和最终交付。
 
-**推荐从官方客户端登录开始。** 使用你自己的 Claude Code 和 Grok Build，无需为本工具生成 API 密钥。三家账号的额度相互独立，实际费用以各家账单为准。客户端方案仍在开发验证中，支持情况见[验证记录](subscription/EVIDENCE.md)。
+**推荐从官方客户端登录开始。** 使用你自己的 Claude Code 和 Grok Build，无需为本工具生成 API 密钥。三家账号的额度相互独立，实际费用以各家账单为准。本版已在 Windows 验证 Codex 安装和分工预览。派单到合并验收用的是模拟客户端，真实双家联调和桌面审批体验仍待验证。见[验证记录](subscription/EVIDENCE.md)。
 
 **Windows 用户请在两家任务结束、取回回答后再退出 Codex。** 退出宿主可能同时中断后台任务。若已经退出，重开后只查原请求。遇到 `provider_busy` 时先[核对占位](subscription/README.md#释放卡住的并发位)，不要重发或删账本。
 
@@ -19,13 +23,14 @@
 请在这台电脑上帮我配置 Codex、Claude 和 Grok 协作。
 仓库 https://github.com/nisen0808-web/ai-collaboration-guide
 
-先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
+请使用固定标签 v0.3.3 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
 先检查已有协作服务、在途任务和规则。如已有服务，先核对版本，不要重复注册。
 将完整源码放在我同意长期保留的目录，不要覆盖正在使用的版本。
 缺少软件时，请从官方渠道指导我安装。
 如果这台电脑依赖代理，请检查 Codex 启动的服务能否收到所需变量。配置里只列变量名，不显示变量值。
 请指导我在自己的终端登录，别向我索要密钥、验证码或登录截图，不要切换到付费 API。
-让我选择模型、思考强度，以及只在当前项目使用，还是在本机后续项目和聊天中默认协作。
+让我选择模型和思考强度。默认只在当前项目配置自动分工，只有我明确要求时才改全局规则。
+派单前分别核对允许 Claude 和 Grok 看到的内容。高风险任务不扩大授权，范围不清的资料先留在本机。
 保留原设置。经我确认后配置连接，合并新版通用规则，启用动态领队和三级分工。
 先只预览几种任务的分工，不发送给供应商。我同意真实测试后，再在新聊天里用同一道合成题各测一次。
 告诉我两家各自返回了什么、哪些证据可核对、哪些没完成。遇到超时或提交不明不要重发。
@@ -84,6 +89,8 @@ python ai_team.py models grok
 
 ### 第四步：注册连接并设置使用范围
 
+**首次安装需要两个客户端。** 找不到任一家时，安装会在写标记和注册服务之前停止。请安装缺少的客户端或指定可执行文件路径，再用同一组客户端路径做 `setup-check`。请看 `clients_found` 的各项值，命令正常退出也可能有缺项。如果之前尝试过安装，先看[安装失败后如何恢复](subscription/CODEX_SETUP.md#安装失败后如何恢复)。安装后仍可按任务只派给一家。
+
 首次安装前，将下面引号内的占位文字（包括尖括号）换成账号实际支持的 Grok 模型名。示例使用默认路径，Claude 默认别名为 `sonnet`，两家的默认思考强度均为 `medium`。
 
 ```sh
@@ -109,8 +116,8 @@ python ai_team.py install --grok-model "<Grok 模型 ID>"
 
 安装完成后，按 Codex 提示加载名称以 `ai_team_` 开头的连接。**注册连接和设置默认协作是两步。** `install` 不会自动改写你的指令文件。让 Codex 根据你的选择合并[通用规则模板](subscription/CODEX_GLOBAL_RULES.md)，保留已有内容。
 
-- 若**只在当前项目使用**，把规则合并到该项目实际生效的指令文件中。
-- 若要在**本机后续项目和聊天中默认协作**，先检查 Codex 用户目录中的 `AGENTS.override.md` 和 `AGENTS.md`，再合并到生效的文件。项目规则仍可能改变行为。[Codex 指令加载顺序](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
+- **推荐先在当前项目启用。** 只合并到项目实际生效的指令文件。连接注册在当前 Codex 配置下，其他项目也可能看到工具。项目级规则只限定默认分工范围。
+- 只有你明确选择在**本机后续项目和聊天中默认协作**时，先检查 Codex 用户目录中的 `AGENTS.override.md` 和 `AGENTS.md`，再合并到生效的文件。项目规则仍可能改变行为。[Codex 指令加载顺序](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
 
 ## 验证是否跑通
 
@@ -119,6 +126,8 @@ python ai_team.py install --grok-model "<Grok 模型 ID>"
 在选定范围内开一个新的本机 Codex 聊天。若配置时已经测过，请直接查看那次结果。以下是真实测试，会使用两个账号的额度。
 
 > 请先检查协作工具和登录状态，再自己计算，并让 Claude 和 Grok 分别独立算出 13、21、8、5 的中位数。每家只发一次，不提供参考答案。分别取回原回答，核对后告诉我三方结果、能验证的模型信息和未完成项。
+
+请核对两份原回答后再合并验收。分开记录派单、取回结果和验收时实际看到的审批卡，没观察到界面就写“未验证审批体验”。
 
 排序后是 5、8、13、21，中位数为 **10.5**。还要看 Codex 能否提供以下记录。
 
@@ -183,7 +192,7 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 | 升级后出现 `unsafe_ledger_permissions` | 先等任务结束，备份并检查[旧账本及目录权限](subscription/README.md#结果与隐私)。保留原账本和辅助文件。 |
 | 持续显示 `provider_busy` | 在 `subscription` 运行 `python ai_team.py reconcile claude` 或 `python ai_team.py reconcile grok` 查看本地占位。按[恢复说明](subscription/README.md#释放卡住的并发位)核对，不要删账本或强行释放。 |
 | Grok 因技能或扩展停下 | 先看 `inspection_reason`。仅在确认配置独占并获得授权后处理相关技能，不改日常共享配置。 |
-| 安装提示已经尝试过 | 先核对已有服务、原安装结果和标记。标记只说明尝试过安装，不要自动删除或反复执行 `install`。 |
+| 安装提示已经尝试过 | 按[恢复流程](subscription/CODEX_SETUP.md#安装失败后如何恢复)核对注册和两处标记。不要自动删除或反复执行 `install`。 |
 
 ## 升级与停用
 

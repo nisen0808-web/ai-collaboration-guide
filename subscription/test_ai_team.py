@@ -456,23 +456,17 @@ class EntryPointTests(unittest.TestCase):
             later_dir.mkdir()
             binaries = install_dir / "bin"
             binaries.mkdir()
-            claude_cli, grok_cli = binaries / "claude-test", binaries / "grok-test"
-            claude_cli.touch()
-            grok_cli.touch()
+            claude_cli, grok_cli = binaries / "claude-test.exe", binaries / "grok-test.exe"
+            claude_cli.touch(mode=0o700)
+            grok_cli.touch(mode=0o700)
             previous = Path.cwd()
             try:
                 os.chdir(install_dir)
-                def fake_executable(name):
-                    if name == "codex":
-                        return str(root / "codex-test")
-                    path = Path(name)
-                    return str(path.resolve()) if path.is_file() else None
-                with patch.object(ai_team, "executable", side_effect=fake_executable), \
-                     patch.object(ai_team.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run, \
+                with patch.object(ai_team.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run, \
                      redirect_stdout(io.StringIO()):
                     self.assertEqual(ai_team.main([
-                        "install", "--grok-model", "grok-synthetic", "--data-dir", "data", "--claude-cli", "bin/claude-test",
-                        "--grok-cli", "bin/grok-test", "--claude-profile", "profiles/claude",
+                        "install", "--grok-model", "grok-synthetic", "--data-dir", "data", "--codex-cli", sys.executable,
+                        "--claude-cli", "bin/claude-test.exe", "--grok-cli", "bin/grok-test.exe", "--claude-profile", "profiles/claude",
                         "--grok-profile", "profiles/grok"]), 0)
                 command = run.call_args.args[0]
                 os.chdir(later_dir)
@@ -491,26 +485,112 @@ class EntryPointTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
-    def test_install_keeps_missing_bare_cli_name_and_pins_missing_path(self):
+    def test_missing_or_unusable_clients_stop_before_codex_or_state_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp = str(Path(tmp).resolve())
-            previous = Path.cwd()
-            stderr = io.StringIO()
-            try:
-                os.chdir(tmp)
-                with patch.object(ai_team, "executable", side_effect=lambda name: str(Path(tmp, "codex")) if name == "codex" else None), \
-                     patch.object(ai_team.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run, \
-                     redirect_stdout(io.StringIO()), redirect_stderr(stderr):
-                    self.assertEqual(ai_team.main([
-                        "install", "--grok-model", "grok-synthetic", "--data-dir", "data", "--claude-cli", "future-claude",
-                        "--grok-cli", "bin/future-grok"]), 0)
-                stored = ai_team.parser().parse_args(run.call_args.args[0][7:])
-                self.assertEqual(stored.claude_cli, "future-claude")
-                self.assertEqual(Path(stored.grok_cli), Path(tmp, "bin", "future-grok"))
-                self.assertIn("Claude client was not found", stderr.getvalue())
-                self.assertIn("Grok client was not found", stderr.getvalue())
-            finally:
-                os.chdir(previous)
+            root = Path(tmp).resolve()
+            home, data = root / "codex-home", root / "data"
+            invalid = root / "private-client.txt"
+            invalid.write_text("unchanged", encoding="ascii")
+            invalid.chmod(0o600)
+            env = {"CODEX_HOME": str(home), "PATH": str(root), "PATHEXT": ".EXE;.TXT"}
+            cases = (
+                ([], False, False),
+                (["--claude-cli", sys.executable], True, False),
+                (["--grok-cli", sys.executable], False, True),
+                (["--claude-cli", str(root / "private-missing.exe"), "--grok-cli", sys.executable], False, True),
+                (["--claude-cli", sys.executable, "--grok-cli", str(root)], True, False),
+                (["--claude-cli", str(invalid), "--grok-cli", str(invalid)], False, False),
+            )
+            for extra, claude, grok in cases:
+                with self.subTest(extra=extra), patch.dict(os.environ, env), \
+                     patch.object(ai_team, "codex_registry_available") as registry, \
+                     patch.object(ai_team.subprocess, "run") as run, \
+                     redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                    options = ["--data-dir", str(data), "--codex-cli", sys.executable, *extra]
+                    self.assertEqual(ai_team.main(["install", "--grok-model", "grok-synthetic", *options]), 1)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertEqual("--claude-cli" in err.getvalue(), not claude)
+                    self.assertEqual("--grok-cli" in err.getvalue(), not grok)
+                    self.assertEqual(ai_team.main(["setup-check", *options]), 0)
+                    self.assertEqual(json.loads(out.getvalue())["clients_found"],
+                                     {"codex": True, "claude": claude, "grok": grok})
+                    self.assertNotIn(tmp, out.getvalue() + err.getvalue())
+                    self.assertNotIn("private-", out.getvalue() + err.getvalue())
+                    registry.assert_not_called()
+                    run.assert_not_called()
+                    self.assertFalse(home.exists())
+                    self.assertFalse(data.exists())
+                    self.assertEqual(invalid.read_text(encoding="ascii"), "unchanged")
+
+    def test_project_namesake_cannot_replace_missing_path_client(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project, tools = root / "project", root / "tools"
+            project.mkdir()
+            tools.mkdir()
+            filename = "claude.cmd" if os.name == "nt" else "claude"
+            decoy = project / filename
+            decoy.touch(mode=0o700)
+            env = {"CODEX_HOME": str(root / "home"), "PATH": str(tools), "PATHEXT": ".EXE;.CMD"}
+            with patch.dict(os.environ, env), patch.object(ai_team, "codex_registry_available") as registry, \
+                 patch.object(ai_team.subprocess, "run") as run, redirect_stderr(io.StringIO()):
+                os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+                previous = Path.cwd()
+                try:
+                    os.chdir(project)
+                    self.assertIsNone(ai_team.executable("claude"))
+                    self.assertEqual(ai_team.main(["install", "--grok-model", "synthetic",
+                        "--data-dir", str(root / "data"), "--codex-cli", sys.executable,
+                        "--grok-cli", sys.executable]), 1)
+                    registry.assert_not_called()
+                    run.assert_not_called()
+                    self.assertFalse((root / "home").exists())
+                    self.assertFalse((root / "data").exists())
+                    trusted = tools / filename
+                    trusted.touch(mode=0o700)
+                    if os.name == "nt":
+                        (tools / "claude").touch()  # Extensionless npm shim next to the .cmd
+                    self.assertTrue(os.path.samefile(ai_team.executable("claude"), trusted))
+                    self.assertTrue(os.path.samefile(ai_team.executable("./" + filename), decoy))
+                finally:
+                    os.chdir(previous)
+
+    def test_install_after_fixing_path_pins_both_launchers_only_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home, data = root / "codex-home", root / "data"
+            args = ["install", "--grok-model", "grok-synthetic", "--data-dir", str(data),
+                    "--codex-cli", sys.executable]
+            env = {"CODEX_HOME": str(home), "PATH": str(root), "PATHEXT": ".EXE"}
+            with patch.dict(os.environ, env), \
+                 patch.object(ai_team, "codex_registry_available", return_value=True) as registry, \
+                 patch.object(ai_team.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as add, \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(ai_team.main(args), 1)
+                registry.assert_not_called()
+                add.assert_not_called()
+                launchers = {}
+                for name in ("claude", "grok"):
+                    if os.name == "nt":
+                        launcher = root / (name + ".exe")
+                        launcher.touch()
+                    else:
+                        target = root / (name + "-versioned")
+                        target.touch(mode=0o700)
+                        launcher = root / name
+                        launcher.symlink_to(target)
+                    launchers[name] = launcher
+                self.assertEqual(ai_team.main(args), 0)
+                self.assertEqual(ai_team.main(args), 1)
+                registry.assert_called_once()
+                add.assert_called_once()
+                command = add.call_args.args[0]
+                self.assertEqual(command[1:3], ["mcp", "add"])
+                stored = ai_team.parser().parse_args(command[7:])
+                self.assertEqual(Path(stored.claude_cli), launchers["claude"])
+                self.assertEqual(Path(stored.grok_cli), launchers["grok"])
+                self.assertTrue((home / ".ai-collaboration-guide-install-attempt").is_file())
+                self.assertEqual((data / "codex-install-attempt.txt").read_text().strip(), command[3])
 
     def test_failed_install_retains_marker_and_does_not_claim_success(self):
         with tempfile.TemporaryDirectory() as tmp:

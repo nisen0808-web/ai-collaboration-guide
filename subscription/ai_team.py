@@ -68,12 +68,31 @@ def _cli_path(path: str | Path) -> str:
 
 
 def executable(name: str) -> str | None:
-    """Resolve a named CLI or an explicitly supplied executable path."""
-    found = shutil.which(name)
-    if found:
-        return _cli_path(found)
-    path = Path(name).expanduser()
-    return _cli_path(path) if path.is_file() else None
+    """Locate a launcher without running it or resolving its final symlink."""
+    name = os.path.expanduser(name)
+    if os.name != "nt":
+        found = shutil.which(name)
+        return _cli_path(found) if found else None
+
+    # On Windows shutil.which may implicitly prefer the working directory
+    # over PATH. Never pin a project-local namesake for a bare command.
+    if os.path.dirname(name):
+        candidates = [name]
+    else:
+        directories = (entry.strip('"') for entry in os.get_exec_path())
+        candidates = [os.path.join(d, name) for d in directories if os.path.isabs(d)]
+    allowed = (".exe", ".com", ".cmd", ".bat")
+    if os.path.splitext(name)[1].lower() in allowed:
+        extensions = [""]
+    else:
+        pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+        extensions = [ext for ext in pathext.split(os.pathsep) if ext.lower() in allowed]
+    for candidate in candidates:
+        for ext in extensions:
+            path = candidate + ext
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return _cli_path(path)
+    return None
 
 
 _MIN_PYTHON = (3, 11)
@@ -118,20 +137,6 @@ def installation_python(selected: str | None) -> str | None:
         return launcher
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
         return None
-
-
-def installation_executable(name: str) -> tuple[str, bool]:
-    """Pin a found client or explicit path; keep an absent bare CLI name."""
-    found = executable(name)
-    if found:
-        return found, True
-    path = Path(name).expanduser()
-    # An explicitly supplied path must retain its original meaning when the
-    # server is started later in another directory, even if not installed yet.
-    if path.is_absolute() or len(path.parts) > 1 or name.startswith((".", "~")):
-        return _cli_path(path), False
-    # A missing bare executable may become available on PATH later.
-    return name, False
 
 
 def codex_registry_available(cli: str, env: dict[str, str]) -> bool:
@@ -339,7 +344,7 @@ def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     modes = result.add_subparsers(dest="mode", required=True)
     modes.add_parser("serve", parents=[common], allow_abbrev=False, help="Start the local MCP server")
-    install = modes.add_parser("install", parents=[common], allow_abbrev=False, help="Add this service to Codex without changing existing entries")
+    install = modes.add_parser("install", parents=[common], allow_abbrev=False, help="Register this service in Codex. Requires existing Claude and Grok launchers")
     install.add_argument("--python-cli", help=f"{_PYTHON_REQUIREMENT} launcher path or command for this installation; defaults to the running interpreter")
     models = modes.add_parser("models", parents=[common],
                               help="Ask the official Grok client which models this tool's profile can select")
@@ -411,6 +416,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Nothing was installed or recorded. Could not validate a runnable {_PYTHON_REQUIREMENT} interpreter; "
                       "check --python-cli or the running interpreter.", file=sys.stderr)
                 return 1
+            claude_cli = executable(args.claude_cli)
+            grok_cli = executable(args.grok_cli)
+            if claude_cli is None or grok_cli is None:
+                missing = [option for option, cli in (("--claude-cli", claude_cli),
+                                                      ("--grok-cli", grok_cli)) if cli is None]
+                print("This attempt did not register a service or write markers. Client not found or not executable. "
+                      "Check " + ", ".join(missing) + " or install the missing client on PATH.", file=sys.stderr)
+                return 1
             codex_cli = executable(args.codex_cli)
             if codex_cli is None:
                 print("Codex was not found. Install it or specify its path.", file=sys.stderr)
@@ -452,8 +465,6 @@ def main(argv: list[str] | None = None) -> int:
                 print("Could not safely verify existing Codex services. This attempt did not call "
                       "Codex add or create an installation marker; check Codex before trying again.", file=sys.stderr)
                 return 1
-            claude_cli, claude_found = installation_executable(args.claude_cli)
-            grok_cli, grok_found = installation_executable(args.grok_cli)
             claude_profile = str(Path(args.claude_profile).expanduser().resolve()) if args.claude_profile else None
             grok_profile = str(Path(args.grok_profile).expanduser().resolve()) if args.grok_profile else None
             data.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -502,10 +513,6 @@ def main(argv: list[str] | None = None) -> int:
                       "removing the local installation marker or retrying.", file=sys.stderr)
                 return 1
             print(f"Added MCP server {name}. Restart the Codex connection to load it.")
-            for label, found in (("Claude", claude_found), ("Grok", grok_found)):
-                if not found:
-                    print(f"{label} client was not found during installation; "
-                          "its availability must be checked when the server starts.", file=sys.stderr)
             return 0
         if args.mode == "reconcile":
             try:

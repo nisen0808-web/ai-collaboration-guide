@@ -31,7 +31,7 @@ class InterpreterInstallTests(unittest.TestCase):
         self.addCleanup(registry.stop)
         clients = patch.object(
             ai_team, "executable",
-            side_effect=lambda name: str(self.root / "codex-test") if name == "codex" else None,
+            side_effect=lambda name: str(self.root / (name + "-test")),
         )
         self.clients = clients.start()
         self.addCleanup(clients.stop)

@@ -216,6 +216,8 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                       "serverInfo": {"name": "local-collaboration", "version": "0.3.3"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
+                          "Before dispatch, check what each recipient may receive. Higher risk does not expand "
+                          "permission. Keep unclear material local. "
                           "Check the tier against actual risk and dependencies. Direct means no dispatch. "
                           "For specialist work probe only its provider. For complex work use team (Claude and Grok). "
                           "Pass the scope to collab_status and the unchanged assignment to submissions. "

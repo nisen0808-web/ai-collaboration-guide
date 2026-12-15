@@ -69,6 +69,7 @@ class MCPTests(unittest.TestCase):
             init = handle(core, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
             self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
             self.assertIn("Claude and Grok", init["result"]["instructions"])
+            self.assertIn("check what each recipient may receive", init["result"]["instructions"])
             call = handle(core, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
                 "name": "collab_submit", "arguments": {"provider": "claude", "task": "hello", "request_key": "k"}}})
             self.assertEqual(call["result"]["structuredContent"]["status"], "not_submitted")

@@ -53,7 +53,6 @@ class SetupIssueTests(unittest.TestCase):
             target.touch(mode=0o700)
             launcher.symlink_to(target)
             self.assertEqual(ai_team.executable(str(launcher)), str(launcher))
-            self.assertEqual(ai_team.installation_executable(str(launcher)), (str(launcher), True))
 
     @unittest.skipUnless(os.name == "nt", "Windows short paths")
     def test_windows_short_cli_path_expands_to_long(self):
