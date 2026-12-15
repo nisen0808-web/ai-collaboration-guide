@@ -3,7 +3,7 @@
 [![客户端离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml)
 [![API 示例离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml)
 
-把仓库链接和下面的[配置说明](#直接交给你的-codex)发给你电脑上的 Codex。配置完成后，你只需说明想拿到什么结果。**0.3.1 支持按任务选组长、自动分工。** 小事直接答，需要一项专长就找一家，复杂项目再让三家配合。
+把仓库链接和下面的[配置说明](#直接交给你的-codex)发给你电脑上的 Codex。配置完成后，你只需说明想拿到什么结果。**0.3.2 支持按任务选组长、自动分工。** 小事直接答，需要一项专长就找一家，复杂项目再让三家配合。
 
 例如，“翻译安装说明”可以由 Claude 领队，“开发一个翻译软件”由 Codex 领队，“比对多个公开来源”由 Grok 领队。组长提出方案、分工和验收标准。Codex 始终负责在本机操作、实际派单、核对结果和最终交付。
 
@@ -151,7 +151,9 @@ python ai_team.py install --grok-model "<Grok 模型 ID>"
 
 ### 新版如何减少重复操作
 
-**0.3.1 修正了任务分工和结果交接。** “修复并发错误”会分到编程协作，两家独立计算会并行进行。收到损坏的正文或不匹配的任务编号时，系统不会签发交接回执。多次查询同一任务时，晚到的旧进度不会撤销新回执。遇到查询冲突，请用原请求键重新取结果，别重复派单。
+**0.3.2 改进了分工和任务找回。** 比如“修复无法再搜索的工具”由 Codex 牵头处理代码。“只整理现有资料，不要搜索”会建议只请 Claude 整理。分工预览不发送任务，派单前仍需核对你的实际要求。
+
+任务返回时，中枢会核对它属于哪一笔请求。同一家客户端的作业编号如果对应了两笔任务，或返回的编号与原记录冲突，中枢不会把回答交给下一家。遇到这种情况，保留原请求键，先用 `collab_check` 查看记录，再用 `collab_result` 核对原任务。不要另建请求重复发送。
 
 本仓库的 MCP 服务从 0.2.0 版起，能用一次调用给两家分别派单，也能用一次调用记录两家的验收决定并结项。**审批次数由客户端决定**，无法保证点一次“始终允许”就覆盖所有工具或新聊天。
 
@@ -183,7 +185,7 @@ python ai_team.py install --grok-model "<Grok 模型 ID>"
 
 ## 升级与停用
 
-- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.3.1`，工具列表应包含 `collab_plan`。从 0.2.x 升级时，在你原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，避免旧规则仍要求每次都派给两家。旧请求继续按原标识查询，不必重新注册或重发。
+- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.3.2`，工具列表应包含 `collab_plan`。从 0.2.x 升级时，在你原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，避免旧规则仍要求每次都派给两家。旧请求继续按原标识查询，不必重新注册或重发。
 - **升级前**，先在独立目录检查新版。等在途任务安全结束，备份现有配置，核对服务指向的代码、模型参数、数据目录与规则，再更新原连接并重载。保留原账本，避免两套服务同时派单。
 - **停用前**，等在途任务结束。只移除自己选择添加的协作规则，再在 Codex 中停用对应的 MCP 连接。保留其他服务和指令。注册仍指向源码目录时不要直接删除目录。[Codex MCP 管理](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 

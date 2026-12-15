@@ -22,12 +22,12 @@ import uuid
 
 if __package__:
     from .claude_adapter import (ClaudeAdapter, PRELAUNCH_ERRORS, child_environment, _absolute,
-                                 _stored_answer, _stored_model_quality, _stored_session_quality, _valid_task)
+                                 _stored_answer, _stored_model_quality, _stored_session_quality, _unambiguous_json, _valid_task)
 else:
     # Detached execution uses this file as a script; Python then adds its
     # containing directory rather than the package parent to sys.path.
     from claude_adapter import (ClaudeAdapter, PRELAUNCH_ERRORS, child_environment, _absolute,
-                                _stored_answer, _stored_model_quality, _stored_session_quality, _valid_task)
+                                _stored_answer, _stored_model_quality, _stored_session_quality, _unambiguous_json, _valid_task)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 if __package__ and "." in __package__:
@@ -41,9 +41,21 @@ _MAX_INPUT_BYTES = 900_000
 _ACTIVE = ("reserved", "queued", "running", "submission_uncertain")
 _EXIT_UNCONFIRMED = ("process_exit_unconfirmed", "process_still_running",
                      "worker_identity_unconfirmed", "operator_released")
-_BLOCKING_WHERE = ("(status IN (?,?,?,?) OR "
+_TERMINAL = ("succeeded", "incomplete", "failed", "operator_released", "finished_uncertain")
+_BLOCKING_WHERE = ("(status IS NULL OR status NOT IN (?,?,?,?,?) OR "
                    "(status='finished_uncertain' AND error IN (?,?,?,?)))")
-_BLOCKING_PARAMS = _ACTIVE + _EXIT_UNCONFIRMED
+_BLOCKING_PARAMS = _TERMINAL + _EXIT_UNCONFIRMED
+
+
+def _fingerprint(task, model, effort, session_evidence=False):
+    fields = [task, model, effort]
+    if session_evidence:
+        fields.append("client_session_evidence_v1")
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=True).encode("ascii")).hexdigest()
+
+
+def _recent(heartbeat, now):
+    return type(heartbeat) in (int, float) and 0 <= now - heartbeat <= 10
 
 
 def _confirmed_exit(result):
@@ -95,11 +107,16 @@ def _process_identity(pid: int) -> str | None:
 
 
 def _worker_identity_state(pid, identity) -> str:
-    if type(pid) is not int or pid <= 0 or not isinstance(identity, str):
+    if type(pid) is not int or not 0 < pid <= 0x7fffffff or not isinstance(identity, str):
         return "unknown"
-    identity_pattern = (rf"{pid}:\d+:\d+" if os.name == "nt" else
-                        rf"{pid}:\d+" if sys.platform.startswith("linux") else None)
-    if identity_pattern is None or not re.fullmatch(identity_pattern, identity):
+    # Only a canonical creation-time identity can establish PID reuse.
+    # A malformed value otherwise looks like a different (exited) process.
+    parts = identity.split(":")
+    count = 2 if os.name == "nt" else 1 if sys.platform.startswith("linux") else 0
+    bits = 32 if os.name == "nt" else 64
+    if (not count or len(parts) != count + 1 or parts[0] != str(pid)
+            or any(not re.fullmatch(r"0|[1-9][0-9]{0,19}", field) or int(field) >= 1 << bits
+                   for field in parts[1:])):
         return "unknown"
     try:
         current = _process_identity(pid)
@@ -223,6 +240,8 @@ def operator_release(state_dir, job_id: str) -> str:
         row = con.execute("SELECT status,error,heartbeat FROM jobs WHERE id=?", (job_id,)).fetchone()
         if row is None:
             return "unknown_job"
+        if row["status"] not in _ACTIVE + _TERMINAL:
+            return "unsafe_state"
         if row["status"] not in _ACTIVE and not (row["status"] == "finished_uncertain" and row["error"] in _EXIT_UNCONFIRMED):
             return "not_blocking"
         try:
@@ -231,6 +250,9 @@ def operator_release(state_dir, job_id: str) -> str:
             return "identity_unconfirmed"  # Legacy ledger, no worker fence.
         if worker is None:
             return "identity_unconfirmed"
+        if row["status"] in ("reserved", "queued"):
+            # A claim moves the row to running in the same transaction.
+            return "unsafe_state"
         observed = _worker_identity_state(worker["pid"], worker["identity"])
         if observed == "running":
             return "worker_running"
@@ -293,8 +315,7 @@ class DurableClaudeAdapter:
         # A recent heartbeat is a local observation, not proof that a worker
         # or its provider child is alive. Uncertain rows continue to own slots.
         now = time.time()
-        observed = sum(row[0] in ("queued", "running") and row[1] is not None
-                       and 0 <= now - row[1] <= 10 for row in rows)
+        observed = sum(row[0] in ("queued", "running") and _recent(row[1], now) for row in rows)
         n = len(rows)
         return {"provider": "claude", "configured": self.enabled, "ready": None,
                 "verification": "not_verified", "local_active": n,
@@ -320,9 +341,8 @@ class DurableClaudeAdapter:
             return {"status": "not_submitted", "reason": "invalid_task"}
         if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
             return {"status": "not_submitted", "reason": "invalid_task_id"}
-        original_input = [task, self.model, self.effort]
-        legacy_fingerprint = hashlib.sha256(json.dumps(original_input, ensure_ascii=True).encode("ascii")).hexdigest()
-        evidence_fingerprint = hashlib.sha256(json.dumps(original_input + ["client_session_evidence_v1"], ensure_ascii=True).encode("ascii")).hexdigest()
+        legacy_fingerprint = _fingerprint(task, self.model, self.effort)
+        evidence_fingerprint = _fingerprint(task, self.model, self.effort, True)
         fingerprint = evidence_fingerprint if self.session_evidence else legacy_fingerprint
         session_id = None
         with _connect(self.db) as con:
@@ -334,10 +354,10 @@ class DurableClaudeAdapter:
                 prior = old["status"]
                 if prior in ("queued", "running"):
                     heartbeat = old["heartbeat"]
-                    if heartbeat is None or not 0 <= time.time() - heartbeat <= 10:
+                    if not _recent(heartbeat, time.time()):
                         prior = "submission_uncertain"
                     return {"status": prior, "job_id": task_id, "replayed": True}
-                if prior in ("reserved", "submission_uncertain", "finished_uncertain", "operator_released"):
+                if prior not in ("succeeded", "incomplete", "failed"):
                     return {"status": "submission_uncertain", "job_id": task_id, "replayed": True}
                 # This invocation did not start new work. Return the handle
                 # of the original terminal record so callers can poll it; do
@@ -359,13 +379,14 @@ class DurableClaudeAdapter:
             if session_id:
                 con.execute("INSERT INTO session_evidence_intents VALUES (?,?,NULL)", (task_id, session_id))
 
-        payload = json.dumps({"task": task, "cli_path": self.cli_path, "profile_dir": self.profile_dir,
+        payload = json.dumps({"job_id": task_id, "task": task, "cli_path": self.cli_path, "profile_dir": self.profile_dir,
                               "work_dir": self.work_dir, "model": self.model, "effort": self.effort,
                               "timeout_seconds": self.timeout, "session_evidence": self.session_evidence,
                               "session_id": session_id}, ensure_ascii=True).encode("ascii")
         if len(payload) > _MAX_INPUT_BYTES:
             # No worker or provider has been started yet.
-            self._set(task_id, "failed", "input_too_large")
+            if not self._set_if_reserved(task_id, "failed", "input_too_large"):
+                return {"status": "submission_uncertain", "job_id": task_id}
             return {"status": "not_submitted", "reason": "invalid_task"}
         try:
             kwargs = {"stdin": subprocess.PIPE, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
@@ -379,7 +400,8 @@ class DurableClaudeAdapter:
         except Exception:
             # No process launch was attempted, so this reservation can safely
             # stop occupying a slot. Keep the task record to prevent replays.
-            self._set_if_reserved(task_id, "failed", "worker_setup_failed")
+            if not self._set_if_reserved(task_id, "failed", "worker_setup_failed"):
+                return {"status": "submission_uncertain", "job_id": task_id}
             return {"status": "not_submitted", "reason": "worker_unavailable"}
         try:
             process = subprocess.Popen([sys.executable, "-B", _WORKER_SCRIPT, "--worker", str(self.state_dir), task_id], **kwargs)
@@ -413,29 +435,30 @@ class DurableClaudeAdapter:
         self._set_if_reserved(task_id, "queued", None)
         return {"status": "queued", "job_id": task_id}
 
-    def _set(self, job_id, status, error=None, output_file=None):
-        with _connect(self.db) as con:
-            con.execute("UPDATE jobs SET status=?,error=?,heartbeat=?,output_file=? WHERE id=?",
-                        (status, error, time.time(), output_file, job_id))
-
     def _set_if_reserved(self, job_id, status, error):
         with _connect(self.db) as con:
-            con.execute("UPDATE jobs SET status=?,error=?,heartbeat=? WHERE id=? AND status='reserved'",
-                        (status, error, time.time(), job_id))
+            changed = con.execute("UPDATE jobs SET status=?,error=?,heartbeat=? WHERE id=? AND status='reserved' "
+                                  "AND error IS NULL AND heartbeat IS NULL AND output_file IS NULL "
+                                  "AND NOT EXISTS (SELECT 1 FROM worker_claims WHERE job_id=jobs.id)",
+                                  (status, error, time.time(), job_id)).rowcount
+        return changed == 1
 
     def poll(self, job_id: str) -> dict:
         if not isinstance(job_id, str) or not _TASK_ID.fullmatch(job_id):
             return {"status": "submission_uncertain", "error": "unknown_job"}
-        with _connect(self.db) as con:
-            row = con.execute("SELECT status,error,heartbeat,output_file FROM jobs WHERE id=?", (job_id,)).fetchone()
-            evidence_row = con.execute("SELECT quality_json FROM session_evidence_intents WHERE job_id=?", (job_id,)).fetchone()
+        try:
+            with _connect(self.db) as con:
+                row = con.execute("SELECT status,error,heartbeat,output_file FROM jobs WHERE id=?", (job_id,)).fetchone()
+                evidence_row = con.execute("SELECT quality_json FROM session_evidence_intents WHERE job_id=?", (job_id,)).fetchone()
+        except (OSError, sqlite3.Error):
+            return {"status": "submission_uncertain", "error": "job_state_unavailable"}
         if row is None:
             return {"status": "submission_uncertain", "error": "unknown_job"}
         session_quality = None
         if evidence_row is not None:
             try:
                 session_quality = _stored_session_quality(json.loads(evidence_row[0])) if evidence_row[0] else _stored_session_quality(None)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 session_quality = _stored_session_quality(None)
         status, error, heartbeat, output_file = row
         if status == "operator_released":
@@ -465,18 +488,22 @@ class DurableClaudeAdapter:
             try:
                 if path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & 0x400:
                     raise ValueError("unsafe result path")
-                result = json.loads(path.read_text(encoding="utf-8"))
+                result = _unambiguous_json(path.read_text(encoding="utf-8"))
+                if (not isinstance(result, dict) or result.get("job_id", job_id) != job_id
+                        or result.get("status", status) != status):
+                    raise ValueError("mismatched result")
                 safe = _stored_answer(status, result, session_quality)
                 local_exit = _stored_local_exit(result, error)
                 if local_exit is not None:
                     safe["local_exit_confirmed"] = local_exit
                 return safe
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 result = {"status": "submission_uncertain", "error": "result_unavailable"}
                 if session_quality is not None:
                     result["quality_verification"] = {**_stored_model_quality(None), **session_quality}
                 return result
-        if status == "reserved" or (status in ("queued", "running") and (not heartbeat or time.time() - heartbeat > 10)):
+        if (status not in ("queued", "running", "submission_uncertain", "failed")
+                or (status in ("queued", "running") and not _recent(heartbeat, time.time()))):
             result = {"status": "submission_uncertain", "error": "job_state_unavailable"}
             if session_quality is not None:
                 result["quality_verification"] = {**_stored_model_quality(None), **session_quality}
@@ -490,23 +517,28 @@ class DurableClaudeAdapter:
 
 
 def _run_worker(state_dir: str, job_id: str) -> None:
-    if not _TASK_ID.fullmatch(job_id):
+    if not isinstance(job_id, str) or not _TASK_ID.fullmatch(job_id):
         return
     state = Path(_absolute(state_dir))
     db = state / "jobs.sqlite3"
+    owner = None
+    owned = ("id=? AND fingerprint=? AND output_file IS NULL "
+             "AND (status='running' OR (status='submission_uncertain' AND error='provider_slow')) "
+             "AND EXISTS (SELECT 1 FROM worker_claims WHERE job_id=jobs.id AND pid=? AND identity IS ?)")
+
     def update(status, error=None, output_file=None):
+        if owner is None:
+            return False
         with _connect(db) as con:
-            changed = con.execute("UPDATE jobs SET status=?,error=?,heartbeat=?,output_file=? WHERE id=? "
-                                  "AND status IN ('reserved','queued','running','submission_uncertain')",
-                                  (status, error, time.time(), output_file, job_id)).rowcount
+            changed = con.execute("UPDATE jobs SET status=?,error=?,heartbeat=?,output_file=? WHERE " + owned,
+                                  (status, error, time.time(), output_file, *owner)).rowcount
         return changed == 1
 
     def commit_result(output_file, evidence_pending):
         with _connect(db) as con:
             con.execute("BEGIN IMMEDIATE")
             changed = con.execute("UPDATE jobs SET status='succeeded',error=NULL,heartbeat=?,output_file=? "
-                                  "WHERE id=? AND status IN ('reserved','queued','running','submission_uncertain')",
-                                  (time.time(), output_file, job_id)).rowcount
+                                  "WHERE " + owned, (time.time(), output_file, *owner)).rowcount
             if changed != 1:
                 return False
             if evidence_pending:
@@ -531,25 +563,35 @@ def _run_worker(state_dir: str, job_id: str) -> None:
             # this additive table here preserves that original request.
             con.execute("CREATE TABLE IF NOT EXISTS worker_claims (job_id TEXT PRIMARY KEY, "
                         "pid INTEGER NOT NULL, identity TEXT)")
-            row = con.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
-            if row is None or row["status"] not in _ACTIVE:
+            # Never infer an unstarted job from a missing claim alone. Legacy
+            # running and uncertain rows may already have reached the client.
+            row = con.execute("SELECT status,fingerprint,heartbeat FROM jobs WHERE id=? "
+                              "AND status IN ('reserved','queued') AND error IS NULL AND output_file IS NULL "
+                              "AND NOT EXISTS (SELECT 1 FROM worker_claims WHERE job_id=jobs.id)", (job_id,)).fetchone()
+            if (row is None or (row["status"] == "reserved" and row["heartbeat"] is not None)
+                    or (row["status"] == "queued" and not (type(row["heartbeat"]) in (int, float)
+                                                           and 0 < row["heartbeat"] <= time.time()))):
                 return
             try:
-                con.execute("INSERT INTO worker_claims VALUES (?,?,?)", (job_id, pid, identity))
+                if con.execute("INSERT INTO worker_claims VALUES (?,?,?)", (job_id, pid, identity)).rowcount != 1:
+                    raise ValueError("worker claim unavailable")
             except sqlite3.IntegrityError:
                 return
             changed = con.execute("UPDATE jobs SET status='running',heartbeat=? WHERE id=? AND status=?",
                                   (time.time(), job_id, row["status"])).rowcount
             if changed != 1:
                 raise ValueError("worker claim not committed")
+        owner = (job_id, row["fingerprint"], pid, identity)
         raw = sys.stdin.buffer.read(_MAX_INPUT_BYTES + 1)
         if len(raw) > _MAX_INPUT_BYTES:
             raise ValueError("input too large")
-        message = json.loads(raw.decode("utf-8"))
+        message = _unambiguous_json(raw.decode("utf-8"))
         task = message["task"]
         session_evidence = message.get("session_evidence", False)
-        if type(session_evidence) is not bool:
-            raise ValueError("invalid session mode")
+        if (not _valid_task(task) or type(session_evidence) is not bool
+                or message.get("job_id", job_id) != job_id or message.get("provider", "claude") != "claude"
+                or row["fingerprint"] != _fingerprint(task, message["model"], message["effort"], session_evidence)):
+            raise ValueError("invalid worker request")
         if session_evidence:
             with _connect(db) as con:
                 intent = con.execute("SELECT session_id FROM session_evidence_intents WHERE job_id=?", (job_id,)).fetchone()
@@ -559,8 +601,17 @@ def _run_worker(state_dir: str, job_id: str) -> None:
                                 message["model"], message["effort"], enabled=True,
                                 timeout_seconds=message["timeout_seconds"], max_concurrency=1,
                                 session_evidence=session_evidence)
+        # Reading the pipe can block. Recheck ownership immediately before
+        # dispatch so a damaged or replaced claim cannot launch the client.
+        with _connect(db) as con:
+            if not con.execute("SELECT 1 FROM jobs WHERE status='running' AND " + owned, owner).fetchone():
+                return
         receipt = (adapter.submit(task, job_id, _session_id=message["session_id"]) if session_evidence
                    else adapter.submit(task, job_id))
+        if (receipt.get("job_id", job_id) != job_id
+                or (receipt.get("status") == "queued" and "job_id" not in receipt)):
+            update("submission_uncertain", "invalid_provider_response")
+            return
         if receipt.get("status") != "queued":
             # An uncertain receipt may represent a real submission: preserve
             # its slot and ID rather than falsely marking it as failed.
@@ -572,6 +623,10 @@ def _run_worker(state_dir: str, job_id: str) -> None:
         while True:
             result = adapter.poll(job_id)
             status = result.get("status")
+            if (result.get("job_id", job_id) != job_id or
+                    status not in ("queued", "running", "submission_uncertain", "succeeded", "incomplete", "failed")):
+                update("submission_uncertain", "invalid_provider_response")
+                return
             if session_evidence and status not in ("queued", "running", "succeeded"):
                 safe_session = _stored_session_quality(None)
                 with _connect(db) as con:
@@ -582,11 +637,12 @@ def _run_worker(state_dir: str, job_id: str) -> None:
                 # A new terminal result must have positive, non-conflicting
                 # local process-exit evidence before it can free the slot.
                 # Older persisted successes remain readable without inferring it.
-                if not _confirmed_exit(result) or (session_evidence and result.get("session_bound") is not True):
+                if (not _confirmed_exit(result) or not isinstance(result.get("output"), str)
+                        or (session_evidence and result.get("session_bound") is not True)):
                     update("submission_uncertain", "invalid_provider_response")
                     return
                 try:
-                    saved = {"output": result["output"]}
+                    saved = {"job_id": job_id, "status": status, "output": result["output"]}
                     if status == "succeeded":
                         saved["quality_verification"] = _stored_model_quality(
                             result.get("quality_verification"), message["model"])
@@ -656,7 +712,8 @@ def _run_worker(state_dir: str, job_id: str) -> None:
                                   else "submission_uncertain")
                 update(durable_status, result.get("error"))
                 return
-            update("submission_uncertain" if status == "submission_uncertain" else "running", result.get("error"))
+            if not update("submission_uncertain" if status == "submission_uncertain" else "running", result.get("error")):
+                return
             time.sleep(1)
     except Exception:
         # If anything fails after a worker has started, the provider may have

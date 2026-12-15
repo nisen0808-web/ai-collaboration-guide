@@ -32,7 +32,7 @@ class LedgerTests(unittest.TestCase):
         calls = []
         def adapter(**kwargs):
             calls.append(kwargs)
-            return {"status": "queued", "job_id": "synthetic-job"}
+            return {"status": "queued", "job_id": kwargs["task_id"]}
         coordinator = Coordinator(self.db, {"claude": adapter, "grok": adapter})
         valid = ("a" * 100_000, "中" * 33_333 + "a", "😀" * 25_000)
         too_large = ("中" * 33_334, "😀" * 25_000 + "a")
@@ -446,7 +446,7 @@ Coordinator(sys.argv[1], {"grok": blocked}).submit("grok", "task", "key")
                     "client_model_matches_requested": True, "client_effort_matches_requested": True,
                     "session_cleanup": "deletion_requested"}
         adapter = Mock()
-        adapter.submit.return_value = {"status": "queued", "job_id": "synthetic"}
+        adapter.submit.side_effect = lambda **kw: {"status": "queued", "job_id": kw["task_id"]}
         core = Coordinator(self.db, {"claude": adapter})
         for index, change in enumerate(({"status": "failed"}, {"truncated": True},
                                         {"error": "worker_identity_unconfirmed"}, {"output": "   "},
@@ -576,7 +576,7 @@ Coordinator(sys.argv[1], {"grok": blocked}).submit("grok", "task", "key")
     def grok_result_with_quality(self, quality, key, *, status="succeeded", truncated=False):
         class Adapter:
             def submit(self, **kwargs):
-                return {"status": "queued", "job_id": "job"}
+                return {"status": "queued", "job_id": kwargs["task_id"]}
 
             def poll(self, job_id):
                 return {"status": status, "output": "synthetic", "truncated": truncated,
@@ -996,6 +996,46 @@ Coordinator(sys.argv[1], {"grok": blocked}).submit("grok", "task", "key")
         self.assertEqual(adapter.submits, 1)
         self.assertEqual(restarted.get("key")["job_id"], "original-worker")
 
+    def test_mismatched_submission_receipts_never_claim_a_job_or_refusal(self):
+        adapter = Mock()
+        adapter.find_job.return_value = None
+        core = Coordinator(self.db, {"grok": adapter})
+        for index, extra in enumerate(({"provider": "claude"}, {"task_id": "wrong"},
+                                       {"request_key": "wrong"}, {"receipt_for": "wrong"},
+                                       {"task_id": None}, {"job_id": "  "}, {"job_id": "\ud800"},
+                                       {"provider": "claude", "status": "not_submitted", "job_id": None})):
+            key = f"bad-{index}"
+            adapter.submit.return_value = {"status": "queued", "job_id": f"unrelated-{index}", **extra}
+            with self.subTest(index=index):
+                receipt = core.submit("grok", "body", key)
+                self.assertEqual(receipt["status"], "submission_uncertain")
+                self.assertIsNone(receipt["job_id"])
+                self.assertEqual(core.result("grok", key)["status"], "submission_uncertain")
+                self.assertTrue(core.submit("grok", "body", key)["replayed"])
+                self.assertEqual(adapter.submit.call_count, index + 1)
+        adapter.poll.assert_not_called()
+
+    def test_same_provider_job_cannot_be_rebound_on_dispatch_or_recovery(self):
+        adapter = Mock()
+        adapter.submit.return_value = {"status": "queued", "job_id": "one"}
+        adapter.find_job.return_value = "one"
+        adapter.poll.return_value = {"status": "succeeded", "output": "answer"}
+        core = Coordinator(self.db, {"grok": adapter, "claude": adapter})
+        self.assertEqual(core.submit("grok", "a", "first")["status"], "queued")
+        self.assertEqual(core.submit("claude", "b", "other")["status"], "queued")
+        for key, response in (("conflict", adapter.submit.return_value),
+                              ("lost", {"status": "submission_uncertain"})):
+            adapter.submit.return_value = response
+            receipt = core.submit("grok", "c", key)
+            self.assertEqual(receipt["status"], "submission_uncertain")
+            self.assertIsNone(receipt["job_id"])
+            restarted = Coordinator(self.db, {"grok": adapter})
+            self.assertIsNone(restarted.result("grok", key)["job_id"])
+            self.assertTrue(restarted.submit("grok", "c", key)["replayed"])
+        adapter.poll.assert_not_called()
+        self.assertEqual(adapter.submit.call_count, 4)
+        self.assertEqual(core.result("grok", "first")["output"], "answer")
+
     def test_missing_invalid_or_failed_lookup_remains_uncertain_and_never_retries(self):
         class Adapter:
             def __init__(self): self.submits = 0; self.value = None
@@ -1009,7 +1049,7 @@ Coordinator(sys.argv[1], {"grok": blocked}).submit("grok", "task", "key")
         adapter = Adapter()
         c = Coordinator(self.db, {"grok": adapter})
         c.submit("grok", "task", "key")
-        for value in (None, "", "x" * 257, 42, "raise"):
+        for value in (None, "", "   ", "\ud800", "x" * 257, 42, "raise"):
             with self.subTest(value=value):
                 adapter.value = value
                 response = c.result("grok", "key")

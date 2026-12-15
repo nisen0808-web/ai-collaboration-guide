@@ -30,9 +30,11 @@ else:
 
 if __package__:
     from .grok_adapter import GrokAdapter, _MAX_TASK_BYTES, _NETWORK_ENV_NAMES
+    from .session_evidence import _unique_json
 else:
     # The detached worker executes this file directly.
     from grok_adapter import GrokAdapter, _MAX_TASK_BYTES, _NETWORK_ENV_NAMES
+    from session_evidence import _unique_json
 
 
 # Legacy ``not_submitted`` rows predate atomic pre-launch proof.  Earlier
@@ -58,6 +60,21 @@ def _valid_id(value: str) -> bool:
         return False
 
 
+def _pending(job_id: str) -> str:
+    """Exact pre-launch body written by reserve(), also used by older workers."""
+    return json.dumps({"status": "submission_uncertain", "job_id": job_id,
+                       "error": "worker_start_unconfirmed"})
+
+
+def _record(text: str) -> dict:
+    if not isinstance(text, str):
+        raise ValueError("invalid ledger body")
+    try:
+        return _unique_json(text.encode("utf-8"))
+    except RecursionError as exc:
+        raise ValueError("invalid ledger body") from exc
+
+
 def _not_reparse(path: Path) -> bool:
     try:
         return not path.is_symlink() and not (getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
@@ -67,7 +84,7 @@ def _not_reparse(path: Path) -> bool:
 
 def _process_identity(pid: int) -> str | None:
     """Return a creation-time identity; no process is stopped or signalled."""
-    if not isinstance(pid, int) or pid <= 0:
+    if type(pid) is not int or not 0 < pid <= 0x7fffffff:
         return None
     if os.name == "nt":
         from ctypes import wintypes
@@ -99,11 +116,16 @@ def _process_identity(pid: int) -> str | None:
 
 def _worker_identity_state(pid, identity) -> str:
     """Distinguish a bound, observed exit from inaccessible/unknown identity."""
-    if type(pid) is not int or pid <= 0 or not isinstance(identity, str):
+    if type(pid) is not int or not 0 < pid <= 0x7fffffff or not isinstance(identity, str):
         return "unknown"
-    identity_pattern = (rf"{pid}:\d+:\d+" if os.name == "nt" else
-                        rf"{pid}:\d+" if sys.platform.startswith("linux") else None)
-    if identity_pattern is None or not re.fullmatch(identity_pattern, identity):
+    # Only a canonical creation-time identity can establish PID reuse.
+    # A malformed value otherwise looks like a different (exited) process.
+    parts = identity.split(":")
+    count = 2 if os.name == "nt" else 1 if sys.platform.startswith("linux") else 0
+    bits = 32 if os.name == "nt" else 64
+    if (not count or len(parts) != count + 1 or parts[0] != str(pid)
+            or any(not re.fullmatch(r"0|[1-9][0-9]{0,19}", field) or int(field) >= 1 << bits
+                   for field in parts[1:])):
         return "unknown"
     try:
         current = _process_identity(pid)
@@ -151,7 +173,8 @@ class _StoredJob:
 
 
 def _confirmed_exit(result: dict) -> bool:
-    return result.get("local_exit_confirmed") is True and result.get("error") not in _EXIT_UNCONFIRMED
+    return (result.get("local_exit_confirmed") is True and result.get("error") not in _EXIT_UNCONFIRMED
+            and result.get("release_basis") is None)
 
 
 def _valid_partial(result: dict) -> bool:
@@ -177,7 +200,8 @@ def _consistent_record(job_id: str, state: str, worker_pid: int | None,
     if state == "not_submitted":
         return False  # Legacy generic terminal is never proof of no launch.
     if state == "dispatching":
-        return status == "submission_uncertain"
+        return (worker_pid is None and worker_identity is None and
+                result == {"status": "submission_uncertain", "job_id": job_id, "error": "worker_start_unconfirmed"})
     if state == "queued":
         # claim() sets queued before the worker writes its first update.
         return status in ("queued", "submission_uncertain")
@@ -195,20 +219,22 @@ def _consistent_record(job_id: str, state: str, worker_pid: int | None,
 
 
 class _Ledger:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, create=True):
         if not root.is_absolute() or not root.is_dir() or not _not_reparse(root):
             raise ValueError("state directory must already exist and not be a link")
         self.root = root
         self.jobs_dir = root / "grok-jobs"
-        self.jobs_dir.mkdir(mode=0o700, exist_ok=True)
+        if create:
+            self.jobs_dir.mkdir(mode=0o700, exist_ok=True)
         if not self.jobs_dir.is_dir() or not _not_reparse(self.jobs_dir):
             raise ValueError("invalid job directory")
         self.db = root / "grok-jobs.sqlite3"
         if self.db.exists() and not _not_reparse(self.db):
             raise ValueError("invalid job database")
-        checked_database(self.db, create=True)
-        with self._connect() as con:
-            con.execute(_SCHEMA)
+        checked_database(self.db, create=create)
+        if create:
+            with self._connect() as con:
+                con.execute(_SCHEMA)
 
     @contextmanager
     def _connect(self):
@@ -235,10 +261,8 @@ class _Ledger:
             if active >= max_concurrency:
                 return "busy", None
             job_id = str(uuid.uuid4())
-            result = json.dumps({"status": "submission_uncertain", "job_id": job_id,
-                                 "error": "worker_start_unconfirmed"})
             con.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, NULL, NULL, ?)",
-                        (job_id, task_key, digest, "dispatching", result))
+                        (job_id, task_key, digest, "dispatching", _pending(job_id)))
             return "reserved", job_id
 
     def write_request(self, job_id: str, request: dict) -> None:
@@ -253,14 +277,27 @@ class _Ledger:
             os.fsync(stream.fileno())
 
     def claim(self, job_id: str) -> bool:
+        if not _valid_id(job_id):
+            return False
         identity = _process_identity(os.getpid())
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
-            changed = con.execute("UPDATE jobs SET worker_pid=?, worker_identity=?, state=? "
-                                  "WHERE job_id=? AND worker_pid IS NULL AND state IN (?, ?)",
-                                  (os.getpid(), identity, "queued", job_id,
-                                   "dispatching", "submission_uncertain")).rowcount
+            # A missing PID alone does not establish that the client never
+            # started. Only a pristine, unclaimed reservation can launch.
+            changed = con.execute("UPDATE jobs SET worker_pid=?, worker_identity=?, state='queued' "
+                                  "WHERE job_id=? AND worker_pid IS NULL AND worker_identity IS NULL "
+                                  "AND state='dispatching' AND result_json=?",
+                                  (os.getpid(), identity, job_id, _pending(job_id))).rowcount
             return changed == 1
+
+    def ready_to_start(self, job_id: str, task: str) -> bool:
+        """Recheck the claim and original task after reading the saved request."""
+        digest = hashlib.sha256(task.encode("utf-8")).hexdigest()
+        with self._connect() as con:
+            return con.execute("SELECT 1 FROM jobs WHERE job_id=? AND task_digest=? AND state='queued' "
+                               "AND worker_pid=? AND worker_identity IS ? AND result_json=?",
+                               (job_id, digest, os.getpid(), _process_identity(os.getpid()),
+                                _pending(job_id))).fetchone() is not None
 
     def store(self, job_id: str, state: dict) -> bool:
         """Commit an update to its bound job; never overwrite a terminal result.
@@ -299,10 +336,11 @@ class _Ledger:
             con.execute("BEGIN IMMEDIATE")
             row = con.execute("SELECT state,worker_pid,worker_identity,result_json FROM jobs WHERE job_id=?",
                               (job_id,)).fetchone()
-            if row is None:
+            if (row is None or row["worker_pid"] != os.getpid()
+                    or row["worker_identity"] != _process_identity(os.getpid())):
                 return False
             try:
-                previous = json.loads(row["result_json"])
+                previous = _record(row["result_json"])
             except (ValueError, TypeError):
                 return False
             if not _consistent_record(job_id, row["state"], row["worker_pid"], row["worker_identity"], previous):
@@ -325,7 +363,6 @@ class _Ledger:
                         return False
             else:
                 transitions = {
-                    "dispatching": {"queued", "running", "submission_uncertain", "finished_uncertain", *_TERMINAL},
                     "queued": {"queued", "running", "submission_uncertain", "finished_uncertain", *_TERMINAL},
                     "running": {"running", "submission_uncertain", "finished_uncertain", *_TERMINAL},
                     "submission_uncertain": {"submission_uncertain", "finished_uncertain", "succeeded", "incomplete"},
@@ -339,22 +376,20 @@ class _Ledger:
         return changed == 1
 
     def mark_start_uncertain_if_unclaimed(self, job_id: str) -> None:
-        state = {"status": "submission_uncertain", "job_id": job_id,
-                 "error": "worker_start_unconfirmed"}
         with self._connect() as con:
             # Never overwrite progress/result if a worker was in fact created
             # and claimed this task while the parent observed a start failure.
-            con.execute("UPDATE jobs SET state=?, result_json=? WHERE job_id=? "
-                        "AND state=? AND worker_pid IS NULL",
-                        (state["status"], json.dumps(state), job_id, "dispatching"))
+            con.execute("UPDATE jobs SET state='submission_uncertain' WHERE job_id=? "
+                        "AND state='dispatching' AND worker_pid IS NULL AND worker_identity IS NULL AND result_json=?",
+                        (job_id, _pending(job_id)))
 
     def finish_known_unstarted(self, job_id: str) -> bool:
         """Persist a caller-observed pre-launch failure without overwriting a claim."""
         state = {"status": "not_submitted", "job_id": job_id, "reason": "state_write_failed"}
         with self._connect() as con:
             changed = con.execute("UPDATE jobs SET state=?, result_json=? WHERE job_id=? "
-                                  "AND state=? AND worker_pid IS NULL AND worker_identity IS NULL",
-                                  (_PRELAUNCH_ABORTED, json.dumps(state), job_id, "dispatching")).rowcount
+                                  "AND state=? AND worker_pid IS NULL AND worker_identity IS NULL AND result_json=?",
+                                  (_PRELAUNCH_ABORTED, json.dumps(state), job_id, "dispatching", _pending(job_id))).rowcount
         return changed == 1
 
     def proves_prelaunch_aborted(self, task_id: str, job_id: str) -> bool:
@@ -367,7 +402,7 @@ class _Ledger:
                 row = con.execute("SELECT result_json FROM jobs WHERE job_id=? AND task_key=? "
                                   "AND state=? AND worker_pid IS NULL AND worker_identity IS NULL",
                                   (job_id, task_key, _PRELAUNCH_ABORTED)).fetchone()
-            return bool(row and json.loads(row["result_json"]) == {
+            return bool(row and _record(row["result_json"]) == {
                 "status": "not_submitted", "job_id": job_id, "reason": "state_write_failed"})
         except (OSError, sqlite3.Error, ValueError, TypeError, UnicodeError):
             return False
@@ -380,7 +415,7 @@ class _Ledger:
         if not row:
             return None
         return _StoredJob(job_id, row["state"], row["worker_pid"], row["worker_identity"],
-                          json.loads(row["result_json"]))
+                          _record(row["result_json"]))
 
     def capacity(self) -> int:
         with self._connect() as con:
@@ -394,7 +429,7 @@ class _Ledger:
         active = []
         for row in rows:
             try:
-                result = json.loads(row["result_json"])
+                result = _record(row["result_json"])
                 consistent = _consistent_record(row["job_id"], row["state"], row["worker_pid"],
                                                 row["worker_identity"], result)
             except (ValueError, TypeError):
@@ -434,7 +469,7 @@ class _Ledger:
             if row is None:
                 return "not_blocking"
             try:
-                original = json.loads(row["result_json"])
+                original = _record(row["result_json"])
             except (ValueError, TypeError):
                 return "unsafe_state"
             # Some older/corrupt terminal records are still counted as active:
@@ -490,7 +525,7 @@ class _Ledger:
                 row = con.execute("SELECT job_id FROM jobs WHERE task_key=?", (task_key,)).fetchone()
         except (OSError, sqlite3.Error):
             return None
-        return row[0] if row else None
+        return row[0] if row and _valid_id(row[0]) else None
 
     def occupancy(self) -> tuple[int, int]:
         """Return known-running and uncertain counts; never release slots."""
@@ -649,7 +684,7 @@ class DurableGrokAdapter:
             if old["status"] not in _ACTIVE:
                 return {"status": "not_submitted", "reason": "already_submitted", "job_id": job_id, "replayed": True}
             return {"status": old["status"], "job_id": job_id, "replayed": True}
-        request = {"task": task, "cli": str(self.adapter.cli), "model": self.adapter.model,
+        request = {"job_id": job_id, "task": task, "cli": str(self.adapter.cli), "model": self.adapter.model,
                    "effort": self.adapter.effort, "profile_dir": str(self.adapter.profile),
                    "timeout_seconds": self.adapter.timeout, "max_concurrency": self.max_concurrency}
         try:
@@ -706,10 +741,10 @@ class DurableGrokAdapter:
                 return {"status": "submission_uncertain", "job_id": job_id, "error": "worker_identity_unconfirmed"}
         result = dict(job.result)
         if job.state != "operator_released" and result.get("status") == "submission_uncertain":
-            if result.get("error") in _EXIT_UNCONFIRMED and result.get("local_exit_confirmed") is True:
+            if result.get("local_exit_confirmed") is True and job.state != "finished_uncertain":
                 result["local_exit_confirmed"] = False
+            result.pop("release_basis", None)
             if result.get("error") == "operator_released":
-                result.pop("release_basis", None)
                 result["local_exit_confirmed"] = False
                 result["error"] = "process_exit_unconfirmed"
         return result
@@ -724,7 +759,7 @@ class DurableGrokAdapter:
         finished_unresolved = 0
         for row in rows:
             try:
-                result = json.loads(row["result_json"])
+                result = _record(row["result_json"])
                 if _consistent_record(row["job_id"], row["state"], row["worker_pid"], row["worker_identity"], result):
                     finished_unresolved += 1
             except (ValueError, TypeError):
@@ -739,20 +774,35 @@ class DurableGrokAdapter:
 def worker_main(root: str, job_id: str) -> int:
     if not _valid_id(job_id):
         return 2
-    ledger = _Ledger(Path(root))
-    if not ledger.claim(job_id):
-        return 2  # A duplicate worker must never run the same task.
+    try:
+        ledger = _Ledger(Path(root), create=False)
+        if not ledger.claim(job_id):
+            return 2  # A duplicate worker must never run the same task.
+    except (OSError, ValueError, sqlite3.Error):
+        return 2
     request_path = ledger.jobs_dir / job_id / "request.json"
     try:
-        request = json.loads(request_path.read_text(encoding="utf-8"))
+        if not _not_reparse(request_path.parent) or not _not_reparse(request_path):
+            raise ValueError("invalid request path")
+        request = _unique_json(request_path.read_bytes())
+        task = request["task"]
+        if (request.get("job_id", job_id) != job_id or request.get("provider", "grok") != "grok"
+                or not isinstance(task, str) or not task.strip() or len(task.encode("utf-8")) > _MAX_TASK_BYTES):
+            raise ValueError("invalid request")
         adapter = GrokAdapter(request["cli"], request["model"], request["effort"], request["profile_dir"],
                               request["timeout_seconds"], request["max_concurrency"])
-        task = request["task"]
+        if not ledger.ready_to_start(job_id, task):
+            return 2
         # From this point the original task is in worker memory. If the worker
         # crashes, the ledger stays uncertain and must not be resubmitted.
         request_path.unlink()
-    except (OSError, ValueError, KeyError, TypeError):
-        ledger.store(job_id, {"status": "failed", "job_id": job_id, "error": "worker_request_invalid", "submitted": False})
+    except sqlite3.Error:
+        return 2  # Preserve the original reservation if the ledger became unavailable.
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        try:
+            ledger.store(job_id, {"status": "failed", "job_id": job_id, "error": "worker_request_invalid", "submitted": False})
+        except (OSError, sqlite3.Error):
+            pass
         return 2
     adapter._jobs[job_id] = {"status": "queued", "job_id": job_id}
     adapter._active_job_ids.add(job_id)
@@ -760,9 +810,11 @@ def worker_main(root: str, job_id: str) -> int:
 
     def persist_update(current_id: str, **fields) -> bool:
         try:
+            if current_id != job_id:
+                return False
             if original_update(current_id, **fields) is not True:
                 return False
-            return ledger.store(current_id, adapter.poll(current_id)) is True
+            return ledger.store(job_id, adapter.poll(job_id)) is True
         except Exception:
             # A metadata-write problem must not kill a live child. Polling
             # remains conservative until a later update can be persisted.

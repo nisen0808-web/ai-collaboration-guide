@@ -15,9 +15,9 @@ import sys
 import time
 
 if __package__:
-    from .claude_adapter import _stored_answer, _stored_model_quality, _stored_session_quality
+    from .claude_adapter import _stored_answer, _stored_model_quality, _stored_session_quality, _unambiguous_json
 else:
-    from claude_adapter import _stored_answer, _stored_model_quality, _stored_session_quality
+    from claude_adapter import _stored_answer, _stored_model_quality, _stored_session_quality, _unambiguous_json
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 if __package__ and "." in __package__:
@@ -26,12 +26,12 @@ else:
     from ledger_privacy import checked_database
 
 _TASK_ID = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
-_ACTIVE = ("reserved", "queued", "running", "submission_uncertain")
+_TERMINAL = ("succeeded", "incomplete", "failed", "operator_released", "finished_uncertain")
 _EXIT_UNCONFIRMED = ("process_exit_unconfirmed", "process_still_running",
                      "worker_identity_unconfirmed", "operator_released")
-_BLOCKING_WHERE = ("(status IN (?,?,?,?) OR "
+_BLOCKING_WHERE = ("(status IS NULL OR status NOT IN (?,?,?,?,?) OR "
                    "(status='finished_uncertain' AND error IN (?,?,?,?)))")
-_BLOCKING_PARAMS = _ACTIVE + _EXIT_UNCONFIRMED
+_BLOCKING_PARAMS = _TERMINAL + _EXIT_UNCONFIRMED
 
 
 class ReadOnlyClaudeLedger:
@@ -65,7 +65,7 @@ class ReadOnlyClaudeLedger:
                 finished = con.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('finished_uncertain','operator_released') "
                                        "AND NOT (status='finished_uncertain' AND COALESCE(error,'') IN (?,?,?,?))", _EXIT_UNCONFIRMED).fetchone()[0]
             now = time.time()
-            observed = sum(row[0] in ("queued", "running") and row[1] is not None
+            observed = sum(row[0] in ("queued", "running") and type(row[1]) in (int, float)
                            and 0 <= now - row[1] <= 10 for row in rows)
             result.update(local_active=len(rows), local_observed_inflight=observed,
                           local_uncertain=len(rows) - observed, local_finished_unresolved=finished)
@@ -101,7 +101,7 @@ class ReadOnlyClaudeLedger:
         if evidence is not None:
             try:
                 session_quality = _stored_session_quality(json.loads(evidence[0])) if evidence[0] else _stored_session_quality(None)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 session_quality = _stored_session_quality(None)
 
         def attach(result):
@@ -123,7 +123,10 @@ class ReadOnlyClaudeLedger:
             try:
                 if path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & 0x400:
                     raise ValueError("unsafe result")
-                result = json.loads(path.read_text(encoding="utf-8"))
+                result = _unambiguous_json(path.read_text(encoding="utf-8"))
+                if (not isinstance(result, dict) or result.get("job_id", job_id) != job_id
+                        or result.get("status", status) != status):
+                    raise ValueError("mismatched result")
                 projected = _stored_answer(status, result, session_quality)
                 # Only a boolean explicitly written in this result can be
                 # projected. Older files must not acquire inferred evidence.
@@ -134,9 +137,11 @@ class ReadOnlyClaudeLedger:
                         and result.get("error") not in _EXIT_UNCONFIRMED
                         and result.get("release_basis") != "operator_confirmed")
                 return projected
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 return attach({"status": "submission_uncertain", "error": "result_unavailable"})
-        if status == "reserved" or (status in ("queued", "running") and (not heartbeat or time.time() - heartbeat > 10)):
+        if (status not in ("queued", "running", "submission_uncertain", "failed")
+                or (status in ("queued", "running") and not (type(heartbeat) in (int, float)
+                                                             and 0 <= time.time() - heartbeat <= 10))):
             return attach({"status": "submission_uncertain", "error": "job_state_unavailable"})
         result = {"status": status}
         if error:

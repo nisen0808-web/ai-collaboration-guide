@@ -55,7 +55,7 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.3.1
+## Tool behavior in MCP 0.3.2
 
 `collab_plan` uses local, deterministic rules to propose a tier, lead, recipients,
 roles and order. It never checks accounts or dispatches. The host checks user
@@ -74,9 +74,12 @@ Concurrent live reads register a token per request in `result_reads` before
 polling. Only the latest registered read may update state or mint or revoke
 a reference. A stale response carries no body or reference. A new read can
 replace an abandoned token. Polling happens outside the write transaction.
-Adapters may omit an echoed `job_id` for compatibility. If present, it must
-match the original ID. Invalid UTF-8 in a client answer cannot authorize
-handoff, even when some text is recoverable.
+A job ID belongs to one task per provider within a ledger. Different
+providers may use the same ID. Legacy adapters can omit identity echoes.
+When present, the provider, request key, task ID, receipt owner and polled
+job ID must agree with the reservation. A conflict prevents handoff.
+Invalid UTF-8 in a client answer cannot authorize handoff, even when some
+text is recoverable.
 
 `collab_check` and `collab_snapshot` open the ledger read-only and do not poll
 adapters. Their snapshots may be stale. `collab_status` can persist pending

@@ -37,6 +37,9 @@ class OperatorReleaseTests(unittest.TestCase):
 
     def test_invalid_worker_identity_is_unknown(self):
         self.assertEqual(subject._worker_identity_state(os.getpid(), f"{os.getpid()}:bad"), "unknown")
+        suffix = ":1" if os.name == "nt" else ""
+        for damaged in ("001", "18446744073709551616"):
+            self.assertEqual(subject._worker_identity_state(42, f"42:{damaged}{suffix}"), "unknown")
 
     def test_missing_ledger_is_reported_without_creating_one(self):
         empty = Path(self.temp.name).resolve() / "absent"
@@ -194,6 +197,7 @@ class OperatorReleaseTests(unittest.TestCase):
                 root = Path(tmp).resolve()
                 ledger = subject._Ledger(root)
                 _, job_id = ledger.reserve("key", "digest", 1)
+                self.assertTrue(ledger.claim(job_id))
                 result = {"status": "submission_uncertain", "job_id": job_id,
                           "error": error, "local_exit_confirmed": True,
                           "release_basis": "operator_confirmed", "output": "partial"}
@@ -221,6 +225,7 @@ class OperatorReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = subject._Ledger(Path(tmp).resolve())
             _, job_id = ledger.reserve("key", "digest", 1)
+            self.assertTrue(ledger.claim(job_id))
             result = {"status": "submission_uncertain", "job_id": job_id,
                       "error": "result_unavailable", "local_exit_confirmed": True}
             self.assertTrue(ledger.store(job_id, result))

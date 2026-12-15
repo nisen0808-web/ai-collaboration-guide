@@ -25,7 +25,7 @@ class AssignmentTests(unittest.TestCase):
         self.adapters = {"claude": Mock(), "grok": Mock()}
         for name, adapter in self.adapters.items():
             adapter.status.return_value = {"ready": True}
-            adapter.submit.return_value = {"status": "queued", "job_id": name}
+            adapter.submit.side_effect = lambda **kw: {"status": "queued", "job_id": kw["task_id"]}
             adapter.poll.return_value = FINAL.copy()
         self.core = Coordinator(self.db, self.adapters)
 
@@ -240,28 +240,90 @@ class AssignmentTests(unittest.TestCase):
                                               assignment=assignment, after_key="single", after_ref=prior))
         self.adapters["claude"].submit.assert_not_called()
 
-    def test_wrong_job_never_supplies_content_or_an_ordered_reference(self):
+    def test_wrong_identity_never_supplies_content_or_an_ordered_reference(self):
         plan = self.plan("team", sequence="grok_first")
-        self.invoke("submit", **SINGLE, assignment=plan)
+        receipt = self.invoke("submit", **SINGLE, assignment=plan)
         source = dict(provider="grok", request_key="single")
         poll = self.adapters["grok"].poll
-        for wrong in ("other-job", None, 7, ""):
-            with self.subTest(job=wrong):
-                poll.return_value = dict(FINAL, job_id="grok")
+        bound = dict(FINAL, **source, job_id=receipt["job_id"], task_id=receipt["task_id"])
+        for wrong in ({"job_id": "other-job"}, {"job_id": None}, {"job_id": 7}, {"job_id": ""},
+                      {"provider": "claude"}, {"request_key": "other"}, {"task_id": "wrong"},
+                      {"task_id": None}, {"receipt_for": "wrong"}):
+            with self.subTest(wrong=wrong):
+                poll.return_value = bound
                 ref = self.invoke("result", **source)["review_ref"]
-                poll.return_value = dict(FINAL, job_id=wrong, output="unrelated body")
+                poll.return_value = {**bound, **wrong, "output": "unrelated body"}
                 failed = self.invoke("result", **source)
                 self.assertEqual(failed["poll_error"], "provider_state_inconsistent")
+                self.assertEqual(failed["status"], "result_unavailable")
                 self.assertFalse({"output", "review_ref", "quality_verification"} & failed.keys())
                 self.assertNotIn("unrelated body", json.dumps(failed))
                 self.assert_unreserved("submit", dict(provider="claude", request_key="next", task="task",
                     assignment=plan, after_key="single", after_ref=ref))
         self.adapters["claude"].submit.assert_not_called()
 
+    def test_ambiguous_historical_job_cannot_supply_output_review_or_handoff(self):
+        plan = self.plan("team", sequence="grok_first")
+        self.core.submit("grok", "first", "source", assignment=plan)
+        pair = self.core.submit_pair("a", "b", "pair", True)
+        key = pair["members"]["grok"]["request_key"]
+        self.core.result("claude", pair["members"]["claude"]["request_key"])
+        first = self.core.result("grok", "source")
+        member = self.core.result("grok", key)
+        with self.core._db() as conn:
+            # Simulate a pre-upgrade ledger with two owners of the same handle.
+            conn.execute("UPDATE requests SET job_id=? WHERE request_key=?", (first["job_id"], key))
+        restarted = Coordinator(self.db, self.adapters)
+        with self.assertRaises(InputError):
+            restarted.submit("claude", "next", "target", assignment=plan,
+                             after_key="source", after_ref=first["review_ref"])
+        with self.assertRaises(InputError):
+            restarted.review_and_finish("pair", "rejected", "accepted", grok_ref=member["review_ref"])
+        self.adapters["grok"].poll.reset_mock()
+        for request_key in ("source", key):
+            response = restarted.result("grok", request_key)
+            self.assertEqual(response["status"], "result_unavailable")
+            self.assertFalse({"output", "review_ref", "quality_verification"} & response.keys())
+        self.adapters["grok"].poll.assert_not_called()
+
+    def test_job_changed_during_poll_cannot_keep_or_mint_a_review(self):
+        plan = self.plan("team", sequence="grok_first")
+        self.core.submit("grok", "source", "first", assignment=plan)
+        prior = self.core.result("grok", "first")["review_ref"]
+
+        def changed(job_id):
+            with self.core._db() as conn:
+                conn.execute("UPDATE requests SET job_id='changed' WHERE request_key='first'")
+            return dict(FINAL, job_id=job_id)
+
+        self.adapters["grok"].poll.side_effect = changed
+        result = self.core.result("grok", "first")
+        self.assertEqual(result["status"], "result_unavailable")
+        self.assertFalse({"output", "review_ref", "quality_verification"} & result.keys())
+        with self.assertRaises(InputError):
+            self.core.submit("claude", "next", "target", assignment=plan, after_key="first", after_ref=prior)
+        self.adapters["claude"].submit.assert_not_called()
+
+    def test_concurrent_duplicate_receipts_leave_only_one_owner(self):
+        barrier = Barrier(2)
+
+        def same_job(task_id, **kwargs):
+            barrier.wait(timeout=10)
+            return {"status": "queued", "job_id": "one", "provider": "grok", "task_id": task_id}
+
+        self.adapters["grok"].submit.side_effect = same_job
+        other = Coordinator(self.db, self.adapters)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(core.submit, "grok", "work", key)
+                    for key, core in (("first", self.core), ("second", other))]
+            receipts = [job.result(timeout=10) for job in jobs]
+        self.assertCountEqual([(item["status"], item["job_id"]) for item in receipts],
+                              [("queued", "one"), ("submission_uncertain", None)])
+
     def test_wrong_job_and_invalid_unicode_do_not_complete_a_pair_member(self):
         receipt = self.invoke("submit_pair", **PAIR)
         key = receipt["members"]["claude"]["request_key"]
-        for invalid in (dict(FINAL, job_id="other"), dict(FINAL, output="\ud800")):
+        for invalid in (dict(FINAL, job_id="other"), dict(FINAL, output="\ud800"), dict(FINAL, error=[])):
             self.adapters["claude"].poll.return_value = invalid
             result = self.invoke("result", provider="claude", request_key=key)
             self.assertNotIn("review_ref", result)

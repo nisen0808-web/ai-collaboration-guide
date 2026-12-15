@@ -163,6 +163,59 @@ class DurableTests(unittest.TestCase):
     def test_unknown_job_is_uncertain(self):
         self.assertEqual(self.adapter().poll("not-a-job")["status"], "submission_uncertain")
 
+    def test_only_an_intact_reservation_allows_claim_or_prelaunch_abort(self):
+        adapter = self.adapter()
+        with mock.patch.object(subject.subprocess, "Popen"):
+            job_id = adapter.submit("task", "original")["job_id"]
+        pending = subject._pending(job_id)
+        duplicate = '{"job_id":"other",' + pending[1:]
+        for state, identity, body in (("dispatching", "stray", pending), ("dispatching", None, "{"),
+                                      ("dispatching", None, duplicate), ("submission_uncertain", None, pending),
+                                      ("running", None, pending)):
+            with self.subTest(state=state, identity=identity, body=body), mock.patch.object(subject, "GrokAdapter") as client:
+                with adapter.ledger._connect() as con:
+                    con.execute("UPDATE jobs SET state=?,worker_identity=?,result_json=?", (state, identity, body))
+                self.assertEqual(subject.worker_main(str(self.root), job_id), 2)
+                client.assert_not_called()
+                adapter.ledger.mark_start_uncertain_if_unclaimed(job_id)
+                self.assertFalse(adapter.ledger.finish_known_unstarted(job_id))
+                self.assertEqual(adapter.poll(job_id)["status"], "submission_uncertain")
+                self.assertEqual(adapter.status()["local_available_slots"], 0)
+                with adapter.ledger._connect() as con:
+                    self.assertEqual(tuple(con.execute("SELECT state,worker_identity,result_json FROM jobs").fetchone()),
+                                     (state, identity, body))
+
+    def test_worker_rejects_swapped_requests_and_lost_ownership(self):
+        adapter = self.adapter(max_concurrency=4)
+        for key in ("job_id", "task", "claim"):
+            with self.subTest(key=key), mock.patch.object(subject.subprocess, "Popen"):
+                job_id = adapter.submit("synthetic", key)["job_id"]
+                path = adapter.ledger.jobs_dir / job_id / "request.json"
+                if key != "claim":
+                    request = json.loads(path.read_text())
+                    request[key] = "different"
+                    path.write_text(json.dumps(request), encoding="utf-8")
+                def build(*args):
+                    if key == "claim":
+                        with adapter.ledger._connect() as con:
+                            con.execute("UPDATE jobs SET worker_identity='other' WHERE job_id=?", (job_id,))
+                    return client
+                client = mock.Mock()
+                with mock.patch.object(subject, "GrokAdapter", side_effect=build):
+                    self.assertEqual(subject.worker_main(str(self.root), job_id), 2)
+                    self.assertEqual(subject.worker_main(str(self.root), job_id), 2)
+                client._execute.assert_not_called()
+                if key == "claim":
+                    self.assertFalse(adapter.ledger.store(job_id, {"job_id": job_id, "status": "failed"}))
+                    self.assertEqual(adapter.ledger.get(job_id).state, "queued")
+
+    def test_worker_does_not_replace_lost_ledger(self):
+        adapter = self.adapter()
+        _, job_id = adapter.ledger.reserve("task", "digest", 1)
+        adapter.ledger.db.rename(self.root / "previous.sqlite3")
+        self.assertEqual(subject.worker_main(str(self.root), job_id), 2)
+        self.assertFalse(adapter.ledger.db.exists())
+
     def test_find_job_reads_existing_mapping_without_starting(self):
         adapter = self.adapter()
         with mock.patch.object(subject.subprocess, "Popen", return_value=mock.Mock(pid=123)) as launch:
@@ -394,6 +447,7 @@ class DurableTests(unittest.TestCase):
         with mock.patch.object(subject.subprocess, "Popen", return_value=mock.Mock(pid=123)) as launch:
             receipt = adapter.submit("synthetic task", "task-1")
             job_id = receipt["job_id"]
+            self.assertTrue(adapter.ledger.claim(job_id))
             adapter.ledger.store(job_id, {"status": "submission_uncertain", "job_id": job_id,
                 "error": "cli_failed", "local_exit_confirmed": True,
                 "output": "synthetic partial", "output_kind": "partial"})
@@ -410,6 +464,7 @@ class DurableTests(unittest.TestCase):
         adapter = self.adapter()
         with mock.patch.object(subject.subprocess, "Popen", return_value=mock.Mock(pid=123)):
             receipt = adapter.submit("synthetic task", "task-1")
+            self.assertTrue(adapter.ledger.claim(receipt["job_id"]))
             adapter.ledger.store(receipt["job_id"], {"status": "submission_uncertain",
                 "job_id": receipt["job_id"], "error": "execution_unverified", "local_exit_confirmed": False})
             self.assertEqual(adapter.status()["local_available_slots"], 0)

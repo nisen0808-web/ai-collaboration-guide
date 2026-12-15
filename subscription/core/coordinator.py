@@ -188,6 +188,39 @@ def _result_unavailable(current: dict, reason: str) -> dict:
     return {**current, "status": "submission_uncertain", "poll_error": reason}
 
 
+def _valid_job_id(value: object) -> bool:
+    if not isinstance(value, str) or not 0 < len(value) <= 256 or not value.strip():
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
+def _matches_request(response, provider, task_id, request_key):
+    # Legacy adapters may omit echoes. A contradictory echo cannot identify
+    # this reservation, even when it claims a pre-dispatch refusal.
+    expected = {"provider": provider, "task_id": task_id, "receipt_for": task_id,
+                "request_key": request_key}
+    return all(response.get(key, value) == value for key, value in expected.items())
+
+
+def _job_taken(conn, provider, job_id, task_id):
+    return conn.execute("SELECT 1 FROM requests WHERE provider=? AND job_id=? AND task_id<>?",
+                        (provider, job_id, task_id)).fetchone() is not None
+
+
+def _owns_job(conn, key, provider, expected=None):
+    """Check the reservation and any supplied identity in the caller's transaction."""
+    row = conn.execute("SELECT task_id,job_id FROM requests WHERE request_key=? AND provider=?",
+                       (key, provider)).fetchone()
+    return (row is not None and _valid_job_id(row["job_id"])
+            and (expected is None or (expected["task_id"] == row["task_id"]
+                                      and expected["job_id"] == row["job_id"]))
+            and not _job_taken(conn, provider, row["job_id"], row["task_id"]))
+
+
 def _grok_client_quality_projection(quality: dict, *, complete_success: bool) -> dict:
     """Expose only consistent client-record evidence, never infer server attestation.
 
@@ -302,6 +335,9 @@ class Coordinator:
                 job_id TEXT,
                 reason TEXT
             )""")
+            # Older ledgers can already contain collisions. Keep them readable
+            # and check ownership under the write lock instead of failing setup.
+            conn.execute("CREATE INDEX IF NOT EXISTS requests_by_job ON requests(provider,job_id)")
             # Leave the original requests schema intact for existing clients.
             # References are opaque random receipts, not hashes of answers.
             conn.execute("""CREATE TABLE IF NOT EXISTS pair_members (
@@ -442,7 +478,7 @@ class Coordinator:
             conn.execute("BEGIN IMMEDIATE")
             old = conn.execute("SELECT * FROM requests WHERE request_key = ?", (request_key,)).fetchone()
             if old:
-                if old["digest"] != digest:
+                if old["provider"] != provider or old["digest"] != digest:
                     raise InputError("request_key already used for different input", code="request_key_conflict")
                 replay = dict(old)
                 replay.pop("digest", None)
@@ -466,7 +502,7 @@ class Coordinator:
                         AND EXISTS (SELECT 1 FROM requests WHERE request_key=?
                                     AND provider=? AND status='succeeded')""",
                         (after_key, after_ref, _canonical(assignment), after_key, assignment["providers"][0]))
-                    if not consumed.rowcount:
+                    if not consumed.rowcount or not _owns_job(conn, after_key, assignment["providers"][0]):
                         raise InputError("review first stage", code="review_ref_stale")
                 conn.execute("INSERT INTO work_assignments(request_key,assignment,after_key) VALUES (?,?,?)",
                              (request_key, _canonical(assignment), after_key))
@@ -488,9 +524,10 @@ class Coordinator:
                 result = submit(task=task, task_id=task_id)
                 if not isinstance(result, dict) or result.get("status") not in ("queued", "running", "not_submitted", "submission_uncertain"):
                     raise ValueError("unrecognized adapter response")
-                if result["status"] in ("queued", "running") and (not isinstance(result.get("job_id"), str) or not result["job_id"]):
-                    raise ValueError("missing adapter job id")
-                if result.get("job_id") is not None and (not isinstance(result["job_id"], str) or not result["job_id"] or len(result["job_id"]) > 256):
+                if not _matches_request(result, provider, task_id, request_key):
+                    raise ValueError("mismatched receipt")
+                needs_job = result["status"] in ("queued", "running") or result.get("job_id") is not None
+                if needs_job and not _valid_job_id(result.get("job_id")):
                     raise ValueError("invalid adapter job id")
             except Exception:
                 # Do not persist exception text: it could contain credentials.
@@ -510,9 +547,12 @@ class Coordinator:
         if not isinstance(reason, str) or reason not in SUBMIT_REASONS:
             reason = None
         with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if job_id is not None and _job_taken(conn, provider, job_id, task_id):
+                status, job_id, reason = "submission_uncertain", None, "adapter_error"
             written = conn.execute("UPDATE requests SET status = ?, job_id = ?, reason = ? WHERE request_key = ? "
-                                   "AND task_id = ? AND status = 'dispatching'",
-                                   (status, job_id, reason, request_key, task_id)).rowcount
+                                   "AND task_id = ? AND provider = ? AND status = 'dispatching'",
+                                   (status, job_id, reason, request_key, task_id, provider)).rowcount
         if not written:
             # A concurrent recovery can already have found the worker and
             # saved its final result while submit was awaiting a receipt.
@@ -644,7 +684,7 @@ class Coordinator:
                         raise InputError("member did not succeed", code="review_ineligible")
                     if not isinstance(ref, str) or not ref:
                         raise InputError("missing result reference", code="review_ref_invalid")
-                    if ref != item["review_ref"]:
+                    if ref != item["review_ref"] or not _owns_job(conn, item["request_key"], provider):
                         raise InputError("stale result reference", code="review_ref_stale")
                 elif ref is not None:
                     raise InputError("unexpected result reference", code="review_ref_invalid")
@@ -686,17 +726,19 @@ class Coordinator:
                     recovered = find_job(current["task_id"])
                 except Exception:
                     recovered = None
-                if isinstance(recovered, str) and recovered and len(recovered) <= 256:
+                if _valid_job_id(recovered):
                     with self._db() as conn:
-                        conn.execute("UPDATE requests SET job_id = ?, status = CASE WHEN status = 'dispatching' "
-                                     "THEN 'submission_uncertain' ELSE status END WHERE request_key = ? "
-                                     "AND provider = ? AND task_id = ? AND job_id IS NULL "
-                                     "AND status IN ('dispatching', 'submission_uncertain')",
-                                     (recovered, request_key, provider, current["task_id"]))
+                        conn.execute("BEGIN IMMEDIATE")
+                        if not _job_taken(conn, provider, recovered, current["task_id"]):
+                            conn.execute("UPDATE requests SET job_id = ?, status = 'submission_uncertain' "
+                                         "WHERE request_key = ? AND provider = ? AND task_id = ? AND job_id IS NULL "
+                                         "AND status IN ('dispatching', 'submission_uncertain')",
+                                         (recovered, request_key, provider, current["task_id"]))
                     # A concurrent submit/poll may have updated the record;
                     # use the ledger's actual value, never overwrite it here.
                     current = self.get(request_key)
-        if not current.get("job_id"):
+        if current["status"] == "not_submitted" or (
+                current.get("job_id") is None and current["status"] == "submission_uncertain"):
             return current
 
         # Register before polling. A new read replaces a crashed reader too.
@@ -705,6 +747,7 @@ class Coordinator:
         token = uuid.uuid4().hex
         with self._db() as conn:
             conn.execute("INSERT OR REPLACE INTO result_reads VALUES (?, ?)", (request_key, token))
+            bound = _owns_job(conn, request_key, provider, current)
 
         def claim_read(conn):
             return conn.execute("DELETE FROM result_reads WHERE request_key=? AND token=?",
@@ -718,17 +761,22 @@ class Coordinator:
                 return {**latest, "poll_error": "provider_state_inconsistent"}
             return _result_unavailable(latest, "provider_state_inconsistent")
 
+        def revoke_review(conn):
+            # A bad read revokes unspent references, never completed decisions.
+            conn.execute("UPDATE pair_members SET review_ref=NULL WHERE request_key=? "
+                         "AND decision IS NULL AND review_ref IS NOT NULL", (request_key,))
+            conn.execute("UPDATE work_assignments SET review_ref=NULL WHERE request_key=? "
+                         "AND review_ref IS NOT NULL", (request_key,))
+
         def unavailable(reason):
-            # A previous receipt must not authorize a new review after a bad read.
             with self._db() as conn:
                 if not claim_read(conn):
                     return superseded(conn)
-                conn.execute("UPDATE pair_members SET review_ref=NULL WHERE request_key=? "
-                             "AND decision IS NULL AND review_ref IS NOT NULL", (request_key,))
-                conn.execute("UPDATE work_assignments SET review_ref=NULL WHERE request_key=? "
-                             "AND review_ref IS NOT NULL", (request_key,))
+                revoke_review(conn)
             return _result_unavailable(current, reason)
 
+        if not bound:
+            return unavailable("provider_state_inconsistent")
         poll = getattr(adapter, "poll", None) if adapter is not None else None
         if not callable(poll):
             return unavailable("adapter_unavailable")
@@ -740,8 +788,8 @@ class Coordinator:
                 raise ValueError("invalid response")
             # Some legacy adapters do not echo the ID. An explicit ID must
             # match the original job before we accept any text or evidence.
-            if "job_id" in response and (not isinstance(response["job_id"], str)
-                                         or response["job_id"] != current["job_id"]):
+            if (not _matches_request(response, provider, current["task_id"], request_key)
+                    or response.get("job_id", current["job_id"]) != current["job_id"]):
                 reason = "provider_state_inconsistent"
                 raise ValueError("mismatched job")
             observed = response["status"]
@@ -763,6 +811,8 @@ class Coordinator:
                 response["output"].encode("utf-8")
             if "truncated" in response and type(response["truncated"]) is not bool:
                 raise ValueError("invalid truncation flag")
+            if response.get("error") is not None and not isinstance(response["error"], str):
+                raise ValueError("invalid error code")
             truncated_success = observed == "succeeded" and response.get("truncated") is True
             if truncated_success:
                 # The process may have completed, but its body was truncated;
@@ -783,6 +833,9 @@ class Coordinator:
         with self._db() as conn:
             if not claim_read(conn):
                 return superseded(conn)
+            if not _owns_job(conn, request_key, provider, current):
+                revoke_review(conn)
+                return _result_unavailable(current, "provider_state_inconsistent")
             # A late stale poll must not overwrite any terminal result.
             conn.execute("UPDATE requests SET status = ?, reason = CASE WHEN ? THEN 'truncated_output' "
                          "WHEN ? THEN 'state_write_failed' WHEN ? THEN NULL ELSE reason END "
@@ -811,9 +864,7 @@ class Coordinator:
                                      (ticket, request_key, request_key)).rowcount):
                     review_ref = ticket
             elif actual == "succeeded":
-                conn.execute("UPDATE pair_members SET review_ref=NULL WHERE request_key=? AND decision IS NULL",
-                             (request_key,))
-                conn.execute("UPDATE work_assignments SET review_ref=NULL WHERE request_key=?", (request_key,))
+                revoke_review(conn)
         if actual != observed and actual in terminals:
             if actual == "succeeded":
                 return _result_unavailable({**current, "status": actual}, "provider_state_inconsistent")

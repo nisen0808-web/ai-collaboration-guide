@@ -33,7 +33,8 @@ class ConfirmedExitTests(unittest.TestCase):
     def _run_receipt(self, receipt, subsequent=None, *, fail_write=False):
         persistent = durable_claude.DurableClaudeAdapter(*self.args, enabled=True, max_concurrency=1)
         with durable_claude._connect(persistent.db) as con:
-            con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?)", ("job-1", "digest", "reserved", None, None, None))
+            digest = durable_claude._fingerprint("synthetic", "model-example", "medium")
+            con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?)", ("job-1", digest, "reserved", None, None, None))
         message = {"task": "synthetic", "cli_path": str(self.cli), "profile_dir": str(self.profile),
                    "work_dir": str(self.work), "model": "model-example", "effort": "medium", "timeout_seconds": 900}
 
@@ -41,7 +42,7 @@ class ConfirmedExitTests(unittest.TestCase):
             def __init__(self, *_args, **_kwargs):
                 pass
             def submit(self, task, task_id):
-                return receipt
+                return {"job_id": task_id, **receipt}
             def poll(self, job_id):
                 return subsequent
 

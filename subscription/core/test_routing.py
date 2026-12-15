@@ -2,7 +2,7 @@
 
 import unittest
 
-from routing import make_plan
+from routing import make_plan, plan_with_follow_up
 
 
 class RoutingTests(unittest.TestCase):
@@ -77,6 +77,47 @@ class RoutingTests(unittest.TestCase):
                     elif plan["tier"] == "specialist":
                         options["specialist"] = plan["providers"][0]
                     self.assertEqual(make_plan("Work", **options), plan)
+
+    def test_scope_and_supplied_material(self):
+        cases = [
+            ("别人提供的材料翻译成英文", "specialist", "claude", "parallel", []),
+            ("别的附件整理成表格", "specialist", "claude", "parallel", []),
+            ("不要直接修改代码，给出一个方案", "specialist", "claude", "parallel", []),
+            ("只给出一份方案，别再搜索", "specialist", "claude", "parallel", []),
+            ("不要直接修改代码，只给方案", "specialist", "claude", "parallel", []),
+            ("请不要再直接搜索，给一个方案", "specialist", "claude", "parallel", []),
+            ("别名翻译成英文", "specialist", "claude", "parallel", []),
+            ("不要搜索直接翻译", "specialist", "claude", "parallel", []),
+            ("修复不能再翻译的插件", "team", "codex", "parallel", []),
+            ("修复无法再搜索的工具", "team", "codex", "parallel", []),
+            ("修复不再响应的接口", "team", "codex", "parallel", []),
+            ("修复不再翻译的插件", "team", "codex", "parallel", []),
+            ("修复不再搜索的工具", "team", "codex", "parallel", []),
+            ("只整理现有资料，不要搜索", "specialist", "claude", "parallel", []),
+            ("Translate this document, do not search the web.", "specialist", "claude", "parallel", []),
+            ("不用搜索，直接整理现成材料", "specialist", "claude", "parallel", []),
+            ("不要只整理材料，还要核实一个公开来源", "team", "grok", "claude_first", []),
+            ("先整理资料再核实结果，不要改写", "team", "grok", "claude_first", []),
+            ("先核实来源再写报告，不用独立复核", "team", "claude", "grok_first", []),
+            ("先核实来源再写报告，不用再核对", "team", "claude", "grok_first", []),
+            ("请将我提供的搜索结果整理成表格", "specialist", "claude", "parallel", []),
+            ("请把附件中的调研数据翻译成英文", "specialist", "claude", "parallel", []),
+            ("Use the provided search results to draft a report", "team", "claude", "parallel", []),
+            ("用附件里的搜索结果整理摘要，再核实来源", "team", "grok", "claude_first", []),
+            ("先查官网再写报告，最后核实数字并修复代码", "team", "claude", "grok_first", ["verification", "implementation"]),
+            ("根据已有的搜索结果写一篇文章", "team", "claude", "parallel", []),
+            ("调研后开发一个插件", "team", "codex", "parallel", []),
+            ("Create an application for translation", "team", "codex", "parallel", []),
+            ("Write Python to process search results", "team", "codex", "parallel", []),
+            ("Write a post about code changes", "team", "claude", "parallel", []),
+            ("先查资料，再写报告", "team", "claude", "grok_first", []),
+        ]
+        for text, tier, owner, order, pending in cases:
+            with self.subTest(text=text):
+                plan, later = plan_with_follow_up(text)
+                self.assertEqual((plan["tier"], plan["lead"]), (tier, owner))
+                self.assertEqual(plan["sequence"], "single" if tier == "specialist" else order)
+                self.assertEqual(later, pending)
 
     def test_explicit_choices(self):
         for provider in ("claude", "grok"):

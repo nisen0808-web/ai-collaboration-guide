@@ -35,16 +35,79 @@ class DurableTests(unittest.TestCase):
     def adapter(self, **kwargs):
         return durable.DurableClaudeAdapter(*self.args, enabled=True, **kwargs)
 
-    def insert(self, job_id, status):
+    def insert(self, job_id, status, *, session=False, model="claude-synthetic"):
         with closing(sqlite3.connect(self.state / "jobs.sqlite3")) as con:
             with con:
-                con.execute("INSERT INTO jobs VALUES (?,?,?,NULL,NULL,NULL)", (job_id, "digest", status))
+                digest = durable._fingerprint("synthetic prompt", model, "medium", session)
+                con.execute("INSERT INTO jobs VALUES (?,?,?,NULL,NULL,NULL)", (job_id, digest, status))
 
     def test_reserved_or_unknown_job_is_uncertain_and_never_resubmitted(self):
         a = self.adapter()
         self.insert("existing", "reserved")
         self.assertEqual(a.poll("existing")["status"], "submission_uncertain")
         self.assertEqual(a.poll("missing")["status"], "submission_uncertain")
+
+    def test_damaged_or_started_rows_are_not_new_reservations(self):
+        adapter = self.adapter(max_concurrency=1)
+        with patch("durable_claude.subprocess.Popen") as spawn:
+            adapter.submit("task", "original")
+        raw = spawn.return_value.stdin.write.call_args.args[0]
+        for status, heartbeat in (("unrecognized", None), ("queued", "invalid"),
+                                  ("running", time.time() + 3600), ("submission_uncertain", None)):
+            with self.subTest(state=status), patch.object(durable, "ClaudeAdapter") as client, \
+                 patch.object(durable.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw))):
+                with durable._connect(adapter.db) as con:
+                    con.execute("UPDATE jobs SET status=?,heartbeat=?", (status, heartbeat))
+                durable._run_worker(str(self.state), "original")
+                client.assert_not_called()
+                for reader in (adapter, ReadOnlyClaudeLedger(self.state)):
+                    self.assertEqual(reader.poll("original")["status"], "submission_uncertain")
+                    self.assertEqual(reader.status()["local_uncertain"], 1)
+                self.assertEqual(adapter.submit("task", "original")["status"], "submission_uncertain")
+                self.assertEqual(adapter.submit("other", "next")["reason"], "provider_busy")
+        with durable._connect(adapter.db) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM worker_claims").fetchone()[0], 0)
+
+    def test_request_receipt_and_result_must_match_the_claim(self):
+        adapter = self.adapter(max_concurrency=8)
+        for job in ("task-mismatch", "request-mismatch", "claim-lost", "receipt-mismatch", "result-mismatch"):
+            with self.subTest(job=job), patch("durable_claude.subprocess.Popen") as spawn:
+                adapter.submit("task", job)
+                message = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+                if job == "task-mismatch":
+                    message["task"] = "different"
+                if job == "request-mismatch":
+                    message["job_id"] = "other"
+                def read(_):
+                    if job == "claim-lost":
+                        with durable._connect(adapter.db) as con:
+                            con.execute("DELETE FROM worker_claims WHERE job_id=?", (job,))
+                    return json.dumps(message).encode()
+                with patch.object(durable.sys, "stdin", SimpleNamespace(buffer=SimpleNamespace(read=read))), \
+                     patch.object(durable, "ClaudeAdapter") as client:
+                    client.return_value.submit.return_value = {"status": "queued",
+                        "job_id": "other" if job == "receipt-mismatch" else job}
+                    client.return_value.poll.return_value = {"status": "succeeded", "job_id": "other",
+                        "local_exit_confirmed": True, "output": "wrong answer"}
+                    durable._run_worker(str(self.state), job)
+                    durable._run_worker(str(self.state), job)
+                    self.assertEqual(client.return_value.submit.call_count, int(job in ("receipt-mismatch", "result-mismatch")))
+                    self.assertEqual(client.return_value.poll.call_count, int(job == "result-mismatch"))
+                    self.assertFalse((self.state / (job + ".result.json")).exists())
+        self.assertEqual(adapter.status()["local_active"], 5)
+
+    def test_misplaced_or_ambiguous_output_is_unavailable_to_both_readers(self):
+        adapter = self.adapter()
+        self.insert("original", "succeeded")
+        name = "original.result.json"
+        with durable._connect(adapter.db) as con:
+            con.execute("UPDATE jobs SET output_file=?", (name,))
+        for body in ('{"job_id":"other","output":"wrong"}', '{"status":"failed","output":"wrong"}',
+                     '{"job_id":"other","job_id":"original","output":"wrong"}'):
+            (self.state / name).write_text(body, encoding="utf-8")
+            for reader in (adapter, ReadOnlyClaudeLedger(self.state)):
+                self.assertEqual(reader.poll("original"), {"status": "submission_uncertain",
+                                                            "error": "result_unavailable"})
 
     def test_lost_database_is_not_recreated_by_worker_poll_or_submit(self):
         a = self.adapter()
@@ -169,7 +232,7 @@ class DurableTests(unittest.TestCase):
             self.assertNotIn("quality_verification", result)
             self.assertNotIn(session, repr(result))
         saved = json.loads((self.state / "damaged.result.json").read_text(encoding="utf-8"))
-        self.assertEqual(saved, {"output": "answer", "local_exit_confirmed": True,
+        self.assertEqual(saved, {"job_id": "damaged", "status": "incomplete", "output": "answer", "local_exit_confirmed": True,
                                  "content_status": "incomplete", "truncated": True})
         self.assertNotIn(b"sensitive", adapter.db.read_bytes())
 
@@ -322,7 +385,7 @@ class DurableTests(unittest.TestCase):
 
     def test_opt_in_worker_retains_only_safe_session_projection(self):
         a = self.adapter(session_evidence=True)
-        self.insert("session-job", "reserved")
+        self.insert("session-job", "reserved", session=True)
         session_id = "319d322a-a582-459c-abd0-e2d7676cad1b"
         with durable._connect(a.db) as con:
             con.execute("INSERT INTO session_evidence_intents VALUES (?,?,NULL)", ("session-job", session_id))
@@ -363,7 +426,7 @@ class DurableTests(unittest.TestCase):
 
     def test_opt_in_failed_worker_preserves_cleanup_status_without_raw_evidence(self):
         a = self.adapter(session_evidence=True)
-        self.insert("failed-session", "reserved")
+        self.insert("failed-session", "reserved", session=True)
         session_id = "319d322a-a582-459c-abd0-e2d7676cad1b"
         with durable._connect(a.db) as con:
             con.execute("INSERT INTO session_evidence_intents VALUES (?,?,NULL)", ("failed-session", session_id))
@@ -446,7 +509,7 @@ class DurableTests(unittest.TestCase):
 
     def _run_session_persistence_case(self, fault):
         a = self.adapter(session_evidence=True)
-        self.insert("boundary-job", "reserved")
+        self.insert("boundary-job", "reserved", session=True)
         session_id = "319d322a-a582-459c-abd0-e2d7676cad1b"
         with durable._connect(a.db) as con:
             con.execute("INSERT INTO session_evidence_intents VALUES (?,?,NULL)", ("boundary-job", session_id))
@@ -583,7 +646,7 @@ class DurableTests(unittest.TestCase):
 
     def test_result_is_available_while_client_evidence_is_pending(self):
         a = self.adapter(session_evidence=True)
-        self.insert("pending-job", "reserved")
+        self.insert("pending-job", "reserved", session=True)
         session_id = "319d322a-a582-459c-abd0-e2d7676cad1b"
         with durable._connect(a.db) as con:
             con.execute("INSERT INTO session_evidence_intents VALUES (?,?,NULL)", ("pending-job", session_id))
@@ -731,7 +794,7 @@ class DurableTests(unittest.TestCase):
 
     def test_worker_persists_only_narrow_model_usage_evidence_and_old_records_work(self):
         a = self.adapter()
-        self.insert("new-result", "reserved")
+        self.insert("new-result", "reserved", model="claude-example-1")
         message = {"task": "synthetic prompt", "cli_path": str(self.cli),
                    "profile_dir": str(self.profile), "work_dir": str(self.work),
                    "model": "claude-example-1", "effort": "medium", "timeout_seconds": 900}
@@ -859,7 +922,7 @@ class DurableTests(unittest.TestCase):
 
     def test_worker_refuses_model_evidence_mismatched_with_frozen_request(self):
         a = self.adapter()
-        self.insert("mismatch", "reserved")
+        self.insert("mismatch", "reserved", model="claude-example-1")
         message = {"task": "synthetic prompt", "cli_path": str(self.cli),
                    "profile_dir": str(self.profile), "work_dir": str(self.work),
                    "model": "claude-example-1", "effort": "medium", "timeout_seconds": 900}

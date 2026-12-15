@@ -31,7 +31,8 @@ class OperatorReleaseTests(unittest.TestCase):
 
     def insert(self, job_id, status, heartbeat=None):
         with closing(sqlite3.connect(self.state / "jobs.sqlite3")) as con, con:
-            con.execute("INSERT INTO jobs VALUES (?,?,?,NULL,?,NULL)", (job_id, "digest", status, heartbeat))
+            digest = durable._fingerprint("synthetic", "synthetic", "medium")
+            con.execute("INSERT INTO jobs VALUES (?,?,?,NULL,?,NULL)", (job_id, digest, status, heartbeat))
 
     def test_xhigh_effort_is_accepted(self):
         adapter = claude_adapter.ClaudeAdapter(str(Path(self.tmp.name).resolve() / "cli"), str(self.profile),
@@ -40,6 +41,9 @@ class OperatorReleaseTests(unittest.TestCase):
 
     def test_invalid_worker_identity_is_unknown(self):
         self.assertEqual(durable._worker_identity_state(os.getpid(), f"{os.getpid()}:bad"), "unknown")
+        suffix = ":1" if os.name == "nt" else ""
+        for damaged in ("001", "18446744073709551616"):
+            self.assertEqual(durable._worker_identity_state(42, f"42:{damaged}{suffix}"), "unknown")
 
     def test_child_environment_requests_isolation_from_profile_customizations(self):
         env = claude_adapter.child_environment({"PATH": "synthetic", "ANTHROPIC_API_KEY": "synthetic-key"},

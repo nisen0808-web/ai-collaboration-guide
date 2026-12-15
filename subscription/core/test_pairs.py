@@ -20,7 +20,7 @@ class PairTests(unittest.TestCase):
         self.db = Path(tmp.name) / "ledger.db"
         self.adapters = {"claude": Mock(), "grok": Mock()}
         for name, adapter in self.adapters.items():
-            adapter.submit.return_value = {"status": "queued", "job_id": name + "-job"}
+            adapter.submit.side_effect = lambda **kw: {"status": "queued", "job_id": kw["task_id"]}
             adapter.poll.return_value = {"status": "succeeded", "output": name + "-answer",
                                          "local_exit_confirmed": True}
         self.c = Coordinator(self.db, self.adapters)

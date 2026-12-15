@@ -28,7 +28,8 @@ _NUMBERED_STEPS = re.compile(r"(?:第[一1]步|\bstep 1\b).+?(?:第[二2]步|\bs
 _FINAL_STEP = re.compile(r"\b(?:finally|step 3)\b|第[三3]步|最后")
 _ORDERED = re.compile(
     r"\b(?:then|followed by|step [12])\b|第[一二12]步|然后|接着|随后|"
-    r"后(?=写|起草|撰写|核|改写|翻译|整理|总结|校对|查|根据|依据)|再|" + _FINAL_STEP.pattern
+    r"后(?=写|起草|撰写|核|改写|翻译|整理|总结|校对|查|根据|依据|开发|编写|修复|实现|构建|修改|调试)|"
+    r"(?<![不没未别勿])(?<!(?:不要|无需|无须|不用|无法|没法|不能|不可))再(?!现|次出现)|" + _FINAL_STEP.pattern
 )
 _CLAUSES = re.compile(r"[,;，；。]|\.(?=\s)|\band\b|并(?!发|行)|" + _ORDERED.pattern)
 _VERIFY = re.compile(
@@ -36,7 +37,10 @@ _VERIFY = re.compile(
     r"核对|核查|核实|查证|复核|审核|审查|检验|验证|检查|校核)"
 )
 _USING = re.compile(
-    r"(?:(?:根据|依据|参照|基于|使用|利用|结合|^用)(?:上述|已有|之前|刚才)?|\b(?:using|based on)(?: the)?)\s*$"
+    r"(?:(?:根据|依据|参照|基于|使用|利用|结合|将|把|^\s*(?:请)?用)"
+    r"(?:(?:我|用户|你)?(?:已?提供|给定)|附件[中里]?|上述|已有|之前|刚才|这些|现有)?的?|"
+    r"^\s*(?:上述|已有|现有|提供|给定)的?|"
+    r"\b(?:use|using|based on)(?: the| these| our)?(?: existing| provided| attached| previous)?)\s*$"
 )
 _MATERIAL = re.compile(
     r"(?:到|过|所得)?的?(?:结果|结论|数据|信息|资料|材料|内容|记录)| (?:results?|findings?|notes|data)\b"
@@ -48,21 +52,23 @@ _ACTION = re.compile(
     r"翻译.{0,6}(?:短句|一句|句话|单词|[“\"'])|短句翻译)|"
     r"(?P<code>\b(?:refactor|debug|programming|code changes?|code review|bug fix|data analysis)\b|"
     r"\b(?:run (?:the )?(?:project |unit |integration )?tests?|review (?:the )?code)\b|"
-    r"\b(?:build|develop|implement|write|add|edit|modify|update|fix|patch|change)\b"
-    r"(?:(?!\b(?:article|report|post|essay|summary)\b).){0,50}?"
-    r"\b(?:code|software|scripts?|apps?|tools?|programs?|modules?|features?|functions?|"
+    r"\bwrite (?:python|javascript|typescript|powershell|sql) to\b|"
+    r"\b(?:build|create|develop|implement|write|add|edit|modify|update|fix|patch|change)\b"
+    r"(?:(?!\b(?:articles?|reports?|posts?|tweets?|essays?|summary|documentation)\b).){0,50}?"
+    r"\b(?:code|software|scripts?|apps?|applications?|tools?|programs?|modules?|features?|functions?|"
+    r"websites?|engines?|libraries|library|algorithms?|"
     r"plugins?|clients?|servers?|bugs?|tests?|apis?|endpoints?|cli)\b|"
     r"开发|编程|调试|重构|代码(?:审查|复核|修改|变更)|(?:复核|审查)代码|分析数据|数据分析|本机操作|"
     r"(?:跑|运行|执行)(?:一下|一遍|完|全部)?(?:项目|单元|集成|回归|自动化)?测试|"
     r"(?:修复|修正|改动|改写|修改|实现|新增|添加|编写|写|构建|搭建|优化)"
-    r"(?!(?:一篇|一份|关于).{0,24}(?:文章|报告)).{0,16}"
+    r"(?!(?:一篇|一份|一条|关于).{0,24}(?:文章|报告|推文|帖子|长文)).{0,16}"
     r"(?:程序|代码|脚本|软件|应用|工具|插件|功能|接口|模块|函数|测试|漏洞|缺陷|错误|并发问题|bug))|"
     r"(?P<writing>\b(?:write|draft|compose|rewrite|edit|polish|revise)\b.{0,40}?"
     r"\b(?:articles?|reports?|posts?|tweets?|essays?)\b|"
     r"(?:写|起草|撰写|润色|改写|修改|编辑).{0,10}(?:文章|报告|推文|帖子|长文))|"
     r"(?P<text>\b(?:translate|translation|organize|summari[sz]e|edit|polish|proofread|"
     r"rewrite|rephrase|draft|format|write|outline|plan a project)\b|翻译|整理|梳理|归纳|润色|校对|"
-    r"编辑|改写|起草|总结|摘要|策划|提纲|设计方案|方案设计|制定方案|"
+    r"编辑|改写|起草|总结|摘要|策划|提纲|设计方案|方案设计|制定方案|(?:给出?|提供)(?:个|一份|一个)?方案|"
     r"(?:列|提出|罗列).{0,8}假设|\blist (?:the )?(?:assumptions|hypotheses)\b)|"
     r"(?P<research>\b(?:research|investigate)\b|调研|研究|调查)|"
     r"(?P<lookup>\b(?:look up|lookup|search|find|consult|verify|fact[- ]check|"
@@ -125,9 +131,27 @@ def _split_stages(text):
     return prefix, pending, False
 
 
+# Ignore a separate negative instruction when proposing work. Limit the
+# match to one clause so that a subsequent positive request survives.
+_EXCLUDED = re.compile(
+    r"(?:^|(?<=[,.;:!?，。；：！？]))\s*"
+    r"(?:(?:请)?(?:不要|不用|无需|无须|不必|勿|禁止|"
+    r"别(?=再|直接|去|搜|查|核|检|复核|独立|翻译|整理|改|修|写|执行|派单|联[网络]))"
+    r"(?!只|仅)(?:\s*(?:再\s*)?直接)?|"
+    r"(?:please )?(?:do not|don't|never|no need to|skip)\b(?! (?:only|just)\b))"
+    r"[^,.;:!?，。；：！？]*?(?=[,.;:!?，。；：！？]|$|只需|只要|直接|改为|但请|\binstead\b)"
+)
+
+
+def _planning_text(text):
+    return _EXCLUDED.sub("", _QUOTED.sub('""', text))
+
+
 def _suggest(text):
-    objective = _QUOTED.sub('""', text)
+    objective = _planning_text(text)
     text, pending, parallel_required = _split_stages(objective)
+    if pending and "code" in _actions(objective[len(text):]):
+        pending.append("implementation")
     actions = _actions(text)
     work = [a for a in actions if a != "direct"]
     last = work[-1] if work else None
