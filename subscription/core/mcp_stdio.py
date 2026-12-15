@@ -14,7 +14,7 @@ import threading
 import time
 
 from coordinator import (MAX_REQUEST_KEY_CHARS, MAX_TASK_UTF8_BYTES, PAIR_PROVIDERS,
-                         Coordinator, InputError, task_size, validate_request_key)
+                         Coordinator, InputError, plan_work, task_size, validate_request_key)
 
 
 # A single task byte may occupy six JSON characters as a Unicode escape.
@@ -24,27 +24,60 @@ _KEY = {"type": "string", "minLength": 1, "maxLength": MAX_REQUEST_KEY_CHARS,
         "description": "Stable nonblank request key. Do not include secrets or task text."}
 _PAIR_KEY = {**_KEY, "description": "Stable nonblank pair key. Do not include secrets or task text."}
 _PAIR_TASK = {"type": "string", "minLength": 1, "maxLength": MAX_TASK_UTF8_BYTES,
-              "description": "Independent, nonblank task text up to 100000 UTF-8 bytes."}
+              "description": "Independent, nonblank task. The 100000 UTF-8 byte limit includes any role prefix."}
+_PLAN = {
+    "objective": {"type": "string", "minLength": 1, "maxLength": 2000,
+                  "description": "Short, sanitized final deliverable. Never include secrets or raw source material."},
+    "tier": {"type": "string", "enum": ["auto", "direct", "specialist", "team"]},
+    "lead": {"type": "string", "enum": ["auto", "codex", "claude", "grok"]},
+    "specialist": {"type": "string", "enum": ["auto", "claude", "grok"]},
+    "sequence": {"type": "string", "enum": ["auto", "parallel", "claude_first", "grok_first"]},
+}
+_ASSIGNMENT = {
+    "type": "object", "additionalProperties": False,
+    "description": "Copy the assignment from collab_plan unchanged. Only send authorized, separate task text.",
+    "properties": {
+        "tier": {"type": "string", "enum": ["specialist", "team"]},
+        "lead": {"type": "string", "enum": ["codex", "claude", "grok"]},
+        "sequence": {"type": "string", "enum": ["single", "parallel", "claude_first", "grok_first"]},
+        "providers": {"type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": True,
+                      "items": {"type": "string", "enum": ["claude", "grok"]}},
+    },
+    "required": ["tier", "lead", "sequence", "providers"],
+}
 _DECISION = {"type": "string", "enum": ["accepted", "rejected"]}
 _REF = {"type": "string", "pattern": "^[0-9a-f]{32}$",
         "description": ("Required for accepted only. Copy review_ref from this member's final collab_result. "
                         "Issuing a reference requires an observed local client exit.")}
 
 TOOLS = [
+    {"name": "collab_plan",
+     "description": ("Plan locally without probing, storing the objective or dispatching. Check the suggestion "
+                     "against the user's intent, risk and permissions. Use tier, lead, specialist or sequence "
+                     "to correct it before dispatch. For direct work do not call another collaboration tool."),
+     "annotations": {"readOnlyHint": True, "openWorldHint": False},
+     "inputSchema": {"type": "object", "properties": _PLAN, "required": ["objective"],
+                     "additionalProperties": False}},
     {"name": "collab_status",
      "description": ("Probe adapter configuration and local activity. Adapters may update local records "
                      "of pre-launch failures. This does not verify login, quota or billing."),
      "annotations": {"readOnlyHint": False, "openWorldHint": True},
-     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+     "inputSchema": {"type": "object", "properties": {
+         "scope": {"type": "string", "enum": ["claude", "grok", "team"],
+                   "description": "Probe only the selected provider, or both for team (default)."}},
+         "additionalProperties": False}},
     {"name": "collab_submit",
      "description": ("Reserve a request locally and send the task to the selected provider once. "
-                     "Check the original request key if uncertain. Never resubmit automatically."),
+                     "Use the assignment for a specialist or one ordered stage. Stage two requires after_key "
+                     "and after_ref from the reviewed first result. No automatic forwarding or resubmission."),
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": {
          "provider": {"type": "string", "enum": ["claude", "grok"]},
          "task": {"type": "string", "minLength": 1, "maxLength": MAX_TASK_UTF8_BYTES,
                   "description": "New tasks for either provider must also fit 100000 UTF-8 bytes; an existing matching request key can still replay its prior receipt."},
-         "request_key": _KEY},
+         "request_key": _KEY, "assignment": _ASSIGNMENT,
+         "after_key": {**_KEY, "description": "First stage request key, only for a second stage."},
+         "after_ref": {**_REF, "description": "Supply the first review_ref only after accepting its content."}},
          "required": ["provider", "task", "request_key"], "additionalProperties": False}},
     {"name": "collab_submit_pair",
      "description": ("Submit two independent tasks once. Claude receives only claude_task and Grok only "
@@ -52,7 +85,7 @@ TOOLS = [
                      "and never resubmit an uncertain request."),
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": {
-         "claude_task": _PAIR_TASK, "grok_task": _PAIR_TASK, "request_key": _PAIR_KEY,
+         "claude_task": _PAIR_TASK, "grok_task": _PAIR_TASK, "request_key": _PAIR_KEY, "assignment": _ASSIGNMENT,
          "independent": {"type": "boolean", "const": True}},
          "required": ["claude_task", "grok_task", "request_key", "independent"], "additionalProperties": False}},
     {"name": "collab_snapshot",
@@ -89,6 +122,7 @@ TOOLS = [
 # Identifiers, task text, review references and arbitrary exception messages
 # must never be included in a diagnostic. Unknown codes stay generic.
 _INPUT_MESSAGES = {
+    "invalid_assignment": "Check the tier, lead, sequence and recipients against collab_plan. Do not dispatch direct work.",
     "invalid_arguments": "Invalid tool or arguments. Check the required fields and values.",
     "input_too_large": f"Each new task must fit {MAX_TASK_UTF8_BYTES} UTF-8 bytes.",
     "request_key_too_long": f"A request key must fit {MAX_REQUEST_KEY_CHARS} characters.",
@@ -97,7 +131,7 @@ _INPUT_MESSAGES = {
     "pair_not_found": "No pair found in this ledger. Check the original pair key. Do not resubmit.",
     "pair_unsettled": "Both members must be settled before review. Check their original jobs.",
     "review_ref_invalid": "Supply a valid review_ref for each accepted member only.",
-    "review_ref_stale": "This reference is no longer valid for this member. For an open pair, review its latest collab_result.",
+    "review_ref_stale": "Review reference missing, stale, mismatched or already used. Check the original tasks.",
     "review_ineligible": "Only a successful member with a current review_ref can be accepted.",
     "review_conflict": "This pair is already closed with different decisions.",
     "no_accepted_content": "Both decisions reject the content. Closure requires at least one acceptance.",
@@ -107,13 +141,23 @@ _INPUT_MESSAGES = {
 def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=None) -> dict:
     if not isinstance(arguments, dict):
         raise InputError("arguments must be an object")
-    if name == "collab_status" and not arguments:
-        return core.status()
-    if name == "collab_submit" and set(arguments) == {"provider", "task", "request_key"}:
+    if name == "collab_plan" and "objective" in arguments and arguments.keys() <= _PLAN.keys():
+        return plan_work(**arguments)
+    if name == "collab_status" and arguments.keys() <= {"scope"}:
+        return core.status(**arguments)
+    if name in ("collab_submit", "collab_submit_pair") and "assignment" in arguments:
+        if not isinstance(arguments["assignment"], dict):
+            raise InputError("invalid assignment", code="invalid_assignment")
+    if name == "collab_submit" and arguments.keys() - {"assignment", "after_key", "after_ref"} == {
+            "provider", "task", "request_key"}:
+        if {"after_key", "after_ref"} & arguments.keys() and not (
+                isinstance(arguments.get("after_key"), str) and isinstance(arguments.get("after_ref"), str)):
+            raise InputError("invalid handoff", code="review_ref_invalid")
         return core.submit(**arguments)
     if name in ("collab_submit_pair", "collab_snapshot", "collab_review_and_finish"):
         validate_request_key(arguments.get("request_key"))
-    if name == "collab_submit_pair" and set(arguments) == {"claude_task", "grok_task", "request_key", "independent"}:
+    if name == "collab_submit_pair" and arguments.keys() - {"assignment"} == {
+            "claude_task", "grok_task", "request_key", "independent"}:
         if arguments["independent"] is not True:
             raise InputError("pair tasks must be independent")
         for provider in PAIR_PROVIDERS:
@@ -168,10 +212,17 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.2.3"},
-                      "instructions": ("Coordinate the user's task: perform substantive work yourself, "
-                          "assign suitable independent work or verification to Claude and Grok, and retrieve "
-                          "and assess their actual results. Share only task-relevant information, use a unique "
+                      "serverInfo": {"name": "local-collaboration", "version": "0.3.0"},
+                      "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
+                          "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
+                          "Check the tier against actual risk and dependencies. Direct means no dispatch. "
+                          "For specialist work probe only its provider. For complex work use team (Claude and Grok). "
+                          "Pass the scope to collab_status and the unchanged assignment to submissions. "
+                          "The lead proposes the approach. Codex owns execution, checks and final decisions. "
+                          "Send a separate task per recipient. Use collab_submit for single or ordered work. "
+                          "Only after reviewing and accepting stage one, provide after_key and its latest "
+                          "review_ref as after_ref for stage two. Never forward unapproved material. "
+                          "Share only task-relevant information, use a unique "
                           "request key for each task, and never automatically resubmit uncertain requests. "
                           "Use collab_submit_pair only for independent tasks. Read collab_snapshot with the "
                           "pair key and collab_result with each member key. Review actual final output before "

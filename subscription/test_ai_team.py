@@ -761,6 +761,26 @@ class EntryPointTests(unittest.TestCase):
             result = json.loads(completed.stdout.strip())
             self.assertIn("tools", result["result"])
 
+    def test_plan_over_stdio_without_clients_or_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            command = [sys.executable, "-B", str(Path(ai_team.__file__)), "serve",
+                       "--data-dir", tmp, "--claude-cli", "missing-claude-test",
+                       "--grok-cli", "missing-grok-test"]
+            calls = [{"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                     {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                         "name": "collab_plan", "arguments": {"objective": "先调研再撰写报告"}}}]
+            payload = "".join(json.dumps(call) + "\n" for call in calls)
+            result = subprocess.run(command, input=payload, text=True, encoding="utf-8",
+                                    capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0)
+            replies = {r["id"]: r["result"] for r in map(json.loads, result.stdout.splitlines())}
+            self.assertEqual(replies[1]["serverInfo"]["version"], "0.3.0")
+            plan = replies[2]["structuredContent"]
+            self.assertEqual(plan["assignment"], dict(tier="team", lead="claude",
+                             sequence="grok_first", providers=["grok", "claude"]))
+            self.assertFalse(plan["dispatched"])
+            self.assertNotIn("撰写", json.dumps(plan, ensure_ascii=False))
+
 
 class CodexRegistryTests(unittest.TestCase):
     def test_official_json_array_is_checked_without_logging_existing_entries(self):

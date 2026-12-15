@@ -8,8 +8,9 @@ permissions, model identity, subscriptions, or billing.
 
 The isolated core offers a SQLite at-most-once reservation and a minimal MCP
 stdio front end. The database stores request keys, input hashes, task IDs,
-providers, status, adapter job IDs, pair membership, random review references
-and content decisions. It does not persist task text or response text.
+providers, status, adapter job IDs, pair membership, optional assignment choices,
+handoff links, random review references and content decisions. It does not
+persist planning objectives, task text or response text.
 Users must choose the database path; its directory permissions and lifecycle
 are their responsibility. Request keys and adapter job IDs can themselves
 contain sensitive information, so do not place secrets or private text in
@@ -54,12 +55,25 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.2.3
+## Tool behavior in MCP 0.3.0
+
+`collab_plan` uses local, deterministic rules to propose a tier, lead, recipients,
+roles and order. It never checks accounts or dispatches. The host checks user
+intent and permissions, probes the proposed scope via `collab_status` and passes
+the validated `assignment` to the original submission tools. Omit it only for
+legacy calls. Each recipient gets a fixed role prefix and its own task. The
+100,000-byte limit includes the prefix.
+
+For an ordered pair, submit each stage separately. After inspecting an eligible
+first result, use its request key and latest review reference as `after_key` and
+`after_ref`. The second reservation consumes the reference atomically. The
+caller selects any approved excerpts to include. A reference cannot authorize a
+second continuation, and no response text is forwarded automatically.
 
 `collab_check` and `collab_snapshot` open the ledger read-only and do not poll
 adapters. Their snapshots may be stale. `collab_status` can persist pending
 pre-launch failures. `collab_result` can update state and invalidate or
-replace a review reference. Only the first two tools advertise a read-only
+replace a review reference. Only planning and the two stored lookups advertise a read-only
 hint. Hosts decide how to handle [MCP annotations](https://modelcontextprotocol.io/specification/2025-11-25/schema#toolannotations).
 Invalid calls return fixed [error codes](../README.md#请求错误码) in
 `structuredContent.error` and a short message in `content`.

@@ -18,6 +18,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .routing import make_plan
+else:
+    from routing import make_plan
+
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 if __package__ and "." in __package__:
@@ -118,6 +123,46 @@ def task_size(task: object, *, allow_historical: bool = False) -> int:
 
 def _canonical(value: dict) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def plan_work(objective: str, **options) -> dict:
+    """Plan locally. No ledger write, adapter probe, dispatch or echoed objective."""
+    try:
+        route = make_plan(objective, **options)
+    except ValueError:
+        raise InputError("invalid plan", code="invalid_assignment") from None
+    roles = route.pop("roles")
+    scope = {"direct": "none", "single": next(iter(route["providers"]), "none")}
+    return {"assignment": route, "roles": roles,
+            "scope": scope.get(route["sequence"], "team"), "dispatched": False}
+
+
+def _roles(assignment: dict) -> dict:
+    """Rebuild trusted instructions from fixed choices, never from a caller's role text."""
+    if isinstance(assignment, dict):
+        providers = assignment.get("providers")
+        if isinstance(providers, list) and len(providers) in (1, 2):
+            route = plan_work("Work", tier=assignment.get("tier"), lead=assignment.get("lead"),
+                              specialist=providers[0] if len(providers) == 1 else "auto",
+                              sequence=assignment.get("sequence") if len(providers) == 2 else "auto")
+            if route["assignment"] == assignment:
+                return route["roles"]
+    raise InputError("invalid assignment", code="invalid_assignment")
+
+
+def _assigned_text(provider: str, role: str, task: str) -> str:
+    text = f"{provider.title()} role: {role}\nRespect the requested output format.\n\nTask:\n{task}"
+    task_size(text)
+    return text
+
+
+def _routed_digest(digest, assignment, after_key=None, after_ref=None):
+    # Preserve old receipts and bind new keys to both the assignment and any
+    # approved handoff. The generated wording may change between releases.
+    if assignment is None:
+        return digest
+    inputs = dict(digest=digest, assignment=assignment, after_key=after_key, after_ref=after_ref)
+    return hashlib.sha256(_canonical(inputs).encode()).hexdigest()
 
 
 def _proved_grok_prelaunch_abort(adapter: object, task_id: str, job_id: str) -> bool:
@@ -261,19 +306,27 @@ class Coordinator:
                 request_key TEXT NOT NULL UNIQUE, review_ref TEXT, decision TEXT,
                 PRIMARY KEY(batch_id, provider)
             )""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS work_assignments (
+                request_key TEXT PRIMARY KEY, assignment TEXT NOT NULL,
+                after_key TEXT UNIQUE, review_ref TEXT
+            )""")
 
-    def status(self) -> dict:
+    def status(self, scope="team") -> dict:
+        if scope not in ("claude", "grok", "team"):
+            raise InputError("invalid scope")
+        selected = PAIR_PROVIDERS if scope == "team" else (scope,)
         # Status is separately bounded per provider; a hung provider cannot
         # prevent a different provider or the coordinator from proceeding.
         values = {name: {"configured": name in self.adapters and name not in self._unconfigured_providers,
                          "ready": None if name in self.adapters and name not in self._unconfigured_providers else False,
                          "verification": "not_verified"}
-                  for name in ("claude", "grok")}
+                  for name in selected}
         for name, code in self._setup_issues.items():
-            values[name]["setup_issue"] = code
+            if name in values:
+                values[name]["setup_issue"] = code
         finished = {}
         observations = {}
-        for name in ("claude", "grok"):
+        for name in selected:
             probe = getattr(self.adapters.get(name), "status", None)
             slot = self._status_slots[name]
             if not callable(probe) or not slot.acquire(blocking=False):
@@ -321,13 +374,28 @@ class Coordinator:
                 values[name].pop("loggedIn", None)
         return {"providers": values}
 
+    @staticmethod
+    def _assignment(conn, key):
+        # The pair parent owns the assignment. Child receipts can recover it
+        # after a restart without storing another copy of the plan.
+        row = conn.execute("""SELECT assignment FROM work_assignments
+            WHERE request_key=? OR request_key=(
+                SELECT parent.request_key FROM pair_members m JOIN requests parent
+                ON parent.task_id=m.batch_id WHERE m.request_key=? AND parent.provider='pair'
+            )""", (key, key)).fetchone()
+        if not row:
+            return {}
+        assignment = json.loads(row["assignment"])
+        _roles(assignment)
+        return {"assignment": assignment}
+
     def get(self, request_key: str) -> dict:
         validate_request_key(request_key)
         with self._read_db(timeout=10) as conn:
             row = conn.execute("SELECT task_id, provider, status, job_id, reason FROM requests WHERE request_key = ?", (request_key,)).fetchone()
-        if row is None:
-            return {"status": "not_found"}
-        result = dict(row)
+            if row is None:
+                return {"status": "not_found"}
+            result = {**dict(row), **self._assignment(conn, request_key)}
         if result.get("status") == "incomplete" and result.get("reason") == "truncated_output":
             result.update(execution_status="succeeded", truncated=True)
         # 'dispatching' could be a live dispatch or a dead process. Either way,
@@ -345,8 +413,22 @@ class Coordinator:
         digest = hashlib.sha256(_canonical({"provider": provider, "task": task}).encode("utf-8")).hexdigest()
         return size, digest
 
-    def submit(self, provider: str, task: str, request_key: str) -> dict:
+    def submit(self, provider: str, task: str, request_key: str, *, assignment=None,
+               after_key=None, after_ref=None) -> dict:
         size, digest = self._validate(provider, task, request_key, allow_historical=True)
+        second = False
+        if assignment is not None:
+            roles = _roles(assignment)
+            if assignment["sequence"] == "parallel" or provider not in assignment["providers"]:
+                raise InputError("wrong assignee", code="invalid_assignment")
+            second = provider != assignment["providers"][0]
+        if second:
+            validate_request_key(after_key)
+            if not isinstance(after_ref, str) or not re.fullmatch(r"[0-9a-f]{32}", after_ref):
+                raise InputError("handoff needs review", code="review_ref_invalid")
+        elif after_key is not None or after_ref is not None:
+            raise InputError("unexpected handoff", code="invalid_assignment")
+        digest = _routed_digest(digest, assignment, after_key, after_ref)
         task_id = uuid.uuid4().hex
         with self._db() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -356,6 +438,7 @@ class Coordinator:
                     raise InputError("request_key already used for different input", code="request_key_conflict")
                 replay = dict(old)
                 replay.pop("digest", None)
+                replay.update(self._assignment(conn, request_key))
                 replay["replayed"] = True
                 if replay["status"] == "dispatching":
                     replay["status"] = "submission_uncertain"
@@ -365,9 +448,26 @@ class Coordinator:
             # replay their original receipt without starting new work.
             if size > MAX_TASK_UTF8_BYTES:
                 raise InputError("task exceeds UTF-8 byte limit", code="input_too_large")
+            if assignment is not None:
+                task = _assigned_text(provider, roles[provider], task)
+                if second:
+                    # Check and consume the reviewed first result in the same
+                    # transaction as the second reservation. No automatic forwarding.
+                    consumed = conn.execute("""UPDATE work_assignments SET review_ref=NULL
+                        WHERE request_key=? AND review_ref=? AND assignment=?
+                        AND EXISTS (SELECT 1 FROM requests WHERE request_key=?
+                                    AND provider=? AND status='succeeded')""",
+                        (after_key, after_ref, _canonical(assignment), after_key, assignment["providers"][0]))
+                    if not consumed.rowcount:
+                        raise InputError("review first stage", code="review_ref_stale")
+                conn.execute("INSERT INTO work_assignments(request_key,assignment,after_key) VALUES (?,?,?)",
+                             (request_key, _canonical(assignment), after_key))
             conn.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'dispatching', NULL, NULL)",
                          (request_key, digest, task_id, provider))
-        return self._dispatch(provider, task, request_key, task_id)
+        receipt = self._dispatch(provider, task, request_key, task_id)
+        if assignment is not None:
+            receipt["assignment"] = assignment
+        return receipt
 
     def _dispatch(self, provider: str, task: str, request_key: str, task_id: str) -> dict:
         adapter = self.adapters.get(provider)
@@ -412,13 +512,18 @@ class Coordinator:
         return {"task_id": task_id, "provider": provider, "status": status, "job_id": job_id, "reason": reason, "replayed": False}
 
     def submit_pair(self, claude_task: str, grok_task: str, request_key: str,
-                    independent: bool, *, slots=None) -> dict:
+                    independent: bool, *, slots=None, assignment=None) -> dict:
         """Commit both reservations together. Only the creator may start either leg."""
         if independent is not True:
             raise InputError("independent tasks required")
         tasks = {"claude": claude_task, "grok": grok_task}
         validated = {p: self._validate(p, tasks[p], request_key) for p in PAIR_PROVIDERS}
         digest = hashlib.sha256(_canonical({p: validated[p][1] for p in PAIR_PROVIDERS}).encode()).hexdigest()
+        if assignment is not None:
+            roles = _roles(assignment)
+            if assignment["sequence"] != "parallel":
+                raise InputError("independent team required", code="invalid_assignment")
+            digest = _routed_digest(digest, assignment)
         jobs = {}
         with self._db() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -430,12 +535,16 @@ class Coordinator:
                 # The parent occupies the ordinary request namespace too. A
                 # previous single-submit client cannot spend the same key again.
                 batch = uuid.uuid4().hex
+                if assignment is not None:
+                    tasks = {p: _assigned_text(p, roles[p], tasks[p]) for p in PAIR_PROVIDERS}
+                    conn.execute("INSERT INTO work_assignments(request_key,assignment) VALUES (?,?)",
+                                 (request_key, _canonical(assignment)))
                 conn.execute("INSERT INTO requests VALUES (?,?,?,'pair','pair_registered',NULL,NULL)",
                              (request_key, digest, batch))
                 for p in PAIR_PROVIDERS:
                     key, ident = f"pair-{batch}-{p}", uuid.uuid4().hex
                     conn.execute("INSERT INTO requests VALUES (?,?,?,?,'dispatching',NULL,NULL)",
-                                 (key, validated[p][1], ident, p))
+                                 (key, _routed_digest(validated[p][1], assignment), ident, p))
                     conn.execute("INSERT INTO pair_members(batch_id,provider,request_key) VALUES(?,?,?)",
                                  (batch, p, key))
                     jobs[p] = (key, ident)
@@ -498,11 +607,12 @@ class Coordinator:
         """Read only the last saved receipts, without adapter calls or output."""
         with self._read_db(timeout=2) as conn:
             state, members = self._batch_rows(conn, request_key)
+            assignment = self._assignment(conn, request_key)
         for item in members.values():
             item.pop("review_ref")
             if item["status"] == "dispatching":
                 item["status"] = "submission_uncertain"
-        return {"status": state, "members": members, "refreshed": False}
+        return {"status": state, "members": members, "refreshed": False, **assignment}
 
     def review_and_finish(self, request_key: str, claude_decision: str, grok_decision: str,
                           claude_ref=None, grok_ref=None) -> dict:
@@ -585,6 +695,8 @@ class Coordinator:
             with self._db() as conn:
                 conn.execute("UPDATE pair_members SET review_ref=NULL WHERE request_key=? "
                              "AND decision IS NULL AND review_ref IS NOT NULL", (request_key,))
+                conn.execute("UPDATE work_assignments SET review_ref=NULL WHERE request_key=? "
+                             "AND review_ref IS NOT NULL", (request_key,))
             return _result_unavailable(current, reason)
 
         poll = getattr(adapter, "poll", None) if adapter is not None else None
@@ -649,9 +761,16 @@ class Coordinator:
                 if conn.execute("UPDATE pair_members SET review_ref=? WHERE request_key=? AND decision IS NULL",
                                 (ticket, request_key)).rowcount:
                     review_ref = ticket
+                route = current.get("assignment", {})
+                if (route.get("sequence") == provider + "_first" and
+                        conn.execute("""UPDATE work_assignments SET review_ref=? WHERE request_key=?
+                            AND NOT EXISTS (SELECT 1 FROM work_assignments WHERE after_key=?)""",
+                                     (ticket, request_key, request_key)).rowcount):
+                    review_ref = ticket
             elif actual == "succeeded":
                 conn.execute("UPDATE pair_members SET review_ref=NULL WHERE request_key=? AND decision IS NULL",
                              (request_key,))
+                conn.execute("UPDATE work_assignments SET review_ref=NULL WHERE request_key=?", (request_key,))
         if actual != observed and actual in terminals:
             if actual == "succeeded":
                 return _result_unavailable({**current, "status": actual}, "provider_state_inconsistent")

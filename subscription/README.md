@@ -153,15 +153,50 @@ python legacy_reconcile.py release <账本路径> <私有对账单路径> --atte
 
 某一家没有启动时，状态接口的 `setup_issue` 会给出固定原因码，包括 `cli_not_found`（找不到客户端）、`invalid_configuration`（模型、思考强度等参数不合法）、`unsafe_ledger_permissions`（账本所有者或权限不符合要求，或访问被拒绝）、`local_state_unavailable`（本地目录或数据库不可用）或 `session_evidence_model_invalid`。原因码不含路径和错误原文。
 
+## 自动分工
+
+0.3.0 增加本地规划工具 `collab_plan`。简单请求由 Codex 直接答。需要协作时，Codex 用一句脱敏的任务目标生成建议。规划工具不探测账号、不提交任务，也不把目标写入任务账本。客户端自身可能保留工具调用记录。
+
+例如，调用 `collab_plan` 时传入以下参数。
+
+```json
+{"objective": "先查证两个来源，再写报告"}
+```
+
+返回结果中的 `assignment` 如下。另有各自的工作职责 `roles`、状态检查范围 `scope` 和 `dispatched: false`。
+
+```json
+{"tier": "team", "lead": "claude", "providers": ["grok", "claude"], "sequence": "grok_first"}
+```
+
+| 规划参数 | 用法 |
+| --- | --- |
+| `objective` | 必填。用不超过 2,000 个字符说明想得到的成果，别粘贴原始材料、账号或私人信息。 |
+| `tier` | `direct` 直接答、`specialist` 只找一家、`team` 三家分工。 |
+| `lead` | `codex`、`claude` 或 `grok`。组长必须参与任务。 |
+| `specialist` | 二级指定 `claude` 或 `grok`。例如由 Codex 领队，只让 Claude 校对。 |
+| `sequence` | 三级可选 `parallel`、`grok_first`、`claude_first`。前一步的结果会影响后一步时按顺序执行。 |
+
+可选项默认 `auto`。建议基于中英文任务描述，可能误判。Codex 根据用户指示、授权范围、实际风险和依赖核对建议，必要时在提交前调整参数。规划不会授予联网、文件访问或额外付费权限。普通文字客户端无法获取原始来源时，应由主控提供获准分享的资料或说明证据不足。
+
+- **直接答**。返回 `scope=none` 时不再查状态或派单。
+- **单家或并行**。把其余范围传给 `collab_status` 的 `scope`，可选 `claude`、`grok` 或 `team`。省略时仍检查两家。按 `roles` 分别编写任务，只将 `assignment` 对象原样随 `collab_submit` 或 `collab_submit_pair` 传入。服务给每个成员加上自己的职责说明，不转发规划目标和另一份任务。
+- **按顺序**。上例先用 `collab_submit` 提交给 Grok。用 `collab_result` 取回第一步，核对内容、证据和本机退出状态。确认采纳后，第二次 `collab_submit` 给 Claude，使用新的请求键和相同的 `assignment`，并传入 `after_key`（第一步请求键）和 `after_ref`（第一步最新的 `review_ref`）。自行选择已获准分享的内容写入第二份任务。系统不会把上一份回答自动转给下一家。
+
+第一步未完成、拒答、截断或未确认退出时，不能推进第二步。重复读取可能换发或撤销旧回执。第二步一经登记即消耗回执，即使客户端没有成功启动也不自动重发。需要在成稿后独立复核的，等成稿完成后再规划该阶段。回执只能核对交接条件，判断内容是否正确仍由 Codex 负责。
+
+新请求的分工随原请求保留，查询使用 `collab_check` 或 `collab_snapshot`。不要用同一请求键更换组长、顺序或任务。旧请求不自动加上新职责，老客户端省略 `assignment` 时仍按原方式提交，无法自动获得分工和交接检查。升级时同步更新[规则模板](CODEX_GLOBAL_RULES.md)。
+
 ## 双家协作流程
 
-MCP 0.2.3 保留原有单家工具。两项工作互不依赖、两家都可用时，主控可以用以下流程。若第二项要用第一项的结果，仍须分步提交。
+两项工作互不依赖、两家都可用时，主控可以用以下流程。若第二项要用第一项的结果，仍须分步提交。
 
-1. 调用 `collab_submit_pair`。每家只收到自己对应的任务，每份最多 100,000 个 UTF-8 字节。下面是示例参数，实际新任务请换用唯一、不含私人信息的批次标识。
+1. 调用 `collab_submit_pair`。每家只收到自己对应的任务，每份含职责说明最多 100,000 个 UTF-8 字节。下面是示例参数，实际新任务请换用唯一、不含私人信息的批次标识。
 
    ```json
    {
      "request_key": "example-check-001",
+     "assignment": {"tier": "team", "lead": "codex", "providers": ["claude", "grok"], "sequence": "parallel"},
      "independent": true,
      "claude_task": "计算 13、21、8、5 的中位数，给出排序过程。",
      "grok_task": "独立计算 13、21、8、5 的中位数，给出排序过程。"
@@ -183,12 +218,13 @@ MCP 0.2.3 保留原有单家工具。两项工作互不依赖、两家都可用�
 | `input_too_large` / `request_key_too_long` | 每份新任务最多 100,000 个 UTF-8 字节，标识最多 200 个字符。 |
 | `request_key_conflict` / `provider_mismatch` | 核对原请求内容及供应商，保留原记录。 |
 | `pair_not_found` / `pair_unsettled` | 检查原账本和批次，等两家状态明确，不补发。 |
-| `review_ref_invalid` / `review_ref_stale` | 仅采纳的成员需要回执。若已过期，重新读取原任务的回答并核对。 |
+| `invalid_assignment` | 检查分工、参与者与顺序是否匹配。不能对直接答复派单。 |
+| `review_ref_invalid` / `review_ref_stale` | 核对采纳或交接所用的最新回执。若已消耗，只查原任务，不另发新单。 |
 | `review_ineligible` / `review_conflict` | 检查成员是否成功、是否已经结项，不覆盖既有决定。 |
 | `no_accepted_content` | 两份都不采纳时不能结项，不为结项勉强采纳。 |
 | `invalid_arguments` | 检查工具名、必填字段及类型。 |
 
-只有 `collab_check` 和 `collab_snapshot` 标注为只读。`collab_status` 可能补记启动前的失败，`collab_result` 会更新状态并可能更换或撤销验收回执。实际审批由宿主控制。
+`collab_plan`、`collab_check` 和 `collab_snapshot` 标注为只读。`collab_status` 可能补记启动前的失败，`collab_result` 会更新状态并可能更换或撤销验收回执。实际审批由宿主控制。
 
 ## 状态与结果
 
