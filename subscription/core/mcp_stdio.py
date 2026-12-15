@@ -213,7 +213,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.3.3"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.3.4"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Before dispatch, check what each recipient may receive. Higher risk does not expand "

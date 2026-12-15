@@ -55,7 +55,7 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.3.3
+## Tool behavior in MCP 0.3.4
 
 `collab_plan` uses local, deterministic rules to propose a tier, lead, recipients,
 roles and order. It never checks accounts or dispatches. The host checks user

@@ -211,8 +211,6 @@ class WindowsSyntheticFilesTests(unittest.TestCase):
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.assertEqual(p.returncode, 0)
         self.session = str(uuid.uuid4())
-        self.parent = self.profile / "sessions" / quote(str(self.work), safe="")
-        self.session_dir = self.parent / self.session
 
     def owner(self, path):
         logical = Path(str(path)[4:]) if str(path).startswith("\\\\?\\") else path
@@ -253,9 +251,16 @@ class WindowsSyntheticFilesTests(unittest.TestCase):
                 acl._kernel.LocalFree(descriptor)
             self.assertTrue(handles._kernel.CloseHandle(handle))
 
+    def session_path(self):
+        return self.profile / "sessions" / quote(str(self.work), safe="") / self.session
+
     def create_records(self):
-        self.session_dir.mkdir(parents=True)
-        for path in (self.profile / "sessions", self.parent, self.session_dir):
+        # Encoding the working directory can push even a short fixture over
+        # MAX_PATH. Use the same extended paths for setup, checks and cleanup.
+        self.session_dir = evidence._extended(self.session_path())
+        for path in (self.session_dir.parent.parent, self.session_dir.parent, self.session_dir):
+            path.mkdir()
+            self.addCleanup(path.rmdir)
             self.owner(path)
         for name, value in (("summary.json", {"info": {"id": self.session, "cwd": str(self.work)},
                                                "current_model_id": "grok-4.7", "reasoning_effort": "xhigh",
@@ -263,6 +268,7 @@ class WindowsSyntheticFilesTests(unittest.TestCase):
                             ("usage.json", {"session": {"primaryModelId": "grok-4.7",
                                                        "modelUsage": {"grok-4.7-build": {"inputTokens": 2}}}})):
             p = self.session_dir / name
+            self.addCleanup(p.unlink, missing_ok=True)
             p.write_text(json.dumps(value), encoding="utf-8")
             self.owner(p)
 
@@ -341,41 +347,23 @@ class WindowsSyntheticFilesTests(unittest.TestCase):
         self.assertTrue(target.exists()); self.assertTrue(usage.exists())
 
     def test_long_windows_path_uses_extended_handles(self):
-        # Keep the work path under 255 encoded bytes while forcing the final
-        # metadata path past the legacy MAX_PATH boundary.
-        original_work = self.work
-        self.work = self.root / ("w" * 100)
-        self.work.mkdir(); self.owner(self.work)
-        proc = subprocess.run(["icacls.exe", str(self.work), "/inheritance:r", "/grant:r",
-                               "*" + self.sid + ":(OI)(CI)F"],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.assertEqual(proc.returncode, 0)
-        self.parent = self.profile / "sessions" / quote(str(self.work), safe="")
-        self.session_dir = self.parent / self.session
-        self.assertGreater(len(str(self.session_dir / "summary.json")), 260)
+        # Keep the original 100-character work name where possible. Push
+        # both files past MAX_PATH, respecting the encoded component limit.
+        session = self.session_path()
+        space = 255 - len(session.parent.name)
+        extra = min(space, max(99, 261 - len(str(session / "usage.json"))))
+        if extra > 0:
+            self.work = self.root / ("w" * (1 + extra))
+            self.work.mkdir()
+            self.owner(self.work)
+            self.acl_change(self.work, "/inheritance:r", "/grant:r", "*" + self.sid + ":(OI)(CI)F")
+        for name in ("summary.json", "usage.json"):
+            self.assertGreater(len(str(self.session_path() / name)), 260)
         self.assertTrue(evidence.preflight(str(self.profile), str(self.work), self.session))
-        extended_session = evidence._extended(self.session_dir)
-        try:
-            extended_session.mkdir(parents=True)
-            for path in (self.profile / "sessions", self.parent, self.session_dir):
-                self.owner(evidence._extended(path))
-            for name, value in (("summary.json", {"info": {"id": self.session, "cwd": str(self.work)},
-                                                  "current_model_id": "grok-4.7", "reasoning_effort": "xhigh"}),
-                                ("usage.json", {"session": {"primaryModelId": "grok-4.7",
-                                                           "modelUsage": {"grok-4.7-build": {"inputTokens": 2}}}})):
-                p = evidence._extended(self.session_dir / name)
-                p.write_text(json.dumps(value), encoding="utf-8")
-                self.owner(p)
-            out = evidence.collect(str(self.profile), str(self.work), self.session, "grok-4.7", "xhigh",
-                                   preflight_ok=True, process_exit_confirmed=True)
-            self.assertEqual(out["client_evidence_status"], "matched")
-        finally:
-            for name in ("summary.json", "usage.json"):
-                evidence._extended(self.session_dir / name).unlink(missing_ok=True)
-            extended_session.rmdir()
-            evidence._extended(self.parent).rmdir()
-            (self.profile / "sessions").rmdir()
-            self.work = original_work
+        self.create_records()
+        out = evidence.collect(str(self.profile), str(self.work), self.session, "grok-4.7", "xhigh",
+                               preflight_ok=True, process_exit_confirmed=True)
+        self.assertEqual(out["client_evidence_status"], "matched")
 
 
 if __name__ == "__main__":
