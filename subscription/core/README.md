@@ -55,12 +55,16 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.3.4
+## Tool behavior in MCP 0.3.5
 
 `collab_plan` uses local, deterministic rules to propose a tier, lead, recipients,
 roles and order. It never checks accounts or dispatches. The host checks user
 intent and permissions, probes the proposed scope via `collab_status` and passes
-the validated `assignment` to the original submission tools. Omit it only for
+the validated `assignment` to the original submission tools. The top-level
+`rule_matched` flag describes the input text before overrides. If false,
+the host should assess the request locally. With automatic choices the
+fallback is a non-dispatchable direct plan. Explicit overrides still apply.
+Keep this flag outside `assignment` to preserve replay compatibility. Omit it only for
 legacy calls. Each recipient gets a fixed role prefix and its own task. The
 100,000-byte limit includes the prefix.
 

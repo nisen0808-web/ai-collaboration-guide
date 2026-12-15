@@ -1,13 +1,13 @@
-# Codex + Claude + Grok 本机协作 · 0.3.4 测试版
+# Codex + Claude + Grok 本机协作 · 0.3.5 测试版
 
 [![客户端离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml)
 [![API 示例离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml)
 
-**[下载 0.3.4 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.3.4.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.3.4/subscription/CODEX_SETUP.md) · [发布说明](https://github.com/nisen0808-web/ai-collaboration-guide/releases/tag/v0.3.4) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.3.4/subscription/EVIDENCE.md)
+**[下载 0.3.5 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.3.5.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.3.5/subscription/CODEX_SETUP.md) · [发布说明](https://github.com/nisen0808-web/ai-collaboration-guide/releases/tag/v0.3.5) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.3.5/subscription/EVIDENCE.md)
 
-**本次更新**　修复了 Windows 临时目录较深时 4 项 Grok 离线测试报错的问题。在相同目录深度下连续跑了 5 轮，每轮 633 项通过、21 项按环境跳过、0 项失败。继续使用 v0.3.3 无需重装，连接回执仍显示 `0.3.3`。下文的 `0.3.4` 版本检查适用于新装或已升级到本版的连接。
+**本次更新**　补上了长推、周报、PR 审查和仓库维护检查的分工规则。预览现在会告诉 Codex 哪些任务没识别出来。旧连接可继续使用原版，升级后请核对回执为 `0.3.5`。
 
-复现本版请使用上面的 ZIP 或检出 `v0.3.4`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
+复现本版请使用上面的 ZIP 或检出 `v0.3.5`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
 
 把仓库链接和下面的[配置说明](#直接交给你的-codex)发给你电脑上的 Codex。配置完成后，你只需说明想拿到什么结果。**按任务选组长、自动分工。** 小事直接答，需要一项专长就找一家，复杂项目再让三家配合。
 
@@ -25,7 +25,7 @@
 请在这台电脑上帮我配置 Codex、Claude 和 Grok 协作。
 仓库 https://github.com/nisen0808-web/ai-collaboration-guide
 
-请使用固定标签 v0.3.4 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
+请使用固定标签 v0.3.5 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
 先检查已有协作服务、在途任务和规则。如已有服务，先核对版本，不要重复注册。
 将完整源码放在我同意长期保留的目录，不要覆盖正在使用的版本。
 缺少软件时，请从官方渠道指导我安装。
@@ -147,9 +147,18 @@ python ai_team.py install --grok-model "<Grok 模型 ID>"
 | --- | --- | --- |
 | 一级 · 直接完成 | 简单问题、计算、短句翻译 | Codex 直接答，不查询协作者状态，不派单。 |
 | 二级 · 一家协助 | 整理或翻译已有材料、核对单个公开来源 | 材料整理优先 Claude，来源比对优先 Grok。只查所选一家，Codex 核对结果。 |
-| 三级 · 三家协作 | 编程改动、多源研究、复杂交付、独立复核 | 按主要成果选组长。两项互不依赖就并行，需要前一份结果就分步执行。 |
+| 三级 · 三家协作 | 编程与代码审查、文章和周报写作、多源研究、复杂交付、独立复核 | 按主要成果选组长。两项互不依赖就并行，需要前一份结果就分步执行。 |
 
 例如，“先核实来源，再写报告，最后独立复核”由 Claude 领队。Grok 先核对获准分享的材料，Codex 确认结果后再交给 Claude 起草。预览把成稿后的独立复核列在 `follow_up`，由 Codex 在成稿后单独安排。服务不会自动转发上一家的回答。
+
+| 你说的话 | 默认分工建议 |
+| --- | --- |
+| “帮我写这周的周报”“写一篇关于开源软件的长推” | Claude 领队，三家协作。若需先查资料，请说清先后顺序。 |
+| “review this PR”“这个 PR 帮我审查一下”“看看仓库有什么要更新” | Codex 领队，三家协作。 |
+| “翻译 PR 描述”“整理已有周报” | 由 Claude 协助。 |
+| “怎么写周报” | Codex 直接答。 |
+
+**没识别出任务时**，`collab_plan` 会返回 `rule_matched: false`。自动预览此时不会派单。Codex 需结合上下文重新判断，必要时明确指定分工再预览。这个标记只表示原始文字是否命中规则，不改变你明确指定的分工。
 
 分工建议来自本地中英文规则，Codex 负责结合上下文纠正。选为组长不会增加账号权限或开放联网功能。公开版客户端接收文字任务，资料获取、执行代码和实际验证由 Codex 在授权范围内负责。只把允许分享的内容分别交给对应成员，不能把分工建议当成已经执行。详见[分工与分步派单](subscription/README.md#自动分工)。
 
@@ -198,7 +207,7 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 
 ## 升级与停用
 
-- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.3.4`，工具列表应包含 `collab_plan`。从 0.2.x 升级时，在你原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，避免旧规则仍要求每次都派给两家。旧请求继续按原标识查询，不必重新注册或重发。
+- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.3.5`，工具列表应包含 `collab_plan`。从 0.2.x 升级时，在你原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，避免旧规则仍要求每次都派给两家。旧请求继续按原标识查询，不必重新注册或重发。
 - **升级前**，先在独立目录检查新版。等在途任务安全结束，备份现有配置，核对服务指向的代码、模型参数、数据目录与规则，再更新原连接并重载。保留原账本，避免两套服务同时派单。
 - **停用前**，等在途任务结束。只移除自己选择添加的协作规则，再在 Codex 中停用对应的 MCP 连接。保留其他服务和指令。注册仍指向源码目录时不要直接删除目录。[Codex MCP 管理](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 

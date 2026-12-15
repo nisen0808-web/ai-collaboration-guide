@@ -1,11 +1,11 @@
-# 本机 AI 协作（0.3.4 测试版）
+# 本机 AI 协作（0.3.5 测试版）
 
 首次使用或希望让新项目默认尝试协作，请先看 [Codex 首次配置指南](CODEX_SETUP.md)。
 其中包括官方登录、连接验证和经使用者选择后合并的[通用规则模板](CODEX_GLOBAL_RULES.md)。
 
 让主控 AI 先处理任务，再分别邀请使用者自己的 Claude 和 Grok 协作，并检查各自结果。每个人使用自己的官方客户端和账号；程序不要求使用者生成或向主控提供 API 密钥。
 
-**当前是 0.3.4 测试版。** 本次修复 Windows 离线测试创建长路径模拟会话时的错误。客户端派单、证据读取和权限检查逻辑保持不变。早期版本在 Windows 上完成过两家的简短真实任务。当前版本的测试范围和限制见[验证记录](EVIDENCE.md)。离线测试不能证明真实账号可用，跨平台与异常恢复也未完整验收。
+**当前是 0.3.5 测试版。** 新版能识别长推、周报、PR 审查和仓库维护检查，并在分工预览中标记未命中的目标。早期版本在 Windows 上完成过两家的简短真实任务。当前版本的测试范围和限制见[验证记录](EVIDENCE.md)。离线测试不能证明真实账号可用，跨平台与异常恢复也未完整验收。
 
 ## 使用方式
 
@@ -163,7 +163,7 @@ python legacy_reconcile.py release <账本路径> <私有对账单路径> --atte
 {"objective": "先查证两个来源，再写报告"}
 ```
 
-返回结果中的 `assignment` 如下。另有各自的工作职责 `roles`、状态检查范围 `scope` 和 `dispatched: false`。
+返回结果中的 `assignment` 如下。另有各自的工作职责 `roles`、状态检查范围 `scope`、`rule_matched: true` 和 `dispatched: false`。
 
 ```json
 {"tier": "team", "lead": "claude", "providers": ["grok", "claude"], "sequence": "grok_first"}
@@ -181,7 +181,8 @@ python legacy_reconcile.py release <账本路径> <私有对账单路径> --atte
 
 如果目标是“先检索资料，然后写报告，最后独立复核，并独立计算预算”，预览会建议 `grok_first`，另在 `follow_up` 中列出 `independent_review` 和 `independent_calculation`。普通验证用 `verification`，其他独立工作用 `independent_work`。这些提示只在预览中出现，不写入账本，也不会自动创建任务。Codex 要对照原要求保留后续工作，在前两步完成后另行规划。同阶段的独立任务仍须并行。
 
-- **直接答**。返回 `scope=none` 时不再查状态或派单。
+- **先看规则是否命中**。顶层 `rule_matched` 只反映原始文字。比如“算一下 12 × 8”命中直接回答规则，而“未说明”返回 `false`。未命中且没有指定分工时，`direct` 和 `scope=none` 仅用于防止误派。Codex 要重新判断，必要时用明确的参数重新预览。即使原文未命中，显式选择仍然有效。不要把这个标记放进 `assignment`。
+- **直接答**。确认适合直接回答后，不再查状态或派单。
 - **单家或并行**。把其余范围传给 `collab_status` 的 `scope`，可选 `claude`、`grok` 或 `team`。省略时仍检查两家。按 `roles` 分别编写任务，只将 `assignment` 对象原样随 `collab_submit` 或 `collab_submit_pair` 传入。服务给每个成员加上自己的职责说明，不转发规划目标和另一份任务。
 - **按顺序**。上例先用 `collab_submit` 提交给 Grok。用 `collab_result` 取回第一步，核对内容、证据和本机退出状态。确认采纳后，第二次 `collab_submit` 给 Claude，使用新的请求键和相同的 `assignment`，并传入 `after_key`（第一步请求键）和 `after_ref`（第一步最新的 `review_ref`）。自行选择已获准分享的内容写入第二份任务。系统不会把上一份回答自动转给下一家。
 

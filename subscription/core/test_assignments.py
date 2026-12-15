@@ -93,6 +93,39 @@ class AssignmentTests(unittest.TestCase):
         for adapter in self.adapters.values():
             self.assertFalse(adapter.mock_calls)
 
+    def test_unmatched_preview_is_local_and_distinct_from_direct(self):
+        with patch("sqlite3.connect") as connect:
+            direct = self.invoke("plan", objective="算一下 12 × 8")
+            unknown = self.invoke("plan", objective="opaque-private-example")
+            self.assertTrue(direct["rule_matched"])
+            self.assertFalse(unknown["rule_matched"])
+            self.assertEqual(unknown["assignment"], direct["assignment"])
+            self.assertEqual(unknown["scope"], "none")
+            self.assertFalse(unknown["dispatched"])
+            self.assertIn("No rule matched", unknown["roles"]["codex"])
+            self.assertNotIn("opaque-private-example", json.dumps(unknown))
+            self.assertNotIn("rule_matched", unknown["assignment"])
+            chosen = self.invoke("plan", objective="opaque-private-example", tier="team")
+            self.assertFalse(chosen["rule_matched"])
+            self.assertEqual(chosen["scope"], "team")
+            self.assertEqual(chosen["assignment"], self.plan("team"))
+            self.assertTrue(self.invoke("plan", objective="高风险任务")["rule_matched"])
+            connect.assert_not_called()
+        for adapter in self.adapters.values():
+            self.assertFalse(adapter.mock_calls)
+
+    def test_preview_assignment_stays_compatible_with_pair_submission(self):
+        preview = self.invoke("plan", objective="review this PR")
+        self.assertTrue(preview["rule_matched"])
+        self.assertEqual(preview["scope"], "team")
+        self.assertEqual(preview["assignment"], self.plan("team"))
+        self.assertFalse(preview["dispatched"])
+        for adapter in self.adapters.values():
+            self.assertFalse(adapter.mock_calls)
+        self.invoke("submit_pair", **PAIR, assignment=preview["assignment"])
+        for adapter in self.adapters.values():
+            adapter.submit.assert_called_once()
+
     def test_follow_up_checks_do_not_reverse_the_first_two_stages(self):
         for text, order, pending in (
             ("research the topic, then write the report, and finally review it independently",

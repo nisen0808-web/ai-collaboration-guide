@@ -54,7 +54,8 @@ TOOLS = [
     {"name": "collab_plan",
      "description": ("Plan locally without probing, storing the objective or dispatching. Check the suggestion "
                      "against the user's intent, risk and permissions. Use tier, lead, specialist or sequence "
-                     "to correct it before dispatch. Plan follow_up items separately after the first stages. "
+                     "to correct it before dispatch. rule_matched=false means no natural-language rule matched. "
+                     "Assess an automatic fallback locally before choosing a tier. Plan follow_up items separately. "
                      "For direct work do not call another collaboration tool."),
      "annotations": {"readOnlyHint": True, "openWorldHint": False},
      "inputSchema": {"type": "object", "properties": _PLAN, "required": ["objective"],
@@ -213,12 +214,13 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.3.4"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.3.5"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Before dispatch, check what each recipient may receive. Higher risk does not expand "
                           "permission. Keep unclear material local. "
-                          "Check the tier against actual risk and dependencies. Direct means no dispatch. "
+                          "Check the tier against actual risk and dependencies. When rule_matched is false, "
+                          "decide locally and replan with explicit choices as needed. Direct means no dispatch. "
                           "For specialist work probe only its provider. For complex work use team (Claude and Grok). "
                           "Pass the scope to collab_status and the unchanged assignment to submissions. "
                           "The lead proposes the approach. Codex owns execution, checks and final decisions. "

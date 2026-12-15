@@ -23,7 +23,7 @@ _COMPLEX = re.compile(r"\bcomplex\b|复杂")
 
 # First action in each clause distinguishes a subject from the requested work.
 # The last substantive action normally identifies the final deliverable.
-_QUOTED = re.compile(r'''"[^"]*"|“[^”]*”|(?<![a-z0-9])'[^']*'(?![a-z0-9])|‘[^’]*’|「[^」]*」|『[^』]*』''')
+_QUOTED = re.compile(r'''"[^"]*"|“[^”]*”|(?<![a-z0-9])'[^']*'(?![a-z0-9])|‘[^’]*’|「[^」]*」|『[^』]*』|`[^`]*`''')
 _NUMBERED_STEPS = re.compile(r"(?:第[一1]步|\bstep 1\b).+?(?:第[二2]步|\bstep 2\b).+")
 _FINAL_STEP = re.compile(r"\b(?:finally|step 3)\b|第[三3]步|最后")
 _ORDERED = re.compile(
@@ -31,7 +31,7 @@ _ORDERED = re.compile(
     r"后(?=写|起草|撰写|核|改写|翻译|整理|总结|校对|查|根据|依据|开发|编写|修复|实现|构建|修改|调试)|"
     r"(?<![不没未别勿])(?<!(?:不要|无需|无须|不用|无法|没法|不能|不可))再(?!现|次出现)|" + _FINAL_STEP.pattern
 )
-_CLAUSES = re.compile(r"[,;，；。]|\.(?=\s)|\band\b|并(?!发|行)|" + _ORDERED.pattern)
+_CLAUSES = re.compile(r"[,;，；。]|\.(?=\s)|\band\b|(?<!合)并(?!发|行)|" + _ORDERED.pattern)
 _VERIFY = re.compile(
     r"[\s,:，：]*(?:\b(?:review|verify|check|audit|validate|fact-check)\b|"
     r"核对|核查|核实|查证|复核|审核|审查|检验|验证|检查|校核)"
@@ -45,12 +45,36 @@ _USING = re.compile(
 _MATERIAL = re.compile(
     r"(?:到|过|所得)?的?(?:结果|结论|数据|信息|资料|材料|内容|记录)| (?:results?|findings?|notes|data)\b"
 )
+# Bind a review verb to a change request, not to e.g. a PR description.
+# ASCII guards allow "这个PR" without matching PRD or an English word.
+_PR = r"(?:(?<![a-z0-9_])(?:pr|pull[ -]request)(?![a-z0-9_])|合并请求|拉取请求)"
+_REVIEW = r"(?:审查|评审|复核|审核|检查|(?<![a-z0-9_])review(?![a-z0-9_]))"
+_PR_REVIEW = (
+    _REVIEW + r"(?:一下|一遍)?\s*(?:(?:这个|这份|该|这条|这次|the |this |my |our |a )\s*)?" + _PR
+    + r"(?!\s*(?:的)?(?:稿|公关|标题|描述|文案|说明|description\b|title\b))"
+    + r"|" + _PR + r"(?:\s*#?\d+)?\s*(?:(?:请|麻烦)?帮我|请|的)?\s*" + _REVIEW
+)
+# Checking what needs updating in the codebase differs from looking up news.
+_REPO_AUDIT = (
+    r"(?:看看|查看|检查|查查|看一下|查一下|审查|审计|复查|核查)(?:一下|一遍)?\s*"
+    r"(?:这个|当前|这份|该|整个)?\s*(?:代码仓库|仓库|代码库|项目仓库|repo(?![a-z]))"
+    r"(?![^,.;，。；！？]{0,20}(?:库存|货物|货架|物流|出入库))"
+    r"[^,.;，。；！？]{0,26}?(?:需要|要|应该|可以|值得|需|该)\s*(?:做哪些|做什么|做|进行)?更新|"
+    r"\b(?:check|inspect|review|audit) (?:(?:this|the|our|my) )?(?:repo|repository|codebase)\b"
+    r"[^,.;!?]{0,42}?\b(?:for (?:needed |pending )?updates|needs? updating|to update)\b"
+)
+_PUBLICATION = r"(?:文章|报告|推文串?|帖子|长文|长推|推特串|周报)"
+# A script that creates a report is still a programming deliverable.
+_PROGRAM = r"(?:程序|代码|脚本|软件|应用|工具|插件|功能|接口|模块|函数)"
+_TOPIC = r"(?:(?!不要|不必|无需|不用|别再|禁止)[^,.;，。；！？]){0,96}?"
 _ACTION = re.compile(
     r"(?P<direct>\b(?:what is|what's|how (?:does|do|to)|define|explain|calculate|compute)\b|"
-    r"什么是|解释|说明一下|计算|算一下|\bshort[- ]sentence translation\b|"
+    r"什么是|解释|说明一下|计算|算一下|(?:如何|怎么)\s*(?:写|撰写|起草|审查|评审|review)|\bshort[- ]sentence translation\b|"
     r"\btranslate\b.{0,16}(?:\b(?:sentence|phrase|word)\b|[“\"'])|"
     r"翻译.{0,6}(?:短句|一句|句话|单词|[“\"'])|短句翻译)|"
-    r"(?P<code>\b(?:refactor|debug|programming|code changes?|code review|bug fix|data analysis)\b|"
+    r"(?P<pr>" + _PR_REVIEW + r")|"
+    r"(?P<code>" + _REPO_AUDIT + r"|"
+    r"\b(?:refactor|debug|programming|code changes?|code review|bug fix|data analysis)\b|"
     r"\b(?:run (?:the )?(?:project |unit |integration )?tests?|review (?:the )?code)\b|"
     r"\bwrite (?:python|javascript|typescript|powershell|sql) to\b|"
     r"\b(?:build|create|develop|implement|write|add|edit|modify|update|fix|patch|change)\b"
@@ -60,12 +84,15 @@ _ACTION = re.compile(
     r"plugins?|clients?|servers?|bugs?|tests?|apis?|endpoints?|cli)\b|"
     r"开发|编程|调试|重构|代码(?:审查|复核|修改|变更)|(?:复核|审查)代码|分析数据|数据分析|本机操作|"
     r"(?:跑|运行|执行)(?:一下|一遍|完|全部)?(?:项目|单元|集成|回归|自动化)?测试|"
-    r"(?:修复|修正|改动|改写|修改|实现|新增|添加|编写|写|构建|搭建|优化)"
-    r"(?!(?:一篇|一份|一条|关于).{0,24}(?:文章|报告|推文|帖子|长文)).{0,16}"
-    r"(?:程序|代码|脚本|软件|应用|工具|插件|功能|接口|模块|函数|测试|漏洞|缺陷|错误|并发问题|bug))|"
+    r"(?:修复|修正|改动|改写|修改|实现|新增|添加|编写|写|生成|构建|搭建|优化)"
+    r"(?:一份.{0,32}?" + _PUBLICATION + r"的?" + _PROGRAM + r"|"
+    r"一份(?:脚本|程序)(?!的|开发)|"
+    r"(?!(?:一篇|一份|一条|关于)" + _TOPIC + _PUBLICATION + r").{0,16}"
+    r"(?:" + _PROGRAM + r"|测试|漏洞|缺陷|错误|并发问题|bug)))|"
     r"(?P<writing>\b(?:write|draft|compose|rewrite|edit|polish|revise)\b.{0,40}?"
     r"\b(?:articles?|reports?|posts?|tweets?|essays?)\b|"
-    r"(?:写|起草|撰写|润色|改写|修改|编辑).{0,10}(?:文章|报告|推文|帖子|长文))|"
+    r"(?:写|起草|撰写|润色|改写|修改|编辑|整理成|改成|改为|生成)" + _TOPIC + _PUBLICATION + r"|"
+    + _PUBLICATION + r"\s*(?:请|帮我|给我)?(?:润色|改写|重写|修改|编辑))|"
     r"(?P<text>\b(?:translate|translation|organize|summari[sz]e|edit|polish|proofread|"
     r"rewrite|rephrase|draft|format|write|outline|plan a project)\b|翻译|整理|梳理|归纳|润色|校对|"
     r"编辑|改写|起草|总结|摘要|策划|提纲|设计方案|方案设计|制定方案|(?:给出?|提供)(?:个|一份|一个)?方案|"
@@ -76,7 +103,7 @@ _ACTION = re.compile(
     r"\b(?:check|compare|test)\b.{0,40}(?:assumptions|hypotheses)|"
     r"(?:检查|检验|验证).{0,8}(?:假设|是否成立)|(?:检验|验证)\s*$|"
     r"\b(?:check|compare)\b.{0,40}(?:source|public|official|page|website|https?://)|"
-    r"检索|查找|查阅|查询|查证|搜寻|搜索|核实|查资料|查一下|查官网|核对|比对|核查|单[一个]公开来源)"
+    r"检索|查找|查阅|查询|查证|搜寻|搜索|核实|查资料|(?<!审)查一下|查官网|核对|比对|核查|单[一个]公开来源)"
 )
 
 
@@ -88,7 +115,13 @@ def _actions(text):
             if (match.lastgroup in ("lookup", "research") and _MATERIAL.match(clause, match.end())
                     and _USING.search(clause, 0, match.start())):
                 continue
-            actions.append(match.lastgroup)
+            action = match.lastgroup
+            if action == "pr":
+                tail = clause[match.end():].lstrip()
+                if tail.startswith(("不用做", "不需要", "取消", "先不做", "不用了")):
+                    continue
+                action = "direct" if tail.startswith(("是什么", "是啥", "什么意思", "是指什么")) else "code"
+            actions.append(action)
             break
     return actions
 
@@ -136,8 +169,10 @@ def _split_stages(text):
 _EXCLUDED = re.compile(
     r"(?:^|(?<=[,.;:!?，。；：！？])|(?<=并且)|(?<=而且)|(?<=但是)|(?<=但)|"
     r"(?<=并)(?<!合并)(?<!归并)(?<!兼并)|(?<=\band )|(?<=\bbut ))\s*"
-    r"(?:(?:但|也|并|然后|接着|随后)?(?:请)?(?:不要|不需要|不用|无需|无须|不必(?!要)|勿|禁止|"
-    r"别(?=再|直接|去|替我|帮我|搜|查|核|检|复核|独立|翻译|整理|改|修|写|执行|派单|联[网络]))"
+    r"(?:(?:但|也|并|然后|接着|随后)?(?:这次|本次|本周|今天|暂时|现在)?"
+    r"(?:(?:这[条份篇个]?|该)?" + _PUBLICATION + r"\s*)?"
+    r"(?:请)?(?:不要|不需要|不用|无需|无须|不必(?!要)|勿|禁止|不(?=写|审查|评审|复核|改写|润色)|"
+    r"别(?=再|直接|去|替我|帮我|搜|查|看|审|评|review|核|检|复核|独立|翻译|整理|改|修|写|执行|派单|联[网络]))"
     r"(?!只|仅|的)(?:\s*(?:再\s*)?直接)?|"
     r"(?:(?:and|but) )?(?:please )?(?:do not|don['’]t|never|no need to|skip)\b(?! (?:only|just)\b))"
     r"[^,.;:!?，。；：！？]*?(?=[,.;:!?，。；：！？]|$|只需|只要|直接|改为|但请|\binstead\b)"
@@ -170,7 +205,7 @@ def _suggest(text):
         tier = "team"
     else:
         tier = "specialist" if work else "direct"
-    return tier, lead, sequence, parallel_required, pending
+    return tier, lead, sequence, parallel_required, pending, bool(actions) or tier != "direct"
 
 
 def _roles(lead, providers, sequence):
@@ -203,7 +238,13 @@ def make_plan(objective, **options):
     return plan_with_follow_up(objective, **options)[0]
 
 
-def plan_with_follow_up(objective, *, tier="auto", lead="auto", specialist="auto", sequence="auto"):
+def plan_with_follow_up(objective, **options):
+    """Preserve the two-value interface for callers that do not use matching hints."""
+    plan, pending, _ = preview_plan(objective, **options)
+    return plan, pending
+
+
+def preview_plan(objective, *, tier="auto", lead="auto", specialist="auto", sequence="auto"):
     """Suggest a plan without dispatching work, changing permissions or retaining input."""
     if (not isinstance(objective, str) or not 1 <= len(objective) <= 2000
             or not objective.strip() or re.search(r"[\ud800-\udfff]", objective)):
@@ -217,7 +258,7 @@ def plan_with_follow_up(objective, *, tier="auto", lead="auto", specialist="auto
         if not isinstance(value, str) or value not in ("auto", *choices):
             raise ValueError("invalid " + name)
 
-    level, owner, order, parallel_required, pending = _suggest(" ".join(objective.casefold().split()))
+    level, owner, order, parallel_required, pending, matched = _suggest(" ".join(objective.casefold().split()))
     if tier == "auto":
         if specialist != "auto" or (level == "direct" and lead in _EXTERNAL and sequence == "auto"):
             tier = "specialist"
@@ -248,4 +289,4 @@ def plan_with_follow_up(objective, *, tier="auto", lead="auto", specialist="auto
     if lead != "codex" and lead not in providers:
         raise ValueError("lead must participate")
     return {"tier": tier, "lead": lead, "providers": providers,
-            "roles": _roles(lead, providers, sequence), "sequence": sequence}, pending
+            "roles": _roles(lead, providers, sequence), "sequence": sequence}, pending, matched

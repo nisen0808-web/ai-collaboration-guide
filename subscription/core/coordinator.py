@@ -19,9 +19,9 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
-    from .routing import plan_with_follow_up
+    from .routing import preview_plan
 else:
-    from routing import plan_with_follow_up
+    from routing import preview_plan
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -131,12 +131,15 @@ def _canonical(value: dict) -> str:
 def plan_work(objective: str, **options) -> dict:
     """Plan locally. No ledger write, adapter probe, dispatch or echoed objective."""
     try:
-        route, pending = plan_with_follow_up(objective, **options)
+        route, pending, matched = preview_plan(objective, **options)
     except ValueError:
         raise InputError("invalid plan", code="invalid_assignment") from None
     roles = route.pop("roles")
     scope = {"direct": "none", "single": next(iter(route["providers"]), "none")}
-    plan = {"assignment": route, "roles": roles,
+    if not matched and route["tier"] == "direct" and options.get("tier", "auto") == "auto":
+        roles["codex"] = ("No rule matched. Assess the task, permissions and dependencies locally. "
+                          "If collaboration is needed, request a new plan with explicit choices before dispatch.")
+    plan = {"assignment": route, "roles": roles, "rule_matched": matched,
             "scope": scope.get(route["sequence"], "team"), "dispatched": False}
     if pending:
         plan["follow_up"] = pending

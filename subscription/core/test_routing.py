@@ -78,6 +78,44 @@ class RoutingTests(unittest.TestCase):
                         options["specialist"] = plan["providers"][0]
                     self.assertEqual(make_plan("Work", **options), plan)
 
+    def test_publication_deliverables(self):
+        for text in ("写一篇关于美联储降息对比特币影响的长推", "帮我写这周的周报",
+                     "写推文", "写长推", "生成一份本周周报", "写一份软件开发周报", "帮我改写这条推文", "把这段话整理成周报",
+                     "写一份关于软件开发的周报", "这篇长推帮我润色", "Draft a weekly report"):
+            with self.subTest(text=text):
+                self.assertEqual(make_plan(text), make_plan("撰写文章"))
+        self.assertEqual(make_plan("先核实来源，再写这周的周报")["sequence"], "grok_first")
+
+    def test_pull_request_reviews_in_either_word_order(self):
+        for text in ("review this PR", "这个PR帮我审查一下", "审查 PR", "PR review",
+                     "Review the pull request", "评审这个 PR", "请审查合并请求", "PR #12 请复核"):
+            with self.subTest(text=text):
+                self.assertEqual(make_plan(text), make_plan("代码审查"))
+
+    def test_repository_maintenance(self):
+        for text in ("看看仓库有什么要更新", "看看这个仓库还需要更新什么",
+                     "检查一下代码库里有哪些需要更新的地方", "Check this repo for updates"):
+            with self.subTest(text=text):
+                self.assertEqual(make_plan(text), make_plan("代码审查"))
+
+    def test_topics_do_not_imply_a_new_assignment(self):
+        for text in ("解释什么是 PR 审查", "怎么写周报", "如何写推文", "review this PRD",
+                     "PR 审查是什么", "PR 审查是啥", "PR审查取消", "怎么review这个PR", "这个PR的审查不用做了", "审核这份PR稿",
+                     "检查仓库库存表是否需要更新", "这条推文不要改写", "`review this PR`",
+                     "review the PR description", "审查 PR 文案", "这个PR不要审查一下",
+                     "翻译一句话“review this PR”", "不用写长推，只解释概念", "查看仓库最近有什么更新"):
+            with self.subTest(text=text):
+                self.assertEqual(make_plan(text)["tier"], "direct")
+        for text in ("翻译一条推文", "整理已有周报", "翻译 PR 描述", "别审查 PR，只给方案",
+                     "这次不要写周报，帮我翻译", "本周不写周报，只整理现有材料",
+                     "Summarize the PR", "Translate this document, do not review this PR"):
+            with self.subTest(text=text):
+                self.assertEqual(make_plan(text)["providers"], ["claude"])
+        for text in ("写一个生成周报的脚本", "写一份生成周报的脚本", "写一份脚本自动发布推文",
+                     "写一份每周自动生成周报的脚本", "写一份脚本处理周报", "生成一个发推文的脚本"):
+            self.assertEqual(make_plan(text), make_plan("修改代码"))
+        self.assertEqual(make_plan("review this PR", tier="direct")["providers"], [])
+
     def test_scope_and_supplied_material(self):
         cases = [
             ("别人提供的材料翻译成英文", "specialist", "claude", "parallel", []),
