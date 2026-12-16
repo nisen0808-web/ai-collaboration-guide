@@ -67,13 +67,20 @@ _PUBLICATION = r"(?:文章|报告|推文串?|帖子|长文|长推|推特串|周�
 # A script that creates a report is still a programming deliverable.
 _PROGRAM = r"(?:程序|代码|脚本|软件|应用|工具|插件|功能|接口|模块|函数)"
 _TOPIC = r"(?:(?!不要|不必|无需|不用|别再|禁止)[^,.;，。；！？]){0,96}?"
+_FILE_BUILD = (
+    r"各自?(?:生成|编写|创建|写出|写)(?:一个|一份)(?:独立的?|互不依赖的?)?文件|"
+    r"(?:并行|分别)(?:生成|编写|创建|写出|写)(?:两个|两份|2个|2份)(?:独立的?|互不依赖的?)?文件|"
+    r"(?:生成|编写|创建|写出|写)(?:两个|两份|2个|2份)(?:独立的?|互不依赖的?)文件|"
+    r"(?:^|(?<=[,;，；。！？.!?]))\s*(?:请你?|帮我|please )?(?:使用|调用|用|use )\s*collab_develop(?![a-z0-9_])|"
+    r"\b(?:generate|create|write|build) (?:two|2) independent files\b"
+)
 _ACTION = re.compile(
     r"(?P<direct>\b(?:what is|what's|how (?:does|do|to)|define|explain|calculate|compute)\b|"
     r"什么是|解释|说明一下|计算|算一下|(?:如何|怎么)\s*(?:写|撰写|起草|审查|评审|review)|\bshort[- ]sentence translation\b|"
     r"\btranslate\b.{0,16}(?:\b(?:sentence|phrase|word)\b|[“\"'])|"
     r"翻译.{0,6}(?:短句|一句|句话|单词|[“\"'])|短句翻译)|"
     r"(?P<pr>" + _PR_REVIEW + r")|"
-    r"(?P<code>" + _REPO_AUDIT + r"|"
+    r"(?P<code>" + _FILE_BUILD + r"|" + _REPO_AUDIT + r"|"
     r"\b(?:refactor|debug|programming|code changes?|code review|bug fix|data analysis)\b|"
     r"\b(?:run (?:the )?(?:project |unit |integration )?tests?|review (?:the )?code)\b|"
     r"\bwrite (?:python|javascript|typescript|powershell|sql) to\b|"
@@ -171,7 +178,7 @@ _EXCLUDED = re.compile(
     r"(?<=并)(?<!合并)(?<!归并)(?<!兼并)|(?<=\band )|(?<=\bbut ))\s*"
     r"(?:(?:但|也|并|然后|接着|随后)?(?:这次|本次|本周|今天|暂时|现在)?"
     r"(?:(?:这[条份篇个]?|该)?" + _PUBLICATION + r"\s*)?"
-    r"(?:请)?(?:不要|不需要|不用|无需|无须|不必(?!要)|勿|禁止|不(?=写|审查|评审|复核|改写|润色)|"
+    r"(?:请)?(?:不要|不想|不需要|不用|无需|无须|不必(?!要)|勿|禁止|不允许|不许|不得|不(?=写|审查|评审|复核|改写|润色)|"
     r"别(?=再|直接|去|替我|帮我|搜|查|看|审|评|review|核|检|复核|独立|翻译|整理|改|修|写|执行|派单|联[网络]))"
     r"(?!只|仅|的)(?:\s*(?:再\s*)?直接)?|"
     r"(?:(?:and|but) )?(?:please )?(?:do not|don['’]t|never|no need to|skip)\b(?! (?:only|just)\b))"
@@ -183,7 +190,15 @@ def _planning_text(text):
     return _EXCLUDED.sub("", _QUOTED.sub('""', text))
 
 
+_LOCAL_ONLY = re.compile(
+    r"(?:不要|不需要|不用|不许|禁止|别|无需|不允许)(?:再)?派单(?=$|[\s，。；！？,;.!?])|"
+    r"\b(?:do not|don't|never) dispatch(?=$|[.,;!?])"
+)
+
+
 def _suggest(text):
+    if _LOCAL_ONLY.search(_QUOTED.sub('""', text)):
+        return "direct", "codex", "parallel", False, [], True
     objective = _planning_text(text)
     text, pending, parallel_required = _split_stages(objective)
     if pending and "code" in _actions(objective[len(text):]):
@@ -206,6 +221,17 @@ def _suggest(text):
     else:
         tier = "specialist" if work else "direct"
     return tier, lead, sequence, parallel_required, pending, bool(actions) or tier != "direct"
+
+
+def file_roles(lead):
+    """A development pair produces two files, with no cross-member context."""
+    roles = {"codex": "Confirm the shared interface, dispatch separate files, check both and review the preview."}
+    for provider in _EXTERNAL:
+        roles[provider] = ("Independently implement and check your assigned file. "
+                           "Return only the requested file block without a review or commentary.")
+    roles[lead] = ("Lead planning within the agreed interface. " if lead == "codex" else
+                   "Plan your implementation internally within the agreed interface. ") + roles[lead]
+    return roles
 
 
 def _roles(lead, providers, sequence):
@@ -258,7 +284,8 @@ def preview_plan(objective, *, tier="auto", lead="auto", specialist="auto", sequ
         if not isinstance(value, str) or value not in ("auto", *choices):
             raise ValueError("invalid " + name)
 
-    level, owner, order, parallel_required, pending, matched = _suggest(" ".join(objective.casefold().split()))
+    text = " ".join(objective.casefold().split())
+    level, owner, order, parallel_required, pending, matched = _suggest(text)
     if tier == "auto":
         if specialist != "auto" or (level == "direct" and lead in _EXTERNAL and sequence == "auto"):
             tier = "specialist"
@@ -288,5 +315,16 @@ def preview_plan(objective, *, tier="auto", lead="auto", specialist="auto", sequ
         lead = owner
     if lead != "codex" and lead not in providers:
         raise ValueError("lead must participate")
+    roles = _roles(lead, providers, sequence)
+    if sequence == "parallel" and level == "team":
+        # A code review may describe file generation as the subject of the
+        # review. Only recommend author roles for a production request.
+        action = _planning_text(text)
+        files = re.search(_FILE_BUILD, action)
+        if files:
+            before = _CLAUSES.split(action[:files.start()])[-1]
+            after = _CLAUSES.split(action[files.end():])[0]
+            if not _VERIFY.search(before) and not _VERIFY.search(after):
+                roles = file_roles(lead)
     return {"tier": tier, "lead": lead, "providers": providers,
-            "roles": _roles(lead, providers, sequence), "sequence": sequence}, pending, matched
+            "roles": roles, "sequence": sequence}, pending, matched

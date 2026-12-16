@@ -691,11 +691,11 @@ class DurableGrokAdapter:
         """Find a recorded job without dispatching or retrying it."""
         return self.ledger.find_job(task_id)
 
-    def proves_prelaunch_aborted(self, task_id: str, job_id: str) -> bool:
+    def proves_prelaunch_aborted(self, task_id: str, job_id: str, *, reason="state_write_failed") -> bool:
         """Verify a versioned local ledger state, not an adapter-supplied flag."""
         if type(self.ledger) is not _Ledger:
             return False
-        return _Ledger.proves_prelaunch_aborted(self.ledger, task_id, job_id)
+        return _Ledger.proves_prelaunch_aborted(self.ledger, task_id, job_id, reason=reason)
 
     def __call__(self, task: str, task_id: str) -> dict:
         return self.submit(task, task_id)

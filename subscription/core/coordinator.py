@@ -20,10 +20,10 @@ from typing import Any
 
 if __package__:
     from . import lanes
-    from .routing import preview_plan
+    from .routing import file_roles, preview_plan
 else:
     import lanes
-    from routing import preview_plan
+    from routing import file_roles, preview_plan
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -178,17 +178,26 @@ def _routed_digest(digest, assignment, after_key=None, after_ref=None):
     return hashlib.sha256(_canonical(inputs).encode()).hexdigest()
 
 
-def _proved_grok_prelaunch_abort(adapter: object, task_id: str, job_id: str) -> bool:
-    """Trust only the built-in adapter's bound, versioned local ledger evidence."""
+def _proved_prelaunch_abort(provider, adapter, task_id, job_id, reason) -> bool:
+    """Use only an exact built-in adapter and the original, unclaimed reservation."""
     try:
-        from grok.durable_grok import DurableGrokAdapter
-        if type(adapter) is not DurableGrokAdapter:
-            return False
-        # Do not trust a generic adapter flag, duck-typed method, subclass, or
-        # instance-level method override as proof about a provider request.
-        return DurableGrokAdapter.proves_prelaunch_aborted(adapter, task_id, job_id) is True
+        if provider == "grok" and reason in ("state_write_failed", "worker_unavailable"):
+            if __package__ and "." in __package__:
+                from ..grok.durable_grok import DurableGrokAdapter
+            else:
+                from grok.durable_grok import DurableGrokAdapter
+            return (type(adapter) is DurableGrokAdapter and
+                    DurableGrokAdapter.proves_prelaunch_aborted(adapter, task_id, job_id, reason=reason) is True)
+        if provider == "claude" and reason == "worker_unavailable":
+            if __package__ and "." in __package__:
+                from ..claude.durable_claude import DurableClaudeAdapter
+            else:
+                from claude.durable_claude import DurableClaudeAdapter
+            return (type(adapter) is DurableClaudeAdapter and
+                    DurableClaudeAdapter.proves_setup_aborted(adapter, task_id, job_id) is True)
     except (ImportError, OSError, sqlite3.Error, ValueError, TypeError):
-        return False
+        pass
+    return False
 
 
 def _result_unavailable(current: dict, reason: str) -> dict:
@@ -626,7 +635,20 @@ class Coordinator:
         if not written:
             # A concurrent recovery can already have found the worker and
             # saved its final result while submit was awaiting a receipt.
-            return {**self.get(request_key), "replayed": False}
+            current = self.get(request_key)
+            if (status == "not_submitted" and current["status"] == "submission_uncertain"
+                    and current["job_id"] and current["reason"] != _RECEIPT_CONFLICT
+                    and _proved_prelaunch_abort(provider, adapter, task_id, current["job_id"], reason)):
+                # An early result lookup bound the handle. Retain that ID and
+                # settle only the exact unclaimed reservation, even on replay.
+                with self._db() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if _owns_job(conn, request_key, provider, current):
+                        conn.execute("UPDATE requests SET status='not_submitted', reason=? "
+                                     "WHERE request_key=? AND status='submission_uncertain'",
+                                     (reason, request_key))
+                current = self.get(request_key)
+            return {**current, "replayed": False}
         return {"task_id": task_id, "provider": provider, "status": status, "job_id": job_id,
                 "reason": reason, "replayed": False, **({"execution": mode} if mode else {})}
 
@@ -657,6 +679,8 @@ class Coordinator:
             roles = _roles(assignment)
             if assignment["sequence"] != "parallel":
                 raise InputError("independent team required", code="invalid_assignment")
+            if paths:
+                roles = file_roles(assignment["lead"])
             digest = _routed_digest(digest, assignment)
         if paths:
             digest = hashlib.sha256(_canonical({"development": paths, "pair": digest}).encode()).hexdigest()
@@ -895,11 +919,18 @@ class Coordinator:
             observed = response["status"]
             # A generic later not-submitted response cannot prove that the
             # original receipt did not represent a real provider request.
-            if observed == "not_submitted":
-                if provider == "grok" and _proved_grok_prelaunch_abort(adapter, current["task_id"], current["job_id"]):
-                    observed = "not_submitted"
-                else:
-                    observed = "submission_uncertain"
+            abort_reason = None
+            if observed == "not_submitted" and provider == "grok":
+                candidate = response.get("reason")
+            elif (provider == "claude" and observed == "failed"
+                  and response.get("error") == "worker_setup_failed"):
+                candidate = "worker_unavailable"
+            else:
+                candidate = None
+            if candidate and _proved_prelaunch_abort(provider, adapter, current["task_id"], current["job_id"], candidate):
+                observed, abort_reason = "not_submitted", candidate
+            elif observed == "not_submitted":
+                observed = "submission_uncertain"
             if observed == "succeeded" and not isinstance(response.get("output"), str):
                 reason = "incomplete_result"
                 raise ValueError("missing output")
@@ -938,11 +969,11 @@ class Coordinator:
                 return _result_unavailable(current, "provider_state_inconsistent")
             # A late stale poll must not overwrite any terminal result.
             conn.execute("UPDATE requests SET status = ?, reason = CASE WHEN ? THEN 'truncated_output' "
-                         "WHEN ? THEN 'state_write_failed' WHEN ? THEN NULL ELSE reason END "
+                         "WHEN ? THEN ? WHEN ? THEN NULL ELSE reason END "
                          "WHERE request_key = ? AND provider = ? AND task_id = ? AND job_id = ? "
                          "AND status IN ('queued', 'running', 'submission_uncertain')",
-                         (observed, truncated_success, observed == "not_submitted", observed == "succeeded", request_key,
-                          provider, current["task_id"], current["job_id"]))
+                         (observed, truncated_success, observed == "not_submitted", abort_reason,
+                          observed == "succeeded", request_key, provider, current["task_id"], current["job_id"]))
             persisted = conn.execute("SELECT status, reason FROM requests WHERE request_key = ?", (request_key,)).fetchone()
             actual = persisted["status"]
             current["reason"] = persisted["reason"]
@@ -1142,7 +1173,7 @@ class Coordinator:
             jobs = {}
             for member in keys:
                 item = conn.execute("SELECT * FROM requests WHERE request_key=?", (member,)).fetchone()
-                if item["status"] == "not_submitted" and not item["job_id"]:
+                if item["status"] == "not_submitted":
                     continue
                 p = item["provider"]
                 if p not in PAIR_PROVIDERS or not _owns_job(conn, member, p, item):

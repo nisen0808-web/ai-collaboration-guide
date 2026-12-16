@@ -323,7 +323,7 @@ class GrokAdapter:
                                      output=text, output_kind="partial", truncated=truncated)
                 preserve_output = saved is not True
                 return
-            if not data.strip():
+            if not text.strip():
                 self._update(job_id, status="submission_uncertain", phase="completed",
                              error="empty_result", local_exit_confirmed=True)
                 return

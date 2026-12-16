@@ -160,6 +160,7 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(recovered["status"], "not_submitted")
             self.assertEqual(recovered["reason"], "state_write_failed")
             self.assertEqual(coordinator.get("request-key")["reason"], "state_write_failed")
+            self.assertEqual(coordinator.wait("request-key").get("error"), "not_submitted")
             self.assertEqual(coordinator.get("request-key")["job_id"], result["job_id"])
         finally:
             sys.path.remove(package_root)
@@ -225,7 +226,7 @@ class LedgerTests(unittest.TestCase):
             with coordinator._db() as conn:
                 conn.execute("UPDATE requests SET status='succeeded' WHERE request_key='request-key'")
             return True
-        with patch("coordinator._proved_grok_prelaunch_abort", side_effect=concurrent_success):
+        with patch("coordinator._proved_prelaunch_abort", side_effect=concurrent_success):
             coordinator.result("grok", "request-key")
         self.assertEqual(coordinator.get("request-key")["status"], "succeeded")
 

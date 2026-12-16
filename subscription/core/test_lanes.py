@@ -102,6 +102,26 @@ class Lanes(unittest.TestCase):
             self.assertFalse(dst.samefile(src))
             self.assertEqual(summary["sha256"], item["sha256"])
 
+    @unittest.skipUnless(os.name == "nt", "Windows path limits")
+    def test_long_destination_and_preview_keep_public_paths_relative(self):
+        # Clean up via extended paths even on hosts with MAX_PATH enabled.
+        temp = os.path.abspath(tempfile.gettempdir())
+        if not temp.startswith("\\\\?\\"):
+            temp = "\\\\?\\UNC\\" + temp[2:] if temp.startswith("\\\\") else "\\\\?\\" + temp
+        with tempfile.TemporaryDirectory(dir=temp) as directory:
+            base = Path(directory)
+            root = Path("\\\\" + directory[8:] if directory.startswith("\\\\?\\UNC\\") else directory[4:])
+            path = "x" * 127 + "/" + "y" * 112
+            self.assertGreater(len(str(root / "dev" / C / "claude" / path)), 260)
+            left = lanes.stage(root, C, "claude", path, block("left"))
+            right = lanes.stage(root, G, "grok", "right", block("right"))
+            self.assertTrue(left["ok"] and right["ok"])
+            result = lanes.assemble(root, GOAL, [left, right])
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["location"], f"dev/{GOAL}/preview")
+            self.assertEqual((base / result["location"] / path).read_bytes(), b"left\n")
+            self.assertEqual(lanes.assemble(root, GOAL, [left, right]), result)
+
     def test_reject_bad_manifest(self):
         c, g = self.pair()
         for bad in ([], [c, g, c], [c, c], [c, {}], [c, None], [c, dict(g, ok=1)],

@@ -83,7 +83,15 @@ def _root(state: Path, *, create=False) -> Path:
     # Trust the same parent as the ledger. Require private modes below it.
     if not isinstance(state, Path):
         raise ValueError
-    _check(state, private=False)
+    info = _check(state, private=False)
+    if os.name == "nt":
+        # The final ID and preview directories are longer than the staging
+        # directory. Use extended names throughout, without resolving links.
+        name = os.path.abspath(state)
+        if not name.startswith(("\\\\?\\", "\\\\.\\")):
+            state = Path("\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name)
+            if not os.path.samestat(info, _check(state, private=False)):
+                raise ValueError
     dev = state / "dev"
     if create:
         dev.mkdir(mode=0o700, exist_ok=True)

@@ -66,6 +66,56 @@ class Development(unittest.TestCase):
             self.assertNotIn(DEVELOP[("grok" if p == "claude" else "claude") + "_path"], task)
             self.assertEqual(self.members[p]["execution"], "independent")
 
+    def test_development_assigns_file_authors_not_reviewers(self):
+        from coordinator import plan_work
+        for objective in ("为一个小型 Python 库并行生成两个独立文件", "写两个独立文件",
+                          "请使用 collab_develop", "Write two independent files",
+                          "Use collab_develop to generate two independent files in parallel"):
+            plan = plan_work(objective)
+            self.assertEqual(plan["assignment"]["sequence"], "parallel")
+            self.assertNotIn("reviewers", plan["roles"]["codex"])
+            for provider in self.adapters:
+                self.assertIn("your assigned file", plan["roles"][provider])
+                lead = plan_work(objective, lead=provider)
+                self.assertEqual(lead["assignment"]["lead"], provider)
+                self.assertIn("Return only the requested file block", lead["roles"][provider])
+        slots = {p: threading.BoundedSemaphore(1) for p in self.adapters}
+        self.core.develop(**DEVELOP, slots=slots, assignment=plan["assignment"])
+        for p, slot in slots.items():
+            self.assertTrue(slot.acquire(timeout=5))
+            slot.release()
+            prompt = self.adapters[p].submit.call_args.kwargs["task"]
+            self.assertIn("your assigned file", prompt)
+            self.assertNotIn("assess the deliverable", prompt)
+            self.assertNotIn("check claims", prompt)
+        self.assertIn("reviewers", plan_work("review the code", tier="team")["roles"]["codex"])
+        self.assertEqual(plan_work("只翻译并行开发说明")["assignment"]["tier"], "specialist")
+        for text in ("解释如何使用 collab_develop", "不要用 collab_develop", "Do not use collab_develop",
+                     "禁用 collab_develop", "停用 collab_develop", "不使用 collab_develop",
+                     "不允许使用 collab_develop", "不允许写两个独立文件", "Never write two independent files"):
+            self.assertEqual(plan_work(text)["assignment"]["tier"], "direct")
+        for text in ("Review the code. Do not use collab_develop",
+                     "请独立审查并行生成两个文件的代码", "独立检查并行写两个文件时的故障",
+                     "Review this PR about how to write two independent files",
+                     "Review the code to generate two independent files"):
+            self.assertIn("reviewers", plan_work(text)["roles"]["codex"], text)
+
+    def test_file_plans_respect_review_order_and_local_only_requests(self):
+        from coordinator import plan_work
+        for text in ("并行生成两个文件的代码请审查", "并行生成两个文件的方案帮我检查一下"):
+            self.assertIn("reviewers", plan_work(text)["roles"]["codex"], text)
+        for text in ("先检查接口再并行生成两个独立文件", "我需要各写一个独立文件"):
+            plan = plan_work(text)
+            self.assertEqual(plan["assignment"]["tier"], "team", text)
+            self.assertIn("your assigned file", plan["roles"]["claude"], text)
+        for text in ("不想写两个独立文件", "不要派单，帮我写两个独立文件",
+                     "并行生成两个文件，但不要派单", "Do not dispatch, write two independent files",
+                     "解释如何写两个独立文件"):
+            plan = plan_work(text)
+            self.assertEqual(plan["assignment"]["tier"], "direct", text)
+            self.assertFalse(plan["dispatched"])
+        self.assertEqual(plan_work('翻译一句话“不要派单”然后写代码')["assignment"]["tier"], "team")
+
     def test_preview_neither_consumes_refs_nor_polls(self):
         self.send()
         left = self.read("claude")

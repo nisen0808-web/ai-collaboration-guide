@@ -58,6 +58,22 @@ class AdapterTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail("local worker slot was not released")
 
+    def test_unicode_whitespace_is_not_a_success(self):
+        def blank(argv, **kwargs):
+            kwargs["stdout"].write("\u3000\u00a0\r\n".encode("utf-8"))
+            kwargs["stdout"].flush()
+            return mock.Mock(wait=mock.Mock(return_value=0))
+
+        report = mock.Mock(returncode=0, stdout=json.dumps(self.report).encode())
+        with mock.patch.object(subject.subprocess, "run", return_value=report), \
+             mock.patch.object(subject.subprocess, "Popen", side_effect=blank) as launch:
+            receipt = self.instance.submit("synthetic", "blank")
+            self.available(2)
+            result = self.instance.poll(receipt["job_id"])
+            self.assertEqual(result["status"], "submission_uncertain")
+            self.assertEqual(result["error"], "empty_result")
+            launch.assert_called_once()
+
     def test_normal_one_request_never_inherits_api_keys(self):
         seen = []
         def fake_inspect(argv, **kwargs):

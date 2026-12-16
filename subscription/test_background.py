@@ -105,6 +105,109 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(launch.call_count, 2)
             spawn.assert_not_called()
 
+    def test_result_during_failed_handoff_recovers_sealed_jobs_without_retry(self):
+        from core.coordinator import Coordinator
+        self.windows()
+        core = Coordinator(self.root / "requests.sqlite3", self.adapters)
+        early = {}
+
+        def refused(provider, *args, **kwargs):
+            early[provider] = core.result(provider, provider)
+            return False
+
+        with patch.object(background, "launch", side_effect=refused) as launch, patch("subprocess.Popen") as spawn:
+            for provider in self.adapters:
+                with self.subTest(provider=provider):
+                    receipt = core.submit(provider, "synthetic", provider)
+                    self.assertEqual(early[provider]["status"], "submission_uncertain")
+                    self.assertEqual(receipt["status"], "not_submitted")
+                    self.assertEqual(receipt["reason"], "worker_unavailable")
+                    self.assertEqual(receipt["job_id"], early[provider]["job_id"])
+                    result = core.result(provider, provider)
+                    self.assertEqual(result["job_id"], early[provider]["job_id"])
+                    self.assertEqual(result["status"], "not_submitted")
+                    self.assertEqual(result["reason"], "worker_unavailable")
+                    self.assertEqual(core.wait(provider).get("error"), "not_submitted")
+                    replay = core.submit(provider, "synthetic", provider)
+                    self.assertTrue(replay["replayed"])
+                    self.assertEqual(replay["status"], "not_submitted")
+            self.assertEqual(launch.call_count, 2)
+            spawn.assert_not_called()
+
+    def test_pair_wait_excludes_only_proven_unstarted_members(self):
+        import threading
+        from core.coordinator import Coordinator
+        from completion import worker_done
+        self.windows()
+        core = Coordinator(self.root / "requests.sqlite3", self.adapters)
+        for accepted in ("claude", "grok", None):
+            with self.subTest(accepted=accepted):
+                key = "pair-" + (accepted or "none")
+                started = {p: threading.Event() for p in self.adapters}
+                slots = {p: threading.BoundedSemaphore(1) for p in self.adapters}
+                release = threading.Event()
+
+                def launch(provider, *args, **kwargs):
+                    started[provider].set()
+                    if not release.wait(10):
+                        raise TimeoutError
+                    return provider == accepted
+
+                with patch.object(background, "launch", side_effect=launch), patch("subprocess.Popen") as spawn:
+                    try:
+                        batch = core.submit_pair("left", "right", key, True, slots=slots)
+                        for p, member in batch["members"].items():
+                            self.assertTrue(started[p].wait(5))
+                            if p != accepted:
+                                early = core.result(p, member["request_key"])
+                                self.assertTrue(early["job_id"])
+                    finally:
+                        release.set()
+                        for slot in slots.values():
+                            self.assertTrue(slot.acquire(timeout=5))
+                            slot.release()
+                    spawn.assert_not_called()
+                members = core.snapshot(key)["members"]
+                jobs = {p: core.get(m["request_key"])["job_id"] for p, m in members.items()}
+                for p, member in members.items():
+                    self.assertTrue(jobs[p])
+                    if p != accepted:
+                        self.assertEqual(member["status"], "not_submitted")
+                        self.assertEqual(core.wait(member["request_key"]).get("error"), "not_submitted")
+                if accepted is None:
+                    self.assertEqual(core.wait(key).get("error"), "not_submitted")
+                else:
+                    state = self.root / "claude-jobs" if accepted == "claude" else self.root
+                    self.assertTrue(worker_done(accepted, state, jobs[accepted], "succeeded"))
+                    batch = core.wait(key)
+                    self.assertEqual([e["provider"] for e in batch["events"]], [accepted])
+                    self.assertEqual(core.wait(key, after=batch["cursor"])["events"], [])
+
+    def test_lost_rejection_receipt_requires_the_matching_unclaimed_record(self):
+        from core.coordinator import Coordinator
+        self.windows()
+        core = Coordinator(self.root / "requests.sqlite3", self.adapters)
+        with patch.object(background, "launch", return_value=False) as launch, patch("subprocess.Popen") as spawn:
+            for provider, adapter in self.adapters.items():
+                with self.subTest(provider=provider):
+                    submit = adapter.submit
+
+                    def lose_receipt(**kw):
+                        submit(**kw)
+                        raise OSError
+
+                    with patch.object(adapter, "submit", side_effect=lose_receipt):
+                        first = core.submit(provider, "synthetic", provider)
+                    self.assertEqual(first["status"], "submission_uncertain")
+                    self.assertIsNone(first["job_id"])
+                    result = core.result(provider, provider)
+                    self.assertEqual(result["status"], "not_submitted")
+                    self.assertEqual(result["reason"], "worker_unavailable")
+                    self.assertEqual(core.get(provider)["job_id"], result["job_id"])
+                    self.assertEqual(core.wait(provider).get("error"), "not_submitted")
+            self.assertEqual(launch.call_count, 2)
+            spawn.assert_not_called()
+
     def test_lost_ack_after_claim_cannot_overwrite_completed_job_or_relaunch(self):
         self.windows()
         callback = Mock()

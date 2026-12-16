@@ -470,6 +470,17 @@ class DurableClaudeAdapter:
             return _background().session_receipt(process, task_id, claimed_pid)
         return {"status": "queued", "job_id": task_id}
 
+    def proves_setup_aborted(self, task_id: str, job_id: str) -> bool:
+        """Only a sealed reservation with no worker claim proves a failed handoff."""
+        if job_id != task_id or not _TASK_ID.fullmatch(task_id):
+            return False
+        with _connect(self.db) as con:
+            return con.execute(
+                "SELECT 1 FROM jobs WHERE id=? AND status='failed' AND error='worker_setup_failed' "
+                "AND heartbeat IS NOT NULL AND output_file IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM worker_claims WHERE job_id=jobs.id)",
+                (job_id,)).fetchone() is not None
+
     def _set_if_reserved(self, job_id, status, error):
         with _connect(self.db) as con:
             changed = con.execute("UPDATE jobs SET status=?,error=?,heartbeat=? WHERE id=? AND status='reserved' "
