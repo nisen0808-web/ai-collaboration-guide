@@ -1,6 +1,6 @@
 """Run Claude jobs in background processes and track receipts in SQLite.
 
-Prompts reach the worker through a pipe. The ledger stores a task hash and
+Prompts use a pipe or a user-encrypted Windows mapping. The ledger stores a task hash and
 the worker saves available output in a per-job result file. Use a private
 state directory with appropriate OS permissions. This module does not verify
 Windows ACLs or automatically resubmit uncertain jobs.
@@ -38,6 +38,7 @@ else:
 _TASK_ID = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
 _WORKER_SCRIPT = str(Path(__file__).resolve())
 _MAX_INPUT_BYTES = 900_000
+_WINDOWS_HANDOFF = os.name == "nt"
 _ACTIVE = ("reserved", "queued", "running", "submission_uncertain")
 _EXIT_UNCONFIRMED = ("process_exit_unconfirmed", "process_still_running",
                      "worker_identity_unconfirmed", "operator_released")
@@ -271,8 +272,19 @@ def operator_release(state_dir, job_id: str) -> str:
         con.close()
 
 
+def _background():
+    if __package__ and "." in __package__:
+        from .. import background
+    else:
+        import background
+    return background
+
+
 class DurableClaudeAdapter:
     """Locally bounded, detached worker candidate; never retry uncertain jobs."""
+    background = False
+    desktop_notify = False
+
     def __init__(self, cli_path, profile_dir, work_dir, state_dir, model, effort,
                  *, enabled=False, timeout_seconds=900, max_concurrency=2, session_evidence=False):
         self.cli_path = _absolute(cli_path)
@@ -403,8 +415,24 @@ class DurableClaudeAdapter:
             if not self._set_if_reserved(task_id, "failed", "worker_setup_failed"):
                 return {"status": "submission_uncertain", "job_id": task_id}
             return {"status": "not_submitted", "reason": "worker_unavailable"}
+        if self.background is True and _WINDOWS_HANDOFF:
+            try:
+                if _background().launch("claude", self.state_dir, task_id, kwargs["env"], self.work_dir,
+                                        payload=payload, desktop_notify=self.desktop_notify is True):
+                    return {"status": "queued", "job_id": task_id, "execution": "independent"}
+                # Seal only a pristine reservation. A late worker cannot claim
+                # it once sealed; a worker that already claimed it wins.
+                if self._set_if_reserved(task_id, "failed", "worker_setup_failed"):
+                    return {"status": "not_submitted", "reason": "worker_unavailable"}
+            except Exception:
+                pass
+            return {"status": "submission_uncertain", "job_id": task_id,
+                    "reason": "worker_start_unconfirmed", "execution": "unconfirmed"}
         try:
-            process = subprocess.Popen([sys.executable, "-B", _WORKER_SCRIPT, "--worker", str(self.state_dir), task_id], **kwargs)
+            command = [sys.executable, "-B", _WORKER_SCRIPT, "--worker", str(self.state_dir), task_id]
+            if self.desktop_notify is True:
+                command.append("--desktop-notify")
+            process = subprocess.Popen(command, **kwargs)
         except Exception:
             # A spawn error alone is not a durable proof that no worker was
             # created. Preserve the ID and slot until an operator reconciles.
@@ -433,6 +461,13 @@ class DurableClaudeAdapter:
             self._set_if_reserved(task_id, "submission_uncertain", "dispatch_interrupted")
             return {"status": "submission_uncertain", "job_id": task_id, "reason": "dispatch_interrupted"}
         self._set_if_reserved(task_id, "queued", None)
+        if self.background is True:
+            def claimed_pid():
+                with _connect(self.db) as conn:
+                    claim = conn.execute("SELECT pid FROM worker_claims WHERE job_id=?", (task_id,)).fetchone()
+                    return claim[0] if claim else None
+
+            return _background().session_receipt(process, task_id, claimed_pid)
         return {"status": "queued", "job_id": task_id}
 
     def _set_if_reserved(self, job_id, status, error):
@@ -516,7 +551,7 @@ class DurableClaudeAdapter:
         return result
 
 
-def _run_worker(state_dir: str, job_id: str) -> None:
+def _run_worker(state_dir: str, job_id: str, *, raw=None, claimed_callback=None, desktop_notify=False) -> None:
     if not isinstance(job_id, str) or not _TASK_ID.fullmatch(job_id):
         return
     state = Path(_absolute(state_dir))
@@ -527,15 +562,21 @@ def _run_worker(state_dir: str, job_id: str) -> None:
     owned = (claimed + " AND output_file IS NULL "
              "AND (status='running' OR (status='submission_uncertain' AND error='provider_slow'))")
 
+    terminal = None
+
     def update(status, error=None):
+        nonlocal terminal
         if owner is None:
             return False
         with _connect(db) as con:
             changed = con.execute("UPDATE jobs SET status=?,error=?,heartbeat=? WHERE " + owned,
                                   (status, error, time.time(), *owner)).rowcount
+        if changed == 1 and status in ("failed", "finished_uncertain"):
+            terminal = (status, {})
         return changed == 1
 
     def commit_result(output_file, saved):
+        nonlocal terminal
         # Only publish while holding the same writer lock that establishes
         # ownership. A rejected late update must leave the winning file intact.
         with _connect(db) as con:
@@ -563,6 +604,7 @@ def _run_worker(state_dir: str, job_id: str) -> None:
                                       (pending_json, job_id, message["session_id"])).rowcount
                 if changed != 1:
                     raise ValueError("session intent unavailable")
+        terminal = (saved["status"], saved)
         return True
     try:
         # Claim the original job before any provider process can start. The
@@ -596,7 +638,10 @@ def _run_worker(state_dir: str, job_id: str) -> None:
             if changed != 1:
                 raise ValueError("worker claim not committed")
         owner = (job_id, row["fingerprint"], pid, identity)
-        raw = sys.stdin.buffer.read(_MAX_INPUT_BYTES + 1)
+        if claimed_callback is not None:
+            claimed_callback()
+        if raw is None:
+            raw = sys.stdin.buffer.read(_MAX_INPUT_BYTES + 1)
         if len(raw) > _MAX_INPUT_BYTES:
             raise ValueError("input too large")
         message = _unambiguous_json(raw.decode("utf-8"))
@@ -733,7 +778,14 @@ def _run_worker(state_dir: str, job_id: str) -> None:
             update("submission_uncertain", "worker_error")
         except Exception:
             pass
+    finally:
+        if terminal is not None:
+            try:
+                _background().notify("claude", state, job_id, *terminal, desktop_notify=desktop_notify)
+            except Exception:
+                pass
 
 
-if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--worker":
-    _run_worker(sys.argv[2], sys.argv[3])
+if __name__ == "__main__" and sys.argv[1:2] == ["--worker"] and (
+        len(sys.argv) == 4 or sys.argv[4:] == ["--desktop-notify"]):
+    _run_worker(sys.argv[2], sys.argv[3], desktop_notify=len(sys.argv) == 5)

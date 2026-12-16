@@ -1,21 +1,21 @@
-# Codex + Claude + Grok 本机协作 · 0.3.5 测试版
+# Codex + Claude + Grok 本机协作 · 0.4.0 测试版
 
 [![客户端离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml)
 [![API 示例离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml)
 
-**[下载 0.3.5 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.3.5.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.3.5/subscription/CODEX_SETUP.md) · [发布说明](https://github.com/nisen0808-web/ai-collaboration-guide/releases/tag/v0.3.5) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.3.5/subscription/EVIDENCE.md)
+**[下载 0.4.0 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.4.0.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.4.0/subscription/CODEX_SETUP.md) · [版本源码](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.4.0) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.4.0/subscription/EVIDENCE.md)
 
-**本次更新**　补上了长推、周报、PR 审查和仓库维护检查的分工规则。预览现在会告诉 Codex 哪些任务没识别出来。旧连接可继续使用原版，升级后请核对回执为 `0.3.5`。
+**0.4.0 新增并行开发、独立后台和完成通知。** 两家可以分别交付一个文件，Codex 在合并预览里检查两份改动。可选独立后台让已经接手的任务在关闭原连接后继续运行。需要桌面提醒时可以单独开启。
 
-复现本版请使用上面的 ZIP 或检出 `v0.3.5`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
+复现本版请使用上面的 ZIP 或检出 `v0.4.0`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
 
 把仓库链接和下面的[配置说明](#直接交给你的-codex)发给你电脑上的 Codex。配置完成后，你只需说明想拿到什么结果。**按任务选组长、自动分工。** 小事直接答，需要一项专长就找一家，复杂项目再让三家配合。
 
 例如，“翻译安装说明”可以由 Claude 领队，“开发一个翻译软件”由 Codex 领队，“比对多个公开来源”由 Grok 领队。组长提出方案、分工和验收标准。Codex 始终负责在本机操作、实际派单、核对结果和最终交付。
 
-**推荐从官方客户端登录开始。** 使用你自己的 Claude Code 和 Grok Build，无需为本工具生成 API 密钥。三家账号的额度相互独立，实际费用以各家账单为准。本版已在 Windows 验证 Codex 安装和分工预览。派单到合并验收用的是模拟客户端，真实双家联调和桌面审批体验仍待验证。见[验证记录](subscription/EVIDENCE.md)。
+**推荐从官方客户端登录开始。** 使用你自己的 Claude Code 和 Grok Build，无需为本工具生成 API 密钥。三家账号的额度相互独立，实际费用以各家账单为准。此版使用模拟客户端在 Windows 上实测了断线、重连、取回两份文件和防重复派单。真实账号和桌面审批体验需在自己的环境中验证。见[验证记录](subscription/EVIDENCE.md)。
 
-**Windows 用户请在两家任务结束、取回回答后再退出 Codex。** 退出宿主可能同时中断后台任务。若已经退出，重开后只查原请求。遇到 `provider_busy` 时先[核对占位](subscription/README.md#释放卡住的并发位)，不要重发或删账本。
+**Windows 默认仍需等结果取回再退出 Codex。** 启用 `--background` 后，先确认每个在途成员都返回 `execution=independent`，再断开连接。重开后只查原请求。出现 `provider_busy` 时先[核对占位](subscription/README.md#释放卡住的并发位)，不要重发或删账本。
 
 ## 直接交给你的 Codex
 
@@ -25,13 +25,14 @@
 请在这台电脑上帮我配置 Codex、Claude 和 Grok 协作。
 仓库 https://github.com/nisen0808-web/ai-collaboration-guide
 
-请使用固定标签 v0.3.5 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
+请使用固定标签 v0.4.0 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
 先检查已有协作服务、在途任务和规则。如已有服务，先核对版本，不要重复注册。
 将完整源码放在我同意长期保留的目录，不要覆盖正在使用的版本。
 缺少软件时，请从官方渠道指导我安装。
 如果这台电脑依赖代理，请检查 Codex 启动的服务能否收到所需变量。配置里只列变量名，不显示变量值。
 请指导我在自己的终端登录，别向我索要密钥、验证码或登录截图，不要切换到付费 API。
 让我选择模型和思考强度。默认只在当前项目配置自动分工，只有我明确要求时才改全局规则。
+让我分别选择是否启用独立后台、Windows 静默提醒。并行开发只生成预览，未经许可不要应用或运行生成的代码。
 派单前分别核对允许 Claude 和 Grok 看到的内容。高风险任务不扩大授权，范围不清的资料先留在本机。
 保留原设置。经我确认后配置连接，合并新版通用规则，启用动态领队和三级分工。
 先只预览几种任务的分工，不发送给供应商。我同意真实测试后，再在新聊天里用同一道合成题各测一次。
@@ -100,14 +101,18 @@ python ai_team.py install --grok-model "<Grok 模型 ID>"
 ```
 
 <details>
-<summary>想自选模型、思考强度、等待时间或配置目录？</summary>
+<summary>想自选模型、思考强度、后台、提醒、等待时间或配置目录？</summary>
 
 在上面同一条安装命令中追加所需选项。不要为调整参数重复运行安装命令。
+
+同时开启独立后台和 Windows 桌面提醒可追加 `--background --desktop-notify`。两项可分别选择。已安装请按[升级与停用](#升级与停用)调整原连接。详见[启用方式和系统要求](subscription/CODEX_SETUP.md#选择后台和提醒)。
 
 | 选项 | 用法 |
 | --- | --- |
 | `--claude-model`、`--grok-model` | Claude 可选模型名或别名。新安装必须指定 Grok 模型。 |
 | `--claude-effort`、`--grok-effort` | 默认均为 `medium`。Claude 可填 `low`、`medium`、`high`、`xhigh`、`max`。Grok 还可填 `none`、`minimal`。以账号和模型支持的档位为准，例如 [Grok 4.7](https://docs.grok.com/build/agents-window/models/grok-4-7) 只列 `low` 到 `xhigh` 四档。 |
+| `--background` | 新任务请求独立运行。Windows 使用当前用户的一次性计划任务。 |
+| `--desktop-notify` | 在 Windows 请求静默提醒，只显示协作者和状态。 |
 | `--timeout` | 默认 600 秒，可设 30–900 秒。达到等待阈值后，原任务仍可能在运行。 |
 | `--data-dir`、`--claude-profile`、`--grok-profile` | 选择私有数据目录或明确指定的客户端配置。不要复制登录文件。 |
 | `--claude-cli`、`--grok-cli`、`--codex-cli`、`--python-cli` | 找不到命令或默认解释器路径不稳定时，指定相应的可执行文件。 |
@@ -138,6 +143,18 @@ python ai_team.py install --grok-model "<Grok 模型 ID>"
 3. Codex 能分别说明**模型和思考强度的证据**。客户端记录匹配不代表服务端独立认证，缺少证据时标为未验证。见[结果与隐私](subscription/README.md#结果与隐私)。
 
 ## 日常用法
+
+### 让两家各写一个文件
+
+可以把下面这句话直接发给配置好的 Codex。
+
+> 为一个小型 Python 库并行生成两个独立文件。请 Claude 写 `src/add.py` 实现 add(a, b)，请 Grok 写 `src/subtract.py` 实现 subtract(a, b)。使用 collab_develop，只派一次。完成后取回两份原回答，合并预览，给我看差异和建议测试。先别改项目，也别运行生成的代码。
+
+- **并行开发**适合两个互不依赖的文本文件。文件保存在专用数据目录，工具不会替你改仓库、建分支或提交代码。需要先看第一份结果才能做第二份时，仍按顺序分工。
+- **独立后台**启用后，先保存批次请求键。确认两家都已独立接手，再关闭原连接。重开后告诉 Codex “按原批次键查进度，取回原结果，不要重新派单”。关机、注销或系统结束进程后不保证继续。
+- **完成通知**默认写入本机记录，并尝试告知当前 MCP 客户端。部分客户端不展示日志通知。Windows 可另开静默提醒。错过提醒可按原请求键补查。
+
+[完整参数、回执和恢复例子](subscription/README.md#并行开发和完成通知)
 
 ### 三级协作和动态领队
 
@@ -184,6 +201,9 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 | `collab_plan` | 只在本地生成组长、参与者、职责和顺序。 |
 | `collab_status` | 按范围检查一家或两家的配置、可用状态和本机占用。 |
 | `collab_submit_pair` | 两项独立任务带上同一份分工并行提交。各自只收到自己的职责和任务，每份含职责最多 100,000 个 UTF-8 字节。 |
+| `collab_develop` | 并行生成两个独立文本文件。该调用已经派单，同批不用再调 `collab_submit_pair`。 |
+| `collab_wait` | 只读本机完成记录，按请求键和游标补查，单次最多等 45 秒。 |
+| `collab_workspace` | 取回两份完整原结果后，校验文件并合并预览。 |
 | `collab_submit` | 单家工作或按顺序分步提交。带分工的第二步需要上一步核对后的回执。 |
 | `collab_snapshot`、`collab_check` | 前者只读批次快照，后者查看单个请求的已存状态。两者都可能滞后。 |
 | `collab_result` | 按供应商和子请求标识取回原任务的最新结果，不重新派单。 |
@@ -207,11 +227,13 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 
 ## 升级与停用
 
-- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.3.5`，工具列表应包含 `collab_plan`。从 0.2.x 升级时，在你原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，避免旧规则仍要求每次都派给两家。旧请求继续按原标识查询，不必重新注册或重发。
+- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.4.0`，工具列表应包含 `collab_develop`、`collab_workspace` 和 `collab_wait`。从 0.2.x 升级时，在你原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，避免旧规则仍要求每次都派给两家。旧请求继续按原标识查询，不必重新注册或重发。
 - **升级前**，先在独立目录检查新版。等在途任务安全结束，备份现有配置，核对服务指向的代码、模型参数、数据目录与规则，再更新原连接并重载。保留原账本，避免两套服务同时派单。
 - **停用前**，等在途任务结束。只移除自己选择添加的协作规则，再在 Codex 中停用对应的 MCP 连接。保留其他服务和指令。注册仍指向源码目录时不要直接删除目录。[Codex MCP 管理](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 
 ## 隐私与本机记录
+
+请将数据目录放在代码库外、只允许本人访问的位置。`dev/` 下的文件预览含生成内容，`completion.sqlite3` 保存作业标识的摘要、状态和序号。不要把这些文件提交到 Git。
 
 只发送必要且获准分享的内容。不要把密码、密钥、验证码、完整聊天记录、客户端配置或账本上传到仓库。主账本不保存任务和回答正文，但供应商适配器和官方客户端可能在本机留存这些内容。Windows 下的 Claude 会话核验为可选项，启用前请看[记录范围与清理限制](subscription/README.md#结果与隐私)。
 

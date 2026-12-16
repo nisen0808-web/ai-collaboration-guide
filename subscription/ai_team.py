@@ -241,6 +241,11 @@ def build_adapters(args: argparse.Namespace, issues: dict | None = None) -> dict
             )
     except Exception as error:
         issues["grok"] = _setup_issue(error)
+    for adapter in adapters.values():
+        if getattr(args, "background", False):
+            adapter.background = True
+        if getattr(args, "desktop_notify", False):
+            adapter.desktop_notify = True
     return adapters
 
 
@@ -347,8 +352,13 @@ def parser() -> argparse.ArgumentParser:
     common.add_argument("--codex-cli", default="codex", help="Codex executable for installation")
     result = argparse.ArgumentParser(description=__doc__)
     modes = result.add_subparsers(dest="mode", required=True)
-    modes.add_parser("serve", parents=[common], allow_abbrev=False, help="Start the local MCP server")
+    server = modes.add_parser("serve", parents=[common], allow_abbrev=False, help="Start the local MCP server")
     install = modes.add_parser("install", parents=[common], allow_abbrev=False, help="Register this service in Codex. Requires existing Claude and Grok launchers")
+    for mode in (server, install):
+        mode.add_argument("--background", action="store_true",
+                          help="Request independent workers. Windows uses one temporary task per job.")
+        mode.add_argument("--desktop-notify", action="store_true",
+                          help="Request silent, status-only Windows desktop notices on completion.")
     install.add_argument("--python-cli", help=f"{_PYTHON_REQUIREMENT} launcher path or command for this installation; defaults to the running interpreter")
     models = modes.add_parser("models", parents=[common],
                               help="Ask the official Grok client which models this tool's profile can select")
@@ -504,6 +514,10 @@ def main(argv: list[str] | None = None) -> int:
                        "--timeout", str(args.timeout)]
             if args.claude_session_evidence:
                 command.append("--claude-session-evidence")
+            if args.background:
+                command.append("--background")
+            if args.desktop_notify:
+                command.append("--desktop-notify")
             for flag, value in (("--claude-profile", claude_profile), ("--grok-profile", grok_profile)):
                 if value:
                     command.extend((flag, value))

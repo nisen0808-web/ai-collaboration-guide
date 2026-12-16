@@ -44,6 +44,7 @@ else:
 _ACTIVE = ("dispatching", "queued", "running", "submission_uncertain", "not_submitted")
 _PRELAUNCH_ABORTED = "prelaunch_aborted_v1"
 _TERMINAL = ("succeeded", "failed", "incomplete")
+_WINDOWS_HANDOFF = os.name == "nt"
 _EXIT_UNCONFIRMED = ("process_exit_unconfirmed", "process_still_running",
                      "worker_identity_unconfirmed", "operator_released")
 _SCHEMA = """CREATE TABLE IF NOT EXISTS jobs (
@@ -220,7 +221,8 @@ def _consistent_record(job_id: str, state: str, worker_pid: int | None,
     status = result.get("status")
     if state == _PRELAUNCH_ABORTED:
         return (worker_pid is None and worker_identity is None and
-                result == {"status": "not_submitted", "job_id": job_id, "reason": "state_write_failed"})
+                result.get("reason") in ("state_write_failed", "worker_unavailable") and
+                result == {"status": "not_submitted", "job_id": job_id, "reason": result["reason"]})
     if state == "not_submitted":
         return False  # Legacy generic terminal is never proof of no launch.
     if state == "dispatching":
@@ -417,17 +419,21 @@ class _Ledger:
                         "AND state='dispatching' AND worker_pid IS NULL AND worker_identity IS NULL AND result_json=?",
                         (job_id, _pending(job_id)))
 
-    def finish_known_unstarted(self, job_id: str) -> bool:
-        """Persist a caller-observed pre-launch failure without overwriting a claim."""
-        state = {"status": "not_submitted", "job_id": job_id, "reason": "state_write_failed"}
+    def finish_known_unstarted(self, job_id: str, *, reason="state_write_failed") -> bool:
+        """Atomically fence an unclaimed job against a future worker launch."""
+        if reason not in ("state_write_failed", "worker_unavailable"):
+            return False
+        state = {"status": "not_submitted", "job_id": job_id, "reason": reason}
         with self._connect() as con:
             changed = con.execute("UPDATE jobs SET state=?, result_json=? WHERE job_id=? "
                                   "AND state=? AND worker_pid IS NULL AND worker_identity IS NULL AND result_json=?",
                                   (_PRELAUNCH_ABORTED, json.dumps(state), job_id, "dispatching", _pending(job_id))).rowcount
         return changed == 1
 
-    def proves_prelaunch_aborted(self, task_id: str, job_id: str) -> bool:
+    def proves_prelaunch_aborted(self, task_id: str, job_id: str, *, reason="state_write_failed") -> bool:
         """Check local immutable-state evidence bound to the original task/job."""
+        if reason not in ("state_write_failed", "worker_unavailable"):
+            return False
         if not _valid_id(job_id) or not isinstance(task_id, str) or not 1 <= len(task_id) <= 128:
             return False
         try:
@@ -437,7 +443,7 @@ class _Ledger:
                                   "AND state=? AND worker_pid IS NULL AND worker_identity IS NULL",
                                   (job_id, task_key, _PRELAUNCH_ABORTED)).fetchone()
             return bool(row and _record(row["result_json"]) == {
-                "status": "not_submitted", "job_id": job_id, "reason": "state_write_failed"})
+                "status": "not_submitted", "job_id": job_id, "reason": reason})
         except (OSError, sqlite3.Error, ValueError, TypeError, UnicodeError):
             return False
 
@@ -642,8 +648,18 @@ def _worker_env() -> dict[str, str]:
             if isinstance((value := os.environ.get(name)), str) and "\0" not in value}
 
 
+def _background():
+    if __package__ and "." in __package__:
+        from .. import background
+    else:
+        import background
+    return background
+
+
 class DurableGrokAdapter:
     """One detached process per job, with persistent deduplication and polling."""
+    background = False
+    desktop_notify = False
 
     def __init__(self, cli: str, model: str, effort: str, profile_dir: str,
                  state_root: str, timeout_seconds: int = 600, max_concurrency: int = 2):
@@ -711,14 +727,14 @@ class DurableGrokAdapter:
             return {"status": "not_submitted", "reason": "task_id_conflict"}
         if result == "existing":
             old = self.poll(job_id)
-            if (old.get("status") == "not_submitted" and old.get("reason") == "state_write_failed"
-                    and _Ledger.proves_prelaunch_aborted(self.ledger, task_id, job_id)):
-                # This exact persisted state is written only before any worker
-                # launch is attempted. Preserve the truthful outcome without
+            if (old.get("status") == "not_submitted"
+                    and _Ledger.proves_prelaunch_aborted(self.ledger, task_id, job_id, reason=old.get("reason"))):
+                # A worker cannot claim this sealed reservation.
+                # Preserve the truthful outcome without
                 # launching again or implying an earlier provider submission.
                 # Omit job_id so the coordinator does not treat it as a
                 # possibly submitted provider job.
-                return {"status": "not_submitted", "reason": "state_write_failed", "replayed": True}
+                return {"status": "not_submitted", "reason": old["reason"], "replayed": True}
             if old["status"] not in _ACTIVE:
                 return {"status": "not_submitted", "reason": "already_submitted", "job_id": job_id, "replayed": True}
             return {"status": old["status"], "job_id": job_id, "replayed": True}
@@ -748,8 +764,30 @@ class DurableGrokAdapter:
             options["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
         else:
             options["start_new_session"] = True
+        if self.background is True and _WINDOWS_HANDOFF:
+            try:
+                if _background().launch("grok", self.ledger.root, job_id, options["env"], self.ledger.root,
+                                        desktop_notify=self.desktop_notify is True):
+                    return {"status": "queued", "job_id": job_id, "execution": "independent"}
+                # Only an atomic pre-claim abort proves that no worker could
+                # have reached the provider, even with a late scheduler start.
+                if self.ledger.finish_known_unstarted(job_id, reason="worker_unavailable"):
+                    folder = self.ledger.jobs_dir / job_id
+                    try:
+                        if _not_reparse(folder):
+                            (folder / "request.json").unlink()
+                    except OSError:
+                        pass
+                    return {"status": "not_submitted", "reason": "worker_unavailable"}
+            except Exception:
+                pass
+            return {"status": "submission_uncertain", "job_id": job_id,
+                    "reason": "worker_start_unconfirmed", "execution": "unconfirmed"}
         try:
-            subprocess.Popen(_worker_command(self.ledger.root, job_id), **options)
+            command = _worker_command(self.ledger.root, job_id)
+            if self.desktop_notify is True:
+                command.append("--desktop-notify")
+            process = subprocess.Popen(command, **options)
         except (OSError, ValueError, TypeError):
             # The process-creation result is ambiguous. Preserve the record and
             # original request; never auto-spawn a replacement.
@@ -759,6 +797,8 @@ class DurableGrokAdapter:
                 pass  # An unresolved reservation already blocks resubmission.
             return {"status": "submission_uncertain", "job_id": job_id,
                     "reason": "worker_start_unconfirmed"}
+        if self.background is True:
+            return _background().session_receipt(process, job_id, lambda: self.ledger.get(job_id).worker_pid)
         return {"status": "queued", "job_id": job_id}
 
     def poll(self, job_id: str) -> dict:
@@ -807,7 +847,7 @@ class DurableGrokAdapter:
                 "login_verified": False}
 
 
-def worker_main(root: str, job_id: str) -> int:
+def worker_main(root: str, job_id: str, *, claimed_callback=None, desktop_notify=False) -> int:
     if not _valid_id(job_id):
         return 2
     try:
@@ -816,6 +856,23 @@ def worker_main(root: str, job_id: str) -> int:
             return 2  # A duplicate worker must never run the same task.
     except (OSError, ValueError, sqlite3.Error):
         return 2
+    try:
+        if claimed_callback is not None:
+            claimed_callback()
+        return _run_claimed(ledger, job_id)
+    finally:
+        try:
+            job = ledger.get(job_id)
+            if (job and job.state in (*_TERMINAL, "finished_uncertain")
+                    and job.worker_pid == os.getpid() and job.worker_identity == _process_identity(os.getpid())
+                    and _consistent_record(job_id, job.state, job.worker_pid, job.worker_identity, job.result)):
+                _background().notify("grok", ledger.root, job_id, job.state, job.result,
+                                     desktop_notify=desktop_notify)
+        except Exception:
+            pass
+
+
+def _run_claimed(ledger: _Ledger, job_id: str) -> int:
     request_path = ledger.jobs_dir / job_id / "request.json"
     try:
         if not _not_reparse(request_path.parent) or not _not_reparse(request_path):
@@ -869,6 +926,6 @@ def worker_main(root: str, job_id: str) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4 or sys.argv[1] != "--worker":
+    if not (len(sys.argv) == 4 or sys.argv[4:] == ["--desktop-notify"]) or sys.argv[1] != "--worker":
         raise SystemExit(2)
-    raise SystemExit(worker_main(sys.argv[2], sys.argv[3]))
+    raise SystemExit(worker_main(sys.argv[2], sys.argv[3], desktop_notify=len(sys.argv) == 5))

@@ -55,7 +55,25 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.3.5
+## Tool behavior in MCP 0.4.0
+
+* Use `collab_develop` in place of a text pair for two independent files.
+  It binds `claude_path` and `grok_path` to the pair digest and reserves both
+  before dispatch. Each `collab_result` can stage one complete UTF-8 file.
+  A failed stage preserves the answer and withholds the review reference.
+  `collab_workspace` verifies both current references and hashes, publishes a
+  separate preview under the data directory and never executes or applies it.
+* With `--background`, check each member for `execution=independent` before
+  closing the host. A submitted job may still be awaiting handoff. Windows
+  uses an on-demand, interactive-user task. No worker is resumed on reboot.
+* The worker writes a best-effort event after saving its outcome. A live
+  stdio connection can push `notifications/message` at level `notice` for
+  up to 24 new submissions at once, for up to 20 minutes each. Match the
+  transient `notice_id` in the initial reply. Replays do not subscribe.
+  `collab_wait` reads local events by original key, with a per-key cursor
+  (`after`) and a 0–45 second timeout (`seconds`). A missing pair receipt
+  can delay the batch cursor. Use the known child key for that member.
+  Always check the original result before making a review decision.
 
 `collab_plan` uses local, deterministic rules to propose a tier, lead, recipients,
 roles and order. It never checks accounts or dispatches. The host checks user
@@ -92,7 +110,7 @@ text is recoverable.
 `collab_check` and `collab_snapshot` open the ledger read-only and do not poll
 adapters. Their snapshots may be stale. `collab_status` can persist pending
 pre-launch failures. `collab_result` can update state and invalidate or
-replace a review reference. Only planning and the two stored lookups advertise a read-only
+replace a review reference. Planning, both stored lookups and `collab_wait` advertise a read-only
 hint. Hosts decide how to handle [MCP annotations](https://modelcontextprotocol.io/specification/2025-11-25/schema#toolannotations).
 Invalid calls return fixed [error codes](../README.md#请求错误码) in
 `structuredContent.error` and a short message in `content`.
@@ -117,5 +135,5 @@ Invalid calls return fixed [error codes](../README.md#请求错误码) in
 Run the offline checks from this directory:
 
 ```sh
-python -m unittest -v test_coordinator test_mcp_stdio test_pairs test_pair_transport test_assignments test_routing
+python -m unittest discover -v
 ```

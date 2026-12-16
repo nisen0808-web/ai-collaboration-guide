@@ -418,6 +418,21 @@ class EntryPointTests(unittest.TestCase):
         self.assertFalse(run.call_args.kwargs["shell"])
         self.assertIn("Added MCP server ai_team_", output.getvalue())
 
+        self.assertNotIn("--background", command)
+        self.assertNotIn("--desktop-notify", command)
+
+    def test_install_forwards_background_and_notification_opt_ins(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(ai_team, "executable", return_value="/synthetic/codex"), \
+             patch.object(ai_team.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run, \
+             redirect_stdout(io.StringIO()):
+            self.assertEqual(ai_team.main(["install", "--grok-model", "grok-synthetic",
+                                          "--data-dir", tmp, "--background", "--desktop-notify"]), 0)
+        command = run.call_args.args[0]
+        for flag in ("--background", "--desktop-notify"):
+            self.assertEqual(command.count(flag), 1)
+            self.assertGreater(command.index(flag), command.index("serve"))
+
     def test_install_repeat_does_not_add_or_read_existing_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
             marker = Path(tmp, "codex-install-attempt.txt")
@@ -855,7 +870,7 @@ class EntryPointTests(unittest.TestCase):
                                     capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0)
             replies = {r["id"]: r["result"] for r in map(json.loads, result.stdout.splitlines())}
-            self.assertEqual(replies[1]["serverInfo"]["version"], "0.3.5")
+            self.assertEqual(replies[1]["serverInfo"]["version"], "0.4.0")
             plan = replies[2]["structuredContent"]
             self.assertEqual(plan["assignment"], dict(tier="team", lead="claude",
                              sequence="grok_first", providers=["grok", "claude"]))

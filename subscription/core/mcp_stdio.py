@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import secrets
 import sys
 import threading
 import time
@@ -50,7 +51,33 @@ _REF = {"type": "string", "pattern": "^[0-9a-f]{32}$",
         "description": ("Required for accepted only. Copy review_ref from this member's final collab_result. "
                         "Issuing a reference requires an observed local client exit.")}
 
+_PATH = {"type": "string", "minLength": 1, "maxLength": 240,
+         "description": "A distinct relative preview path. Use / between file names."}
 TOOLS = [
+    {"name": "collab_develop",
+     "description": ("Send two independent file tasks once. Both use provider accounts. Retrieve each "
+                     "collab_result to stage its file. Use collab_workspace to combine the preview. "
+                     "Never runs the files or writes to a project."),
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+     "inputSchema": {"type": "object", "properties": {
+         "claude_task": _PAIR_TASK, "grok_task": _PAIR_TASK, "request_key": _PAIR_KEY, "assignment": _ASSIGNMENT,
+         "claude_path": _PATH, "grok_path": _PATH, "independent": {"type": "boolean", "const": True}},
+         "required": ["claude_task", "grok_task", "request_key", "independent", "claude_path", "grok_path"],
+         "additionalProperties": False}},
+    {"name": "collab_workspace",
+     "description": ("Check and combine staged files under the private data directory without executing "
+                     "or accepting them, polling adapters or rotating review references."),
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+     "inputSchema": {"type": "object", "properties": {"request_key": _PAIR_KEY},
+                     "required": ["request_key"], "additionalProperties": False}},
+    {"name": "collab_wait",
+     "description": ("Read local completion events for one request or pair. Resume after the last cursor. "
+                     "No events is not evidence of non-submission. Never polls providers."),
+     "annotations": {"readOnlyHint": True, "openWorldHint": False},
+     "inputSchema": {"type": "object", "properties": {
+         "request_key": _KEY, "after": {"type": "integer", "minimum": 0, "default": 0},
+         "seconds": {"type": "integer", "minimum": 0, "maximum": 45, "default": 0}},
+         "required": ["request_key"], "additionalProperties": False}},
     {"name": "collab_plan",
      "description": ("Plan locally without probing, storing the objective or dispatching. Check the suggestion "
                      "against the user's intent, risk and permissions. Use tier, lead, specialist or sequence "
@@ -104,7 +131,8 @@ TOOLS = [
                      "required": ["request_key"], "additionalProperties": False}},
     {"name": "collab_result",
      "description": ("Poll an existing job through its adapter without resubmitting. Returns available "
-                     "output and updates local status. A new read can replace or invalidate a review_ref."),
+                     "output and updates local status. A development result may stage a private file. "
+                     "A new read can replace or invalidate a review_ref."),
      "annotations": {"readOnlyHint": False, "idempotentHint": False, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": {"provider": {"type": "string", "enum": ["claude", "grok"]},
          "request_key": _KEY}, "required": ["provider", "request_key"], "additionalProperties": False}},
@@ -124,6 +152,9 @@ TOOLS = [
 # Identifiers, task text, review references and arbitrary exception messages
 # must never be included in a diagnostic. Unknown codes stay generic.
 _INPUT_MESSAGES = {
+    "invalid_paths": "Choose two distinct safe relative file paths using / separators.",
+    "request_not_found": "No matching local request. Verify the original key. Do not submit again.",
+    "not_development": "A file preview requires a collab_develop key.",
     "invalid_assignment": "Check the tier, lead, sequence and recipients against collab_plan. Do not dispatch direct work.",
     "invalid_arguments": "Invalid tool or arguments. Check the required fields and values.",
     "input_too_large": f"Each new task must fit {MAX_TASK_UTF8_BYTES} UTF-8 bytes.",
@@ -147,7 +178,7 @@ def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=No
         return plan_work(**arguments)
     if name == "collab_status" and arguments.keys() <= {"scope"}:
         return core.status(**arguments)
-    if name in ("collab_submit", "collab_submit_pair") and "assignment" in arguments:
+    if name in ("collab_submit", "collab_submit_pair", "collab_develop") and "assignment" in arguments:
         if not isinstance(arguments["assignment"], dict):
             raise InputError("invalid assignment", code="invalid_assignment")
     if name == "collab_submit" and arguments.keys() - {"assignment", "after_key", "after_ref"} == {
@@ -156,6 +187,13 @@ def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=No
                 isinstance(arguments.get("after_key"), str) and isinstance(arguments.get("after_ref"), str)):
             raise InputError("invalid handoff", code="review_ref_invalid")
         return core.submit(**arguments)
+    if name == "collab_wait" and "request_key" in arguments and arguments.keys() <= {"request_key", "after", "seconds"}:
+        return core.wait(**arguments)
+    if name == "collab_workspace" and set(arguments) == {"request_key"}:
+        return core.workspace(**arguments)
+    if name == "collab_develop" and arguments.keys() - {"assignment"} == {
+            "claude_task", "grok_task", "request_key", "independent", "claude_path", "grok_path"}:
+        return core.develop(**arguments, slots=submit_slots)
     if name in ("collab_submit_pair", "collab_snapshot", "collab_review_and_finish"):
         validate_request_key(arguments.get("request_key"))
     if name == "collab_submit_pair" and arguments.keys() - {"assignment"} == {
@@ -213,8 +251,8 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             requested = params.get("protocolVersion")
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
-                      "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.3.5"},
+                      "capabilities": {"tools": {}, "logging": {}},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.4.0"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Before dispatch, check what each recipient may receive. Higher risk does not expand "
@@ -225,6 +263,10 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "Pass the scope to collab_status and the unchanged assignment to submissions. "
                           "The lead proposes the approach. Codex owns execution, checks and final decisions. "
                           "Send a separate task per recipient. Use collab_submit for single or ordered work. "
+                          "For two independent files use collab_develop instead of another pair submission. "
+                          "Keep the connection open until each execution mode is confirmed independent. "
+                          "Use collab_wait on the original key, then collab_result per member "
+                          "and collab_workspace to inspect the preview before any authorized application. "
                           "Only after reviewing and accepting stage one, provide after_key and its latest "
                           "review_ref as after_ref for stage two. Never forward unapproved material. "
                           "Share only task-relevant information, use a unique "
@@ -236,6 +278,10 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "collaboration; do not treat login, configuration, or a queued job as a verified result. "
                           "The user manages provider accounts and billing. Do not claim a particular model, "
                           "reasoning strength, billing channel, or execution unless supported by evidence.")}
+        elif method == "logging/setLevel":
+            if params.get("level") not in _LEVELS:
+                return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": "Invalid level"}}
+            result = {}
         elif method == "ping":
             result = {}
         elif method == "tools/list":
@@ -285,6 +331,74 @@ def _invalid_constant(_):
     raise ValueError("Invalid JSON number")
 
 
+_LEVELS = ("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency")
+
+
+class _Notices:
+    """Best-effort push for new submissions on this connection only."""
+
+    def __init__(self, core, write):
+        self.core = core
+        self.write = write
+        self.stop = threading.Event()
+        self.enabled = True
+        self.capacity = threading.BoundedSemaphore(24)
+
+    def prepare(self, request, response):
+        result = (response or {}).get("result", {}).get("structuredContent", {})
+        if self.stop.is_set() or result.get("replayed") is not False:
+            return
+        params = request["params"]
+        if params.get("name") not in ("collab_submit", "collab_submit_pair", "collab_develop"):
+            return
+        key = params["arguments"]["request_key"]
+        members = result.get("members", {result.get("provider"): result})
+        ids = {p: m.get("request_key", key) for p, m in members.items()
+               if p in PAIR_PROVIDERS and m.get("status") != "not_submitted"
+               and isinstance(m.get("task_id"), str) and re.fullmatch("[0-9a-f]{32}", m["task_id"])}
+        if not ids or not self.capacity.acquire(blocking=False):
+            return
+        # Only this reply and its push share a correlation token. Durable IDs
+        # and user-supplied keys must never be written to the MCP log.
+        result["notice_id"] = secrets.token_hex(12)
+        response["result"]["content"][0]["text"] = json.dumps(result, ensure_ascii=True)
+        return ids, result["notice_id"]
+
+    def subscribe(self, plan):
+        if not plan:
+            return
+        try:
+            threading.Thread(target=self._watch, args=plan, daemon=True).start()
+        except Exception:
+            self.capacity.release()
+
+    def _watch(self, ids, nonce):
+        deadline = time.monotonic() + 1200
+        try:
+            while ids and time.monotonic() < deadline and not self.stop.wait(1):
+                # Each member may finish before the other one has a receipt.
+                for provider, key in list(ids.items()):
+                    batch = self.core.wait(key)
+                    if batch.get("error") == "not_submitted":
+                        del ids[provider]
+                        continue
+                    for event in batch["events"]:
+                        if event["provider"] != provider:
+                            continue
+                        del ids[provider]
+                        if self.enabled and not self.stop.is_set():
+                            self.write({"jsonrpc": "2.0", "method": "notifications/message",
+                                        "params": {"level": "notice", "logger": "ai_team",
+                                                   "data": {"provider": provider, "status": event["status"],
+                                                            "notice_id": nonce}}})
+                        break
+        except Exception:
+            # A closing pipe or an unavailable event ledger never affects jobs.
+            pass
+        finally:
+            self.capacity.release()
+
+
 def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_workers: int = 2) -> None:
     """Handle tool calls concurrently so one slow adapter cannot block status.
 
@@ -301,6 +415,8 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
     # provider slots as single submits, independently for each new member.
     pair_slots = threading.BoundedSemaphore(per_provider)
     control_slots = threading.BoundedSemaphore(control_workers)
+    wait_slots = threading.BoundedSemaphore(4)
+    preview_slots = threading.BoundedSemaphore(2)
     output_lock = threading.Lock()
     workers = []
 
@@ -310,9 +426,14 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
                 stdout.write(json.dumps(response, ensure_ascii=True, separators=(",", ":")) + "\n")
                 stdout.flush()
 
+    notices = _Notices(core, write)
+
     def work(message, slots):
         try:
-            write(handle(core, message, submit_slots=submit_slots))
+            reply = handle(core, message, submit_slots=submit_slots)
+            plan = notices.prepare(message, reply)
+            write(reply)
+            notices.subscribe(plan)
         finally:
             slots.release()
 
@@ -330,7 +451,11 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
                     arguments = params.get("arguments", {}) if isinstance(params, dict) else {}
                     provider = arguments.get("provider") if isinstance(arguments, dict) else None
                     tool_name = params.get("name") if isinstance(params, dict) else None
-                    if tool_name == "collab_submit_pair":
+                    if tool_name == "collab_wait":
+                        slots = wait_slots
+                    elif tool_name == "collab_workspace":
+                        slots = preview_slots
+                    elif tool_name in ("collab_submit_pair", "collab_develop"):
                         slots = pair_slots
                     elif isinstance(provider, str) and provider in submit_slots and tool_name == "collab_submit":
                         slots = submit_slots[provider]
@@ -355,9 +480,12 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
                             continue
                 else:
                     response = handle(core, message)
+                    if response and "result" in response and message.get("method") == "logging/setLevel":
+                        notices.enabled = _LEVELS.index(message["params"]["level"]) <= _LEVELS.index("notice")
             except (ValueError, TypeError, RecursionError):
                 response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
         write(response)
+    notices.stop.set()
     # stdin can close while worker calls are still in flight. Allow quick
     # replies to flush, then exit without assuming that slow submits failed.
     deadline = time.monotonic() + 1

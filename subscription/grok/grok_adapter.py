@@ -231,7 +231,8 @@ class GrokAdapter:
                 return
             inspect = subprocess.run([str(self.cli), "inspect", "--json"], cwd=str(work), env=env,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, timeout=15, shell=False, check=False)
+                                     stderr=subprocess.DEVNULL, timeout=15, shell=False, check=False,
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if inspect.returncode != 0 or len(inspect.stdout) > 1_000_000:
                 self._update(job_id, status="failed", error="inspection_unavailable", submitted=False)
                 return
@@ -278,7 +279,8 @@ class GrokAdapter:
                 safe_cleanup = False
                 child = subprocess.Popen(argv, cwd=str(work), env=env, stdin=subprocess.DEVNULL,
                                          stdout=result_file, stderr=subprocess.DEVNULL,
-                                         shell=False, close_fds=True)
+                                         shell=False, close_fds=True,
+                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 self._update(job_id, phase="waiting")
                 try:
                     code = child.wait(timeout=self.timeout)

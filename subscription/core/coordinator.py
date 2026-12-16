@@ -19,15 +19,19 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
+    from . import lanes
     from .routing import preview_plan
 else:
+    import lanes
     from routing import preview_plan
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 if __package__ and "." in __package__:
+    from .. import completion
     from ..ledger_privacy import checked_database
 else:
+    import completion
     from ledger_privacy import checked_database
 
 
@@ -384,6 +388,15 @@ class Coordinator:
             conn.execute("""CREATE TABLE IF NOT EXISTS result_reads (
                 request_key TEXT PRIMARY KEY, token TEXT NOT NULL
             )""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS execution_modes (
+                task_id TEXT PRIMARY KEY, mode TEXT NOT NULL
+            )""")
+            # Only opt-in development pairs have file paths. A digest is
+            # usable only with the same receipt that saw the complete file.
+            conn.execute("""CREATE TABLE IF NOT EXISTS development_files (
+                task_id TEXT PRIMARY KEY, relative_path TEXT NOT NULL,
+                sha256 TEXT, review_ref TEXT
+            )""")
 
     def status(self, scope="team") -> dict:
         if scope not in ("claude", "grok", "team"):
@@ -470,6 +483,7 @@ class Coordinator:
             if row is None:
                 return {"status": "not_found"}
             result = {**dict(row), **self._assignment(conn, request_key)}
+            self._attach_mode(conn, result)
         if result.get("status") == "incomplete" and result.get("reason") == "truncated_output":
             result.update(execution_status="succeeded", truncated=True)
         # 'dispatching' could be a live dispatch or a dead process. Either way,
@@ -477,6 +491,14 @@ class Coordinator:
         if result["status"] == "dispatching":
             result["status"] = "submission_uncertain"
         return result
+
+    @staticmethod
+    def _attach_mode(conn, item):
+        if item.get("reason") == _RECEIPT_CONFLICT:
+            return
+        mode = conn.execute("SELECT mode FROM execution_modes WHERE task_id=?", (item["task_id"],)).fetchone()
+        if mode and mode["mode"] in ("independent", "attached", "unconfirmed"):
+            item["execution"] = mode["mode"]
 
     @staticmethod
     def _validate(provider: str, task: str, request_key: str, *, allow_historical: bool = False) -> tuple[int, str]:
@@ -513,6 +535,7 @@ class Coordinator:
                 replay = dict(old)
                 replay.pop("digest", None)
                 replay.update(self._assignment(conn, request_key))
+                self._attach_mode(conn, replay)
                 replay["replayed"] = True
                 if replay["status"] == "dispatching":
                     replay["status"] = "submission_uncertain"
@@ -593,14 +616,37 @@ class Coordinator:
                     (request_key,)).fetchone() is not None
                 _check_late_receipt(conn, request_key, provider, task_id, job_id,
                                     conflict=denied or reason == _RECEIPT_CONFLICT)
+            mode = result.get("execution")
+            # Recovery can bind this exact worker before the original receipt arrives.
+            if (job_id and mode in ("independent", "attached", "unconfirmed")
+                    and _owns_job(conn, request_key, provider, {"task_id": task_id, "job_id": job_id})):
+                conn.execute("INSERT INTO execution_modes VALUES (?,?)", (task_id, mode))
+            else:
+                mode = None
         if not written:
             # A concurrent recovery can already have found the worker and
             # saved its final result while submit was awaiting a receipt.
             return {**self.get(request_key), "replayed": False}
-        return {"task_id": task_id, "provider": provider, "status": status, "job_id": job_id, "reason": reason, "replayed": False}
+        return {"task_id": task_id, "provider": provider, "status": status, "job_id": job_id,
+                "reason": reason, "replayed": False, **({"execution": mode} if mode else {})}
 
     def submit_pair(self, claude_task: str, grok_task: str, request_key: str,
                     independent: bool, *, slots=None, assignment=None) -> dict:
+        return self._pair(claude_task, grok_task, request_key, independent, slots, assignment)
+
+    def develop(self, claude_task, grok_task, request_key, independent, claude_path, grok_path,
+                *, slots=None, assignment=None):
+        """Commit both file destinations with their jobs before adapter calls."""
+        task_size(claude_task)
+        task_size(grok_task)
+        try:
+            lanes.validate(claude_path, grok_path)
+        except ValueError:
+            raise InputError("invalid destinations", code="invalid_paths") from None
+        return self._pair(claude_task, grok_task, request_key, independent, slots, assignment,
+                          {"claude": claude_path, "grok": grok_path})
+
+    def _pair(self, claude_task, grok_task, request_key, independent, slots, assignment, paths=None):
         """Commit both reservations together. Only the creator may start either leg."""
         if independent is not True:
             raise InputError("independent tasks required")
@@ -612,6 +658,8 @@ class Coordinator:
             if assignment["sequence"] != "parallel":
                 raise InputError("independent team required", code="invalid_assignment")
             digest = _routed_digest(digest, assignment)
+        if paths:
+            digest = hashlib.sha256(_canonical({"development": paths, "pair": digest}).encode()).hexdigest()
         jobs = {}
         with self._db() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -623,6 +671,10 @@ class Coordinator:
                 # The parent occupies the ordinary request namespace too. A
                 # previous single-submit client cannot spend the same key again.
                 batch = uuid.uuid4().hex
+                if paths:
+                    tasks = {p: lanes.prompt(paths[p], tasks[p]) for p in PAIR_PROVIDERS}
+                    for text in tasks.values():
+                        task_size(text)
                 if assignment is not None:
                     tasks = {p: _assigned_text(p, roles[p], tasks[p]) for p in PAIR_PROVIDERS}
                     conn.execute("INSERT INTO work_assignments(request_key,assignment) VALUES (?,?)",
@@ -635,6 +687,9 @@ class Coordinator:
                                  (key, _routed_digest(validated[p][1], assignment), ident, p))
                     conn.execute("INSERT INTO pair_members(batch_id,provider,request_key) VALUES(?,?,?)",
                                  (batch, p, key))
+                    if paths:
+                        conn.execute("INSERT INTO development_files(task_id,relative_path) VALUES (?,?)",
+                                     (ident, paths[p]))
                     jobs[p] = (key, ident)
         if jobs:
             self._start_pair(tasks, jobs, self._pair_slots if slots is None else slots)
@@ -696,6 +751,8 @@ class Coordinator:
         with self._read_db(timeout=2) as conn:
             state, members = self._batch_rows(conn, request_key)
             assignment = self._assignment(conn, request_key)
+            for member in members.values():
+                self._attach_mode(conn, member)
         for item in members.values():
             item.pop("review_ref")
             if item["status"] == "dispatching":
@@ -727,6 +784,10 @@ class Coordinator:
                     if ref != item["review_ref"] or not _owns_job(
                             conn, item["request_key"], provider, completed_replay=state == "completed"):
                         raise InputError("stale result reference", code="review_ref_stale")
+                    plan = conn.execute("SELECT review_ref FROM development_files WHERE task_id=?",
+                                        (item["task_id"],)).fetchone()
+                    if plan is not None and plan["review_ref"] != ref:
+                        raise InputError("file not staged", code="review_ineligible")
                 elif ref is not None:
                     raise InputError("unexpected result reference", code="review_ref_invalid")
             if state == "pair_registered":
@@ -991,4 +1052,116 @@ class Coordinator:
             if provider == "claude":
                 result["quality_verification"].update(model_usage_matches_requested=None,
                                                        effort_verified=False)
+        if review_ref:
+            try:
+                staged = self._stage_result(result)
+                if staged is not None:
+                    result["file"] = staged
+            except Exception:
+                # A preview can fail independently of the original receipt.
+                result["file"] = {"ok": False, "error": "staging_unavailable"}
+            if "file" in result and not result["file"]["ok"]:
+                result.pop("review_ref", None)
         return result
+
+    def _stage_result(self, result):
+        # No filename ever comes from model output. Keep plaintext out of the
+        # coordinator DB, and never derive a file from partial output.
+        tid, provider, ticket = result["task_id"], result["provider"], result["review_ref"]
+        with self._read_db(timeout=2) as conn:
+            plan = conn.execute("SELECT relative_path FROM development_files WHERE task_id=?", (tid,)).fetchone()
+        if plan is None:
+            return None
+        if not result.get("local_exit_confirmed") or result.get("output_kind") != "final":
+            return {"ok": False, "error": "incomplete_result"}
+        try:
+            fingerprint = lanes.fingerprint(result["output"])
+        except ValueError:
+            return {"ok": False, "error": "invalid_file_block"}
+        # Bind immutable bytes under the current ticket before publication.
+        # A crash is recoverable by reading the same result. A different
+        # answer for an already bound task must never displace its file.
+        guard = """ WHERE task_id=? AND relative_path=? AND EXISTS
+                     (SELECT 1 FROM pair_members m JOIN requests r USING(request_key)
+                      WHERE r.task_id=? AND r.status='succeeded' AND m.review_ref=? AND m.decision IS NULL)"""
+        binding = (tid, plan[0], tid, ticket, fingerprint)
+        with self._db() as conn:
+            if not conn.execute("UPDATE development_files SET sha256=?, review_ref=NULL" + guard
+                                + " AND (sha256 IS NULL OR sha256=?)", (fingerprint, *binding)).rowcount:
+                return {"ok": False, "error": "stale_or_conflicting_result"}
+        staged = lanes.stage(Path(self.path).parent, tid, provider, plan[0], result["output"])
+        if staged["ok"]:
+            with self._db() as conn:
+                if staged["sha256"] != fingerprint or not conn.execute(
+                        "UPDATE development_files SET review_ref=?" + guard + " AND sha256=?",
+                        (ticket, *binding)).rowcount:
+                    return {"ok": False, "error": "review_ref_stale"}
+        return staged
+
+    def workspace(self, request_key):
+        """Recheck existing staged files only. Never rotate a review receipt."""
+        plan = self._workspace_plan(request_key)
+        if plan is not None:
+            batch, files, _ = plan
+            preview = lanes.assemble(Path(self.path).parent, batch, files)
+            if not preview["ok"] or plan == self._workspace_plan(request_key):
+                return preview
+        return {"ok": False, "error": "files_not_ready"}
+
+    def _workspace_plan(self, request_key):
+        with self._read_db(timeout=2) as conn:
+            _, members = self._batch_rows(conn, request_key)
+            batch = conn.execute("SELECT task_id FROM requests WHERE request_key=?", (request_key,)).fetchone()[0]
+            files = []
+            for provider in PAIR_PROVIDERS:
+                item = members[provider]
+                plan = conn.execute("SELECT * FROM development_files WHERE task_id=?", (item["task_id"],)).fetchone()
+                if plan is None:
+                    raise InputError("not a file pair", code="not_development")
+                if (item["status"] != "succeeded" or item["decision"] == "rejected"
+                        or not item["review_ref"] or item["review_ref"] != plan["review_ref"]
+                        or not _owns_job(conn, item["request_key"], provider)):
+                    return None
+                files.append(dict(ok=True, task_id=item["task_id"], provider=provider,
+                                  location=f"dev/{item['task_id']}/{provider}/{plan['relative_path']}",
+                                  relative_path=plan["relative_path"], sha256=plan["sha256"]))
+        return batch, files, [members[p]["review_ref"] for p in PAIR_PROVIDERS]
+
+    def _event_jobs(self, key):
+        """Do not advance a pair cursor until both job identities are known."""
+        validate_request_key(key)
+        with self._read_db(timeout=2) as conn:
+            parent = conn.execute("SELECT provider FROM requests WHERE request_key=?", (key,)).fetchone()
+            if not parent:
+                raise InputError("unknown request", code="request_not_found")
+            if parent["provider"] == "pair":
+                _, members = self._batch_rows(conn, key)
+                keys = [item["request_key"] for item in members.values()]
+            else:
+                keys = [key]
+            jobs = {}
+            for member in keys:
+                item = conn.execute("SELECT * FROM requests WHERE request_key=?", (member,)).fetchone()
+                if item["status"] == "not_submitted" and not item["job_id"]:
+                    continue
+                p = item["provider"]
+                if p not in PAIR_PROVIDERS or not _owns_job(conn, member, p, item):
+                    return None
+                jobs[p] = item["job_id"]
+            return jobs
+
+    def wait(self, request_key, after=0, seconds=0):
+        if (type(after) is not int or not 0 <= after < 2**63 or
+                type(seconds) is not int or not 0 <= seconds <= 45):
+            raise InputError("invalid cursor or timeout")
+        jobs = self._event_jobs(request_key)
+        if not jobs:
+            return {"events": [], "cursor": after, "timed_out": False,
+                    "error": "receipt_pending" if jobs is None else "not_submitted"}
+        try:
+            response = completion.events(Path(self.path).parent, jobs, after, seconds)
+        except Exception:
+            return {"events": [], "cursor": after, "timed_out": False, "error": "notification_unavailable"}
+        if self._event_jobs(request_key) != jobs:
+            return {"events": [], "cursor": after, "timed_out": False, "error": "receipt_pending"}
+        return response

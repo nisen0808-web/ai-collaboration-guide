@@ -1,11 +1,11 @@
-# 本机 AI 协作（0.3.5 测试版）
+# 本机 AI 协作（0.4.0 测试版）
 
 首次使用或希望让新项目默认尝试协作，请先看 [Codex 首次配置指南](CODEX_SETUP.md)。
 其中包括官方登录、连接验证和经使用者选择后合并的[通用规则模板](CODEX_GLOBAL_RULES.md)。
 
 让主控 AI 先处理任务，再分别邀请使用者自己的 Claude 和 Grok 协作，并检查各自结果。每个人使用自己的官方客户端和账号；程序不要求使用者生成或向主控提供 API 密钥。
 
-**当前是 0.3.5 测试版。** 新版能识别长推、周报、PR 审查和仓库维护检查，并在分工预览中标记未命中的目标。早期版本在 Windows 上完成过两家的简短真实任务。当前版本的测试范围和限制见[验证记录](EVIDENCE.md)。离线测试不能证明真实账号可用，跨平台与异常恢复也未完整验收。
+**当前是 0.4.0 测试版。** [并行开发和完成通知](#并行开发和完成通知)支持两份独立文本文件、状态提醒和断线补查。独立后台与 Windows 桌面提醒分别选开。已用模拟客户端验证 Windows 任务交接，真实账号、桌面提示和跨平台限制见[验证记录](EVIDENCE.md)。
 
 ## 使用方式
 
@@ -92,7 +92,7 @@ Claude 的 [`success` 结果](https://code.claude.com/docs/en/agent-sdk/python#r
 
 ### 任务执行与恢复
 
-**Windows 上请等取回所有回答再退出 Codex 或重载连接。** 在[隔离测试](EVIDENCE.md)中，退出 Codex 的 app-server 同时中断了两家模拟任务。重开后先用原键查看 `collab_check` 或 `collab_snapshot`，再用成员原键查 `collab_result`。账本中的 `running` 可能滞后，进程退出也不能证明供应商没有接到任务。仍然占位时按下一节操作。
+**Windows 未启用独立后台或交接未确认时，请等取回所有回答再退出 Codex 或重载连接。** 在早期版本的[隔离测试](EVIDENCE.md)中，退出 Codex 的 app-server 同时中断了两家模拟任务。重开后先用原键查看 `collab_check` 或 `collab_snapshot`，再用成员原键查 `collab_result`。账本中的 `running` 可能滞后，进程退出也不能证明供应商没有接到任务。仍然占位时按下一节操作。
 
 服务向主控暴露任务提交、状态和结果查询接口。主控负责理解任务、独立执行、向两家分工、核实结果并向用户说明不可用或未完成的部分。一家较慢或不可用时，另一家仍应能继续。提交是否成功无法确认时不自动重投。慢任务达到等待阈值后标记为未确认，后台可继续等待原进程并回收结果；服务重启后可以按原任务查询，但进程被系统终止或结果丢失时无法保证恢复。
 
@@ -183,7 +183,7 @@ python legacy_reconcile.py release <账本路径> <私有对账单路径> --atte
 
 - **先看规则是否命中**。顶层 `rule_matched` 只反映原始文字。比如“算一下 12 × 8”命中直接回答规则，而“未说明”返回 `false`。未命中且没有指定分工时，`direct` 和 `scope=none` 仅用于防止误派。Codex 要重新判断，必要时用明确的参数重新预览。即使原文未命中，显式选择仍然有效。不要把这个标记放进 `assignment`。
 - **直接答**。确认适合直接回答后，不再查状态或派单。
-- **单家或并行**。把其余范围传给 `collab_status` 的 `scope`，可选 `claude`、`grok` 或 `team`。省略时仍检查两家。按 `roles` 分别编写任务，只将 `assignment` 对象原样随 `collab_submit` 或 `collab_submit_pair` 传入。服务给每个成员加上自己的职责说明，不转发规划目标和另一份任务。
+- **单家或并行**。把其余范围传给 `collab_status` 的 `scope`，可选 `claude`、`grok` 或 `team`。省略时仍检查两家。按 `roles` 分别编写任务，只将 `assignment` 对象原样随 `collab_submit` 、`collab_submit_pair` 或文件任务的 `collab_develop` 传入。服务给每个成员加上自己的职责说明，不转发规划目标和另一份任务。
 - **按顺序**。上例先用 `collab_submit` 提交给 Grok。用 `collab_result` 取回第一步，核对内容、证据和本机退出状态。确认采纳后，第二次 `collab_submit` 给 Claude，使用新的请求键和相同的 `assignment`，并传入 `after_key`（第一步请求键）和 `after_ref`（第一步最新的 `review_ref`）。自行选择已获准分享的内容写入第二份任务。系统不会把上一份回答自动转给下一家。
 
 第一步未完成、拒答、截断或未确认退出时，不能推进第二步。重复读取可能换发或撤销旧回执。第二步一经登记即消耗回执，即使客户端没有成功启动也不自动重发。需要在成稿后独立复核的，等成稿完成后再规划该阶段。回执只能核对交接条件，判断内容是否正确仍由 Codex 负责。
@@ -201,6 +201,50 @@ Grok 新任务在启动前核对原任务内容、作业编号、客户端路径
 客户端回答中有损坏的 UTF-8 字节时，只有能辨认出正文的部分才会保留为 `partial`，不能用于交接。原文中合法的“�”可以正常保留。升级前请等旧任务结束并取回结果，再让连接加载新版。避免不同版本同时操作同一账本，旧版可能无法识别新版记录的 `incomplete` 状态。
 
 新请求的分工随原请求保留，查询使用 `collab_check` 或 `collab_snapshot`。不要用同一请求键更换组长、顺序或任务。旧请求不自动加上新职责，老客户端省略 `assignment` 时仍按原方式提交，无法自动获得分工和交接检查。升级时同步更新[规则模板](CODEX_GLOBAL_RULES.md)。
+
+## 并行开发和完成通知
+
+### 两份独立文件
+
+先预览分工、确认分享范围和两家就绪。两份文件不依赖彼此的输出、且已有公开接口约定时，用 `collab_develop` 一次派单。它和普通双派共用请求键、占位和验收机制。请勿为同一工作再发 `collab_submit_pair`。下面是调用参数，实际使用时给新工作一个唯一的批次键。
+
+```json
+{
+  "request_key": "build-demo-001",
+  "assignment": {"tier": "team", "lead": "codex", "providers": ["claude", "grok"], "sequence": "parallel"},
+  "independent": true,
+  "claude_path": "src/add.py",
+  "grok_path": "src/subtract.py",
+  "claude_task": "写一个 Python 函数 add(a, b)，返回两个数的和。",
+  "grok_task": "写一个 Python 函数 subtract(a, b)，返回 a 减 b。"
+}
+```
+
+1. 每家只收到自己的职责、任务和文件要求。每份任务连同追加说明和职责前缀最多 100,000 个 UTF-8 字节。使用不超过 240 字符的普通相对路径，以 `/` 分隔。绝对路径、隐藏文件、父目录、大小写冲突和文件与目录同名等都会被拦截。
+2. 保存批次键和 `members` 下的两份子请求键。批次用 `collab_snapshot` 查询。两家各自交付一段以 `<<<COLLAB_FILE_BEGIN>>>` 和 `<<<COLLAB_FILE_END>>>` 单独成行包围的非空文本，含标记的完整回复最多 32,000 字符。服务会给模型附上格式要求。
+3. 分别用子请求键和供应商名调用 `collab_result`。确认完整成功、正常退出、可生成回执后，才尝试将文件放进数据目录下的 `dev/<任务编号>/<供应商>/`。检查每份 `file.ok`、`location` 和 `sha256`。文件格式无效时仍保留原回答。不要把截断、拒答或缺失文件当作成功交付。
+4. 两份文件均准备好后，用 `collab_workspace` 和 `{"request_key":"build-demo-001"}`。服务核对回执、文件清单和摘要，返回 `location` 与 `files`。打开数据目录下的 `dev/<批次编号>/preview/` 查阅。文件被改过、混入额外文件或回执失效时，先核对原结果，不覆盖文件、不重新派发。
+5. 主控检查差异、来源和实际证据，按[双家流程](#双家协作流程)决定是否采纳。预览不执行代码、不写项目、不操作 Git。要应用、测试或发布改动，先检查生成内容并遵守项目授权。涉及同一个文件或必须依赖另一份实现时，改用分步工作。
+
+### 断开后继续运行
+
+在首次 `install` 或原服务的 `serve` 参数里选择 `--background`，参见[安装说明](CODEX_SETUP.md#选择后台和提醒)。同样适用于单家和普通双家派单。一次正常返回的批次可能还有成员在交接，按原键补查即可。
+
+| 逐家回执 | 可以做什么 |
+| --- | --- |
+| `execution=independent` | 已交接独立工作进程。所有依赖原连接的任务都已安全交接或结束后，可断开连接。 |
+| 字段缺失、`attached` 或 `unconfirmed` | 保持连接，查原请求。不要根据 `queued` 推断交接成功。 |
+| `worker_unavailable` 或 `worker_start_unconfirmed` | 检查本机执行条件与原记录。未知状态不重发。 |
+
+断开前保存请求键，重连时保持相同的数据目录和客户端配置。保持电脑开机并登录。系统强制清理进程、注销、休眠、重启或客户端自身失败都可能中断工作。Windows 计划任务的最长运行时间为两小时，独立后台不提供重启后续跑。不要在任务运行时移动或升级代码。
+
+### 收到提醒或补查进度
+
+- 正常保存结果后，工作进程尝试把完成事件写入 `completion.sqlite3`，按作业去重。尚未启动的任务、旧任务、意外终止或记录失败的任务可能没有事件。
+- 新提交的当前连接最多同时跟踪 24 次提交，每次最多 20 分钟。通过 MCP 日志 `notifications/message` 发送 `notice` 级别的消息，含供应商、状态和与本次回执对应的临时 `notice_id`。客户端可能隐藏日志。重放请求不会订阅第二次。
+- 选择 `--desktop-notify` 后，Windows 工作进程还会请求静默提醒，只有供应商和状态。无需在任务里发送邮箱、Webhook 或其他联系方式。
+- 漏看提醒或更换聊天后，给 `collab_wait` 传原键，例如 `{"request_key":"build-demo-001","after":0,"seconds":20}`。首次从 0 开始，下一次把上次的 `cursor` 作为 `after`。不同请求键分别保存游标。`seconds` 为 0–45 的整数，默认立即返回。此操作只读本机记录，不会新开客户端。
+- `events` 含序号、供应商与状态。若为 `receipt_pending`，可先查已有回执的那一家的子请求键。等待到时或通知不可用不代表任务失败，也不代表请求未发出。用 `collab_result` 查原结果并核对证据，通知不会自动验收。
 
 ## 双家协作流程
 
@@ -237,9 +281,10 @@ Grok 新任务在启动前核对原任务内容、作业编号、客户端路径
 | `review_ref_invalid` / `review_ref_stale` | 核对采纳或交接所用的最新回执。若已消耗，只查原任务，不另发新单。 |
 | `review_ineligible` / `review_conflict` | 检查成员是否成功、是否已经结项，不覆盖既有决定。 |
 | `no_accepted_content` | 两份都不采纳时不能结项，不为结项勉强采纳。 |
+| `invalid_paths`、`not_development` | 检查两条独立相对路径，预览请使用文件批次的原键。 |
 | `invalid_arguments` | 检查工具名、必填字段及类型。 |
 
-`collab_plan`、`collab_check` 和 `collab_snapshot` 标注为只读。`collab_status` 可能补记启动前的失败，`collab_result` 会更新状态并可能更换或撤销验收回执。实际审批由宿主控制。
+`collab_plan`、`collab_wait`、`collab_check` 和 `collab_snapshot` 标注为只读。`collab_status` 可能补记启动前的失败，`collab_result` 会更新状态并可能更换或撤销验收回执。`collab_workspace` 会在数据目录生成预览。实际审批由宿主控制。
 
 ## 状态与结果
 
@@ -256,6 +301,8 @@ Grok 新任务在启动前核对原任务内容、作业编号、客户端路径
 ## 结果与隐私
 
 请为 `--data-dir` 选择本人的私有目录。Linux 和 macOS 建议目录权限 `0700`。新版以 `0600` 创建 SQLite 账本，拒绝其他用户可写的直接父目录，以及链接或不安全的账本和 SQLite 辅助文件。旧版 `0644` 账本在 `0755` 目录中会被拒绝。Windows 请单独核对目录访问权限。
+
+将整个数据目录放在仓库外。`dev/` 暂存生成的文件和合并预览。`completion.sqlite3` 记录作业标识摘要、状态与序号，不保存任务或回答正文。请把预览和原回答都当成未经验证的输入。不要将本地任务目录、输出或登录文件加入 Git。
 
 升级后如见 `unsafe_ledger_permissions`，请检查账本、同名的 `-wal`、`-shm`、`-journal` 文件及其直接父目录。共享请求账本 `requests.sqlite3` 未通过权限检查时，服务启动失败并在标准错误中显示此码。只有某一家的账本未通过时，另一家仍可启动，受影响一家的 `setup_issue` 会显示此码。
 
@@ -288,3 +335,9 @@ Windows 使用者可明确选择 `--claude-session-evidence`，让新任务尝�
 ## 开发验证
 
 运行 `python run_offline_tests.py` 可执行当前本机模拟测试；该命令不会向供应商提交任务。公开发布前还需完成真实官方客户端连接、不同操作系统、任务中断恢复、隐私清理和供应商独立审查。客户端版本与可用订阅可能变化，请参照 [Claude Code](https://code.claude.com/docs/en/overview) 和 [Grok Build](https://docs.grok.com/build/overview) 官方说明。
+
+可在当前用户的 Windows 测试环境里单独验证调度权限。以下 PowerShell 命令只在本次启动的 Python 进程中开启一次性调度测试，会创建临时计划任务，使用临时目录和模拟客户端，不需要真实登录。
+
+```powershell
+python -B -c "import os,unittest; os.environ['AI_TEAM_TEST_WINDOWS_SCHEDULER']='1'; unittest.main(module='test_background_e2e', verbosity=2)"
+```

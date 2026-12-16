@@ -12,3 +12,5 @@ __pycache__/
 jobs/
 state/
 profiles/
+# Generated file previews if the data directory is here.
+/dev/
