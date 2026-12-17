@@ -1,13 +1,17 @@
-# Codex + Claude + Grok 本机协作 · 0.4.0 测试版
+# Codex + Claude + Grok 本机协作 · 0.5.0 测试版
 
 [![客户端离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml)
 [![API 示例离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml)
 
-**[下载 0.4.0 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.4.0.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.4.0/subscription/CODEX_SETUP.md) · [版本源码](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.4.0) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.4.0/subscription/EVIDENCE.md)
+**[下载 0.5.0 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.5.0.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.5.0/subscription/CODEX_SETUP.md) · [版本源码](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.5.0) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.5.0/subscription/EVIDENCE.md)
 
-**0.4.0 新增并行开发、独立后台和完成通知。** 两家可以分别交付一个文件，Codex 在合并预览里检查两份改动。可选独立后台让已经接手的任务在关闭原连接后继续运行。需要桌面提醒时可以单独开启。
+**0.5.0 新增按任务选择专业角色和制作工具。** 例如说“做一段带字幕的动画短片”，Codex 会先检查本机资源。配置齐全时，Codex 负责剪辑与导出，Claude 关注画面和节奏，Grok 核对证据。实际制作由 Codex 在本机使用 GSAP 和 HyperFrames 完成。你可以随时指定角色、禁用工具或只要预览。
 
-复现本版请使用上面的 ZIP 或检出 `v0.4.0`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
+[三套可选资源的安装与实测](subscription/RESOURCES.md) · [5 秒动画示例](examples/media-demo/) · [并行开发、独立后台与通知](subscription/README.md#并行开发和完成通知)
+
+本版在 Windows 实际安装三套资源，预览 9 类分工并渲染了 5 秒样片。离线回归 717 项通过、26 项跳过。公开版派单测试使用模拟客户端。[查看验证范围](subscription/EVIDENCE.md)
+
+复现本版请使用上面的 ZIP 或检出 `v0.5.0`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
 
 把仓库链接和下面的[配置说明](#直接交给你的-codex)发给你电脑上的 Codex。配置完成后，你只需说明想拿到什么结果。**按任务选组长、自动分工。** 小事直接答，需要一项专长就找一家，复杂项目再让三家配合。
 
@@ -25,13 +29,15 @@
 请在这台电脑上帮我配置 Codex、Claude 和 Grok 协作。
 仓库 https://github.com/nisen0808-web/ai-collaboration-guide
 
-请使用固定标签 v0.4.0 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
+请使用固定标签 v0.5.0 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
 先检查已有协作服务、在途任务和规则。如已有服务，先核对版本，不要重复注册。
 将完整源码放在我同意长期保留的目录，不要覆盖正在使用的版本。
 缺少软件时，请从官方渠道指导我安装。
 如果这台电脑依赖代理，请检查 Codex 启动的服务能否收到所需变量。配置里只列变量名，不显示变量值。
 请指导我在自己的终端登录，别向我索要密钥、验证码或登录截图，不要切换到付费 API。
 让我选择模型和思考强度。默认只在当前项目配置自动分工，只有我明确要求时才改全局规则。
+按 subscription/RESOURCES.md 检查并配置 Agency Agents、HyperFrames 和 GSAP。先说明下载内容，在我同意的独立目录安装，在同一次注册中传入 --resources-dir。已有连接按升级流程处理。
+用“制作带中文字幕的动画视频”预览自动分工。告诉我识别到的职责、工具和缺项。先用仓库样例验证本机渲染，不把我的文件或账号资料发给别人。
 让我分别选择是否启用独立后台、Windows 静默提醒。并行开发只生成预览，未经许可不要应用或运行生成的代码。
 派单前分别核对允许 Claude 和 Grok 看到的内容。高风险任务不扩大授权，范围不清的资料先留在本机。
 保留原设置。经我确认后配置连接，合并新版通用规则，启用动态领队和三级分工。
@@ -92,6 +98,8 @@ python ai_team.py models grok
 
 ### 第四步：注册连接并设置使用范围
 
+**想用三套资源，先完成[资源安装](subscription/RESOURCES.md)，再注册一次。** 基础协作可跳过此步骤。资源放在源码和账号目录之外。注册时，在下面同一条命令中追加 `--resources-dir "<资源目录的绝对路径>"`。已经注册过请看[升级与停用](#升级与停用)。
+
 **首次安装需要两个客户端。** 找不到任一家时，安装会在写标记和注册服务之前停止。请安装缺少的客户端或指定可执行文件路径，再用同一组客户端路径做 `setup-check`。请看 `clients_found` 的各项值，命令正常退出也可能有缺项。如果之前尝试过安装，先看[安装失败后如何恢复](subscription/CODEX_SETUP.md#安装失败后如何恢复)。安装后仍可按任务只派给一家。
 
 首次安装前，将下面引号内的占位文字（包括尖括号）换成账号实际支持的 Grok 模型名。示例使用默认路径，Claude 默认别名为 `sonnet`，两家的默认思考强度均为 `medium`。
@@ -143,6 +151,18 @@ python ai_team.py install --grok-model "<Grok 模型 ID>"
 3. Codex 能分别说明**模型和思考强度的证据**。客户端记录匹配不代表服务端独立认证，缺少证据时标为未验证。见[结果与隐私](subscription/README.md#结果与隐私)。
 
 ## 日常用法
+
+### 直接说明你想要的结果
+
+| 你可以这样说 | 预期分工与工具 |
+| --- | --- |
+| “审查这个 PR 的并发问题” | 从 Agency Agents 中选择架构、代码审查和验收角色，不启动媒体工具 |
+| “给网页加滚动视差，照顾减少动态效果的用户” | 前端实现、视觉叙事、无障碍检查，选用 GSAP |
+| “做一个 5 秒动画短片，配中文字幕” | 剪辑、视觉叙事、证据核对，GSAP 编排动画，HyperFrames 导出视频 |
+| “只给现有视频加字幕” | 检查断行、时点和可读性，不默认重做动画 |
+| “解释一下 GSAP 是什么” | Codex 直接回答 |
+
+以上是资源齐全时的建议。当前覆盖 9 类任务和 13 个专业角色。角色来自固定映射，工具只由本机 Codex 在权限范围内使用。想先看建议，可以对 Codex 说“只调用 `collab_plan`，把 `objective` 设为‘制作带中文字幕的动画视频’，不要派单”。预览不会启动客户端或发送资料。要排除工具，把“不要用 HyperFrames 和 GSAP”等限制写进目标。
 
 ### 让两家各写一个文件
 
@@ -227,7 +247,9 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 
 ## 升级与停用
 
-- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.4.0`，工具列表应包含 `collab_develop`、`collab_workspace` 和 `collab_wait`。从 0.2.x 升级时，在你原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，避免旧规则仍要求每次都派给两家。旧请求继续按原标识查询，不必重新注册或重发。
+- **从 0.4.x 升级**。等任务结束，保留原服务名和数据目录，把原启动命令指向新版 `subscription/ai_team.py`。如需新增资源，在原 `serve` 参数中增加 `--resources-dir` 和目录绝对路径，合并[通用规则](subscription/CODEX_GLOBAL_RULES.md)并重新加载。用 `collab_plan` 查看 `resource_plan`。不要重新派发旧任务，也不要为此再注册一套服务。
+
+- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.5.0`，工具列表应包含 `collab_develop`、`collab_workspace` 和 `collab_wait`。从 0.2.x 升级时，在你原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，避免旧规则仍要求每次都派给两家。旧请求继续按原标识查询，不必重新注册或重发。
 - **升级前**，先在独立目录检查新版。等在途任务安全结束，备份现有配置，核对服务指向的代码、模型参数、数据目录与规则，再更新原连接并重载。保留原账本，避免两套服务同时派单。
 - **停用前**，等在途任务结束。只移除自己选择添加的协作规则，再在 Codex 中停用对应的 MCP 连接。保留其他服务和指令。注册仍指向源码目录时不要直接删除目录。[Codex MCP 管理](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 

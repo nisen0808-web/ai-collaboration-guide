@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>一份脚本，三路并行</title>
+  <script src="./gsap.min.js"></script>
+  <style>
+    body { margin: 0; }
+    #main {
+      width: 1280px;
+      height: 720px;
+      background: #f8f7f2;
+      color: #192b37;
+      font: bold 42px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    }
+    svg { display: block; fill: currentColor; }
+    .wire { fill: none; stroke-width: 9; stroke-linecap: round; }
+    .active { stroke-dasharray: 1000; stroke-dashoffset: 1000; }
+    .active use { stroke: currentColor; }
+    .lane { fill: currentColor; }
+    .art { color: #2853bd; }
+    .voice { color: #bf451f; }
+    .music { color: #007364; }
+    .symbol { fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 5; }
+  </style>
+</head>
+<body>
+  <main id="main" data-composition-id="main" data-width="1280" data-height="720" data-start="0" data-duration="5">
+      <svg id="flow" class="clip" data-track-index="0" data-track-kind="graphics" data-start="0" data-duration="5"
+           width="1280" height="720" viewBox="0 0 1280 720" role="img" aria-label="从同一份脚本出发，分别设计画面、录制旁白和制作配乐，最后合成短片。">
+        <text x="128" y="130" font-size="58">一份脚本，三路并行</text>
+        <text x="1152" y="125" font-size="26" text-anchor="end" fill="#536571">短片制作示例</text>
+        <path d="M128 169H1152" stroke="#d3d9d8" stroke-width="3"/>
+        <path id="progress" d="M128 169H1152" stroke="currentColor" stroke-width="3"/>
+
+        <defs>
+          <path id="top-in" pathLength="1000" d="M255 363C315 303 350 249 464 249"/>
+          <path id="mid-in" pathLength="1000" d="M274 408H464"/>
+          <path id="low-in" pathLength="1000" d="M255 453C315 513 350 567 464 567"/>
+          <path id="top-out" pathLength="1000" d="M816 249C930 249 965 303 1025 363"/>
+          <path id="mid-out" pathLength="1000" d="M816 408H1006"/>
+          <path id="low-out" pathLength="1000" d="M816 567C930 567 965 513 1025 453"/>
+        </defs>
+        <g class="wire" stroke="#d3d9d8">
+          <use href="#top-in"/><use href="#top-out"/>
+          <use href="#mid-in"/><use href="#mid-out"/>
+          <use href="#low-in"/><use href="#low-out"/>
+        </g>
+        <g class="wire active">
+          <use class="art" href="#top-in"/><use class="art" href="#top-out"/>
+          <use class="voice" href="#mid-in"/><use class="voice" href="#mid-out"/>
+          <use class="music" href="#low-in"/><use class="music" href="#low-out"/>
+        </g>
+
+        <g text-anchor="middle" font-size="38">
+          <circle cx="210" cy="408" r="64"/>
+          <g id="script" class="symbol" color="#ffffff">
+            <path d="M189 379H218L231 392V437H189Z M218 379V392H231 M200 406H220 M200 419H214"/>
+          </g>
+          <text x="210" y="531">脚本</text>
+          <circle cx="1070" cy="408" r="62" fill="#f8f7f2" stroke="#d3d9d8" stroke-width="4"/>
+          <circle id="finish" cx="1070" cy="408" r="64"/>
+          <path id="play" d="M1054 382L1098 408L1054 434Z" fill="#ffffff"/>
+          <text x="1070" y="531">合成短片</text>
+        </g>
+
+        <g class="lane art">
+          <g class="symbol">
+            <rect x="518" y="228" width="48" height="42" rx="6"/>
+            <path d="M519 262L532 250L540 258L553 244L566 257"/>
+            <circle cx="532" cy="240" r="2"/>
+          </g>
+          <text x="594" y="264">设计画面</text>
+        </g>
+        <g class="lane voice">
+          <path class="symbol" d="M518 403V413M530 392V424M542 384V432M554 396V420M566 403V413"/>
+          <text x="594" y="423">录制旁白</text>
+        </g>
+        <g class="lane music">
+          <path class="symbol" d="M532 584V551L564 544V577M532 562L564 555"/>
+          <ellipse cx="525" cy="584" rx="10" ry="8"/>
+          <ellipse cx="557" cy="577" rx="10" ry="8"/>
+          <text x="594" y="582">制作配乐</text>
+        </g>
+      </svg>
+  </main>
+  <script>
+    // HyperFrames seeks this paused timeline directly, including backwards.
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#progress", { scaleX: 0, transformOrigin: "left center" },
+      { scaleX: 1, duration: 5, ease: "none" }, 0);
+    tl.fromTo("#script", { y: 9, opacity: 0 },
+      { y: 0, opacity: 1, duration: 0.45, ease: "power3.out" }, 0);
+
+    function trace(selector, start) {
+      tl.fromTo(selector, { strokeDashoffset: 1000 },
+        { strokeDashoffset: 0, stagger: 0.12, duration: 1.1, ease: "power1.inOut" }, start);
+    }
+    trace(".active use:nth-child(odd)", 0.35);
+    tl.fromTo(".lane", { x: -12, opacity: 0 },
+      { x: 0, opacity: 1, stagger: 0.12, duration: 0.55, ease: "power3.out" }, 1.28);
+    trace(".active use:nth-child(even)", 2.28);
+    tl.fromTo("#finish", { scale: 0, transformOrigin: "center center" },
+      { scale: 1, duration: 0.42, ease: "power2.out" }, 3.55);
+    tl.fromTo("#play", { opacity: 0, x: -9 },
+      { opacity: 1, x: 0, duration: 0.35, ease: "power2.out" }, 3.75);
+    window.__timelines = window.__timelines || {};
+    window.__timelines.main = tl;
+  </script>
+</body>
+</html>

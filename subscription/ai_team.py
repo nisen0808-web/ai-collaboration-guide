@@ -14,7 +14,8 @@ import uuid
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "core"))
 
-from coordinator import Coordinator  # noqa: E402
+from coordinator import Coordinator, InputError, plan_work  # noqa: E402
+from resource_inventory import inventory  # noqa: E402
 from ledger_privacy import ledger_permission_issue  # noqa: E402
 from mcp_stdio import serve  # noqa: E402
 from claude.durable_claude import DurableClaudeAdapter as ClaudeAdapter  # noqa: E402
@@ -354,6 +355,12 @@ def parser() -> argparse.ArgumentParser:
     modes = result.add_subparsers(dest="mode", required=True)
     server = modes.add_parser("serve", parents=[common], allow_abbrev=False, help="Start the local MCP server")
     install = modes.add_parser("install", parents=[common], allow_abbrev=False, help="Register this service in Codex. Requires existing Claude and Grok launchers")
+    preview = modes.add_parser("plan", allow_abbrev=False, help="Preview a short, non-sensitive objective locally")
+    preview.add_argument("objective")
+    preview.add_argument("--resources", choices=("auto", "off"), default="auto",
+                         help="Skip optional role and media selection with off")
+    for mode in (server, install, preview):
+        mode.add_argument("--resources-dir", help="Absolute trusted directory for optional role and media files")
     for mode in (server, install):
         mode.add_argument("--background", action="store_true",
                           help="Request independent workers. Windows uses one temporary task per job.")
@@ -376,6 +383,35 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    if getattr(args, "resources_dir", None) is not None:
+        directory = Path(args.resources_dir)
+        if (not directory.is_absolute() or ".." in directory.parts
+                or directory.anchor.startswith(("//", "\\\\"))):
+            print("Use an absolute local resources directory.", file=sys.stderr)
+            return 1
+        previous = os.environ.get("AI_TEAM_RESOURCES")
+        os.environ["AI_TEAM_RESOURCES"] = str(directory)
+        try:
+            if args.mode == "install" and not any(inventory().values()):
+                print("No supported resources found. No registration or markers written.", file=sys.stderr)
+                return 1
+            return _run(args)
+        finally:
+            if previous is None:
+                os.environ.pop("AI_TEAM_RESOURCES", None)
+            else:
+                os.environ["AI_TEAM_RESOURCES"] = previous
+    return _run(args)
+
+
+def _run(args: argparse.Namespace) -> int:
+    if args.mode == "plan":
+        try:
+            print(json.dumps(plan_work(args.objective, resources=args.resources), indent=2))
+        except InputError:
+            print("Use a short objective of 1 to 2000 characters.", file=sys.stderr)
+            return 1
+        return 0
     if args.mode in ("serve", "login", "models", "check-claude") and sys.version_info < _MIN_PYTHON:
         print(f"{_PYTHON_REQUIREMENT} required. No client was started.", file=sys.stderr)
         return 1
@@ -512,6 +548,8 @@ def main(argv: list[str] | None = None) -> int:
                        "--claude-model", args.claude_model, "--grok-model", args.grok_model,
                        "--claude-effort", args.claude_effort, "--grok-effort", args.grok_effort,
                        "--timeout", str(args.timeout)]
+            if args.resources_dir:
+                command.extend(["--resources-dir", args.resources_dir])
             if args.claude_session_evidence:
                 command.append("--claude-session-evidence")
             if args.background:

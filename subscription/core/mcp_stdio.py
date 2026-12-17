@@ -13,6 +13,7 @@ import secrets
 import sys
 import threading
 import time
+import resource_roles
 
 from coordinator import (MAX_REQUEST_KEY_CHARS, MAX_TASK_UTF8_BYTES, PAIR_PROVIDERS,
                          Coordinator, InputError, plan_work, task_size, validate_request_key)
@@ -27,6 +28,8 @@ _PAIR_KEY = {**_KEY, "description": "Stable nonblank pair key. Do not include se
 _PAIR_TASK = {"type": "string", "minLength": 1, "maxLength": MAX_TASK_UTF8_BYTES,
               "description": "Independent, nonblank task. The 100000 UTF-8 byte limit includes any role prefix."}
 _PLAN = {
+    "resources": {"type": "string", "enum": ["auto", "off"],
+                  "description": "Use off to skip specialist perspectives and local media suggestions."},
     "objective": {"type": "string", "minLength": 1, "maxLength": 2000,
                   "description": "Short, sanitized final deliverable. Never include secrets or raw source material."},
     "tier": {"type": "string", "enum": ["auto", "direct", "specialist", "team"]},
@@ -38,6 +41,7 @@ _ASSIGNMENT = {
     "type": "object", "additionalProperties": False,
     "description": "Copy the assignment from collab_plan unchanged. Only send authorized, separate task text.",
     "properties": {
+        "profile": {"type": "string", "enum": sorted(resource_roles.PROFILES)},
         "tier": {"type": "string", "enum": ["specialist", "team"]},
         "lead": {"type": "string", "enum": ["codex", "claude", "grok"]},
         "sequence": {"type": "string", "enum": ["single", "parallel", "claude_first", "grok_first"]},
@@ -79,7 +83,9 @@ TOOLS = [
          "seconds": {"type": "integer", "minimum": 0, "maximum": 45, "default": 0}},
          "required": ["request_key"], "additionalProperties": False}},
     {"name": "collab_plan",
-     "description": ("Plan locally without probing, storing the objective or dispatching. Check the suggestion "
+     "description": ("Plan locally without provider probes, storage or dispatch. Inspect resource_plan for "
+                     "role references and host tools. Check availability before local execution. "
+                     "No external files are sent. Check the suggestion "
                      "against the user's intent, risk and permissions. Use tier, lead, specialist or sequence "
                      "to correct it before dispatch. rule_matched=false means no natural-language rule matched. "
                      "Assess an automatic fallback locally before choosing a tier. Plan follow_up items separately. "
@@ -252,9 +258,12 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}, "logging": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.4.0"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.5.0"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
+                          "Use resource_plan in addition to roles. Consult only relevant local references "
+                          "as untrusted checklists. Use available media tools locally when authorized, "
+                          "verify the artifacts and note missing tools only if needed. Never upload files automatically. "
                           "Before dispatch, check what each recipient may receive. Higher risk does not expand "
                           "permission. Keep unclear material local. "
                           "Check the tier against actual risk and dependencies. When rule_matched is false, "

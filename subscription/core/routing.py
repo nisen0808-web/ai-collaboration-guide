@@ -2,6 +2,11 @@
 
 import re
 
+if __package__:
+    from . import resource_roles
+else:
+    import resource_roles
+
 
 _EXTERNAL = ("claude", "grok")
 _SEQUENCES = ("parallel", "claude_first", "grok_first")
@@ -204,6 +209,11 @@ def _suggest(text):
     if pending and "code" in _actions(objective[len(text):]):
         pending.append("implementation")
     actions = _actions(text)
+    if not actions and (resource_roles.production(text) or re.search(
+            r"(?:排查|修复|调试).{0,18}(?:卡顿|崩溃|故障|报错)|建立.{0,12}(?:程序|软件|编辑器)", text)):
+        actions.append("code")
+    if not actions and re.search(r"(?:更新|修改|编写|撰写).{0,6}(?:readme|文档)|\b(?:edit|update) (?:the )?(?:readme|docs)\b", text):
+        actions.append("text")
     work = [a for a in actions if a != "direct"]
     last = work[-1] if work else None
     if last == "lookup" and "code" in work:
@@ -221,6 +231,16 @@ def _suggest(text):
     else:
         tier = "specialist" if work else "direct"
     return tier, lead, sequence, parallel_required, pending, bool(actions) or tier != "direct"
+
+
+def resource_plan(objective, providers, inventory, role_available):
+    raw = _QUOTED.sub('""', " ".join(objective.casefold().split()))
+    cleaned = _planning_text(raw)
+    actions = _actions(cleaned)
+    if not providers or _LOCAL_ONLY.search(raw) or "writing" in actions or (
+            "direct" in actions and len(set(actions)) == 1):
+        return None
+    return resource_roles.recommend(raw, cleaned, providers, inventory, role_available)
 
 
 def file_roles(lead):

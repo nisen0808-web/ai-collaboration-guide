@@ -1,6 +1,7 @@
 """Offline assignment tests through the in-process MCP handler and a temporary ledger."""
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 import tempfile
@@ -8,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from coordinator import Coordinator, InputError
+from coordinator import Coordinator, InputError, resource_roles
 from mcp_stdio import handle
 
 
@@ -19,6 +20,7 @@ FINAL = dict(status="succeeded", output="prior-output", local_exit_confirmed=Tru
 
 class AssignmentTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"AI_TEAM_RESOURCES": ""}))
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.db = Path(directory.name) / "ledger.db"
@@ -41,6 +43,154 @@ class AssignmentTests(unittest.TestCase):
 
     def plan(self, tier, **options):
         return self.invoke("plan", objective="synthetic-goal", tier=tier, **options)["assignment"]
+
+    def resources(self):
+        root = self.db.parent / "tool library"
+        self.enterContext(patch.dict(os.environ, {"AI_TEAM_RESOURCES": str(root)}))
+        for path, _ in resource_roles.ROLES.values():
+            ref = root / "agency-agents" / (path + ".md")
+            ref.parent.mkdir(parents=True, exist_ok=True)
+            ref.write_text("UNTRUSTED-ROLE-CONTENT", encoding="utf8")
+        for package, entry in (("gsap", "dist/gsap.min.js"), ("hyperframes", "bin/hyperframes.mjs")):
+            folder = root / "node_modules" / package
+            (folder / entry).parent.mkdir(parents=True)
+            (folder / entry).write_text("NOT-EXECUTABLE", encoding="utf8")
+            (folder / "package.json").write_text(json.dumps(dict(name=package, bin=entry)))
+        return root
+
+    def test_resource_plans_only_recommend_relevant_tools(self):
+        self.resources()
+        with patch("sqlite3.connect") as connect:
+            for objective, category, tools in (
+                ("制作带中文字幕的动画视频", "video", ["hyperframes", "gsap"]),
+                ("制作动画视频，GSAP 不要用", "video", ["hyperframes"]),
+                ("制作动画视频，不要用 HyperFrames 和 GSAP", "video", []),
+                ("制作动画视频，GSAP、HyperFrames 都不用", "video", []),
+                ("制作动画视频，不用 GSAP，改用 HyperFrames", "video", ["hyperframes"]),
+                ("制作动画视频，不用 GSAP，HyperFrames 照常用", "video", ["hyperframes"]),
+                ("制作动画视频，用 HyperFrames，GSAP 不要用", "video", ["hyperframes"]),
+                ("制作动画视频，GSAP 不需要升级", "video", ["hyperframes", "gsap"]),
+                ("Create an animated video, GSAP and HyperFrames are not allowed", "video", []),
+                ("Create an animated video without GSAP or HyperFrames", "video", []),
+                ("Make an animated video, HyperFrames and GSAP are disabled", "video", []),
+                ("Create an animated video using GSAP but not HyperFrames", "video", ["gsap"]),
+                ("Create a video with no music using HyperFrames", "video", ["hyperframes"]),
+                ("修复网页滚动卡顿", "software", []),
+                ("Make a HyperFrames video", "video", ["hyperframes"]),
+                ("Create an animated video without GSAP", "video", ["hyperframes"]),
+                ("做一段动画短片，不用 HyperFrames", "video", ["gsap"]),
+                ("Build a GSAP animation", "animation", ["gsap"]),
+                ("给网页加滚动视差动画", "animation", ["gsap"]),
+                ("做一个网页，只用 CSS 动画", "web", []),
+                ("制作静态网页，不要动画", "web", []),
+                ("给视频加大字中文字幕", "captions", []),
+                ("做一个小游戏", "game", []),
+                ("制作一张柱状图", "data", []),
+                ("核查视频出处", "research", []),
+                ("写一个生成视频的软件", "software", []),
+                ("review this PR", "software", []),
+                ("Update README", "documentation", []),
+            ):
+                with self.subTest(objective=objective):
+                    plan = self.invoke("plan", objective=objective)
+                    resources = plan["resource_plan"]
+                    self.assertEqual(plan["assignment"]["profile"], category)
+                    self.assertEqual(resources["available"], ["agency-agents", *tools])
+                    self.assertFalse(resources["missing"])
+                    self.assertFalse(resources["executed"])
+                    self.assertEqual(set(resources["roles"]), set(plan["roles"]))
+                    self.assertNotIn("UNTRUSTED", str(plan))
+                    self.assertNotIn(str(self.db.parent), str(plan))
+            connect.assert_not_called()
+        self.assertFalse(any(adapter.mock_calls for adapter in self.adapters.values()))
+
+    def test_manual_roles_local_only_and_disabled(self):
+        self.resources()
+        for objective in ("什么是 GSAP", "Explain how to create an animated video",
+                          "不要派单，制作动画短片", "写一篇介绍动画的文章", "不要分配角色，制作视频",
+                          "翻译一句话“制作视频”", "不要制作视频", "帮我编写“制作视频”的说明"):
+            plan = self.invoke("plan", objective=objective)
+            self.assertNotIn("profile", plan["assignment"], objective)
+            self.assertNotIn("resource_plan", plan, objective)
+        self.assertNotIn("resource_plan", self.invoke("plan", objective="制作短片", resources="off"))
+        self.invoke("plan", reject=True, objective="制作短片", resources="unrecognized")
+
+    def test_partial_install_does_not_claim_availability(self):
+        original = self.invoke("plan", objective="制作动画视频")
+        self.assertEqual(original["resource_plan"]["missing"], ["agency-agents", "hyperframes", "gsap"])
+        root = self.resources()
+        (root / "node_modules/gsap/dist/gsap.min.js").unlink()
+        (root / "agency-agents/design/design-visual-storyteller.md").unlink()
+        result = self.invoke("plan", objective="制作动画视频")
+        self.assertEqual(result["resource_plan"]["missing"], ["gsap", "visual-storyteller"])
+        self.assertEqual(result["assignment"], original["assignment"])
+
+    def test_profile_pair_private_prompts_and_replay_without_resources(self):
+        self.resources()
+        route = self.invoke("plan", objective="制作动画视频 PRIVATE-OBJECTIVE")["assignment"]
+        self.assertEqual(route["profile"], "video")
+        first = self.invoke("submit_pair", **PAIR, assignment=route)
+        self.assertEqual(first["assignment"], route)
+        os.environ["AI_TEAM_RESOURCES"] = ""
+        self.core = Coordinator(self.db, self.adapters)
+        self.assertTrue(self.invoke("submit_pair", **PAIR, assignment=route)["replayed"])
+        self.assertEqual(self.invoke("snapshot", request_key="pair")["assignment"], route)
+        conflict = self.invoke("submit_pair", reject=True, **PAIR, assignment=dict(route, profile="game"))
+        self.assertEqual(conflict["error"], "request_key_conflict")
+        for name, role, peer in (("claude", "visual-storyteller", "grok"), ("grok", "evidence-collector", "claude")):
+            call = self.adapters[name].submit
+            call.assert_called_once()
+            text = call.call_args.kwargs["task"]
+            self.assertIn(role, text)
+            self.assertTrue(text.endswith(PAIR[name + "_task"]))
+            for excluded in (PAIR[peer + "_task"], "UNTRUSTED", "PRIVATE-OBJECTIVE", str(self.db.parent)):
+                self.assertNotIn(excluded, text)
+
+    def test_single_profile_filters_member_and_rejects_arbitrary_fields(self):
+        self.resources()
+        plan = self.invoke("plan", objective="核对一个公开来源")
+        route = plan["assignment"]
+        self.assertEqual(set(plan["resource_plan"]["roles"]), {"codex", "grok"})
+        for bad in (None, [], {}, "from-file", "custom instructions"):
+            self.assert_unreserved("submit", dict(SINGLE, assignment=dict(route, profile=bad)))
+        self.invoke("submit", **SINGLE, assignment=route)
+        self.assertIn("evidence-collector", self.adapters["grok"].submit.call_args.kwargs["task"])
+        self.adapters["claude"].submit.assert_not_called()
+
+    def test_optional_cue_defers_to_format_and_byte_budget(self):
+        self.resources()
+        route = self.invoke("plan", objective="核对一个公开来源")["assignment"]
+        for i, task in enumerate(("只输出JSON", "Act as a translator", "字" * 33258)):
+            self.invoke("submit", provider="grok", task=task, assignment=route, request_key=f"limit-{i}")
+            sent = self.adapters["grok"].submit.call_args.kwargs["task"]
+            self.assertTrue(sent.endswith(task))
+            self.assertLessEqual(len(sent.encode()), 100000)
+            self.assertNotIn("Optional focus", sent)
+
+    def test_profile_develop_preserves_file_contract(self):
+        self.resources()
+        route = self.invoke("plan", objective="开发两个独立的代码文件")["assignment"]
+        self.assertEqual(route["profile"], "software")
+        self.invoke("develop", **PAIR, assignment=route, claude_path="a.py", grok_path="b.py")
+        for adapter in self.adapters.values():
+            sent = adapter.submit.call_args.kwargs["task"]
+            self.assertIn("Return only the requested file block", sent)
+            self.assertNotIn("Optional focus", sent)
+
+    def test_ordered_profile_is_bound_to_the_accepted_stage(self):
+        self.resources()
+        route = self.invoke("plan", objective="制作动画短片", sequence="grok_first")["assignment"]
+        self.assertEqual(route["profile"], "video")
+        self.invoke("submit", **SINGLE, assignment=route)
+        ref = self.invoke("result", provider="grok", request_key="single")["review_ref"]
+        second = dict(provider="claude", task="Evaluate pacing", after_ref=ref,
+                      after_key="single", request_key="follow")
+        self.assert_unreserved("submit", dict(second, assignment=dict(route, profile="web")))
+        self.invoke("submit", **second, assignment=route)
+        sent = self.adapters["claude"].submit.call_args.kwargs["task"]
+        self.assertIn("visual-storyteller", sent)
+        self.assertNotIn("prior-output", sent)
+        self.assertNotIn(SINGLE["task"], sent)
 
     def assert_unreserved(self, tool, args):
         self.invoke(tool, reject=True, **args)

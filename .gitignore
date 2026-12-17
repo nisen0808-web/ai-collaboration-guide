@@ -9,3 +9,8 @@ __pycache__/
 *.db
 *.log
 ai-collab-keyboard-*/
+node_modules/
+ai-team-resources/
+media-preview/
+examples/media-demo/gsap.min.js
+examples/media-demo/*.mp4

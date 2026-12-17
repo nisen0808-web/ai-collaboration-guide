@@ -19,19 +19,21 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
-    from . import lanes
-    from .routing import file_roles, preview_plan
+    from . import lanes, resource_roles
+    from .routing import file_roles, preview_plan, resource_plan
 else:
     import lanes
-    from routing import file_roles, preview_plan
+    import resource_roles
+    from routing import file_roles, preview_plan, resource_plan
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 if __package__ and "." in __package__:
-    from .. import completion
+    from .. import completion, resource_inventory
     from ..ledger_privacy import checked_database
 else:
     import completion
+    import resource_inventory
     from ledger_privacy import checked_database
 
 
@@ -132,8 +134,10 @@ def _canonical(value: dict) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def plan_work(objective: str, **options) -> dict:
+def plan_work(objective: str, *, resources="auto", **options) -> dict:
     """Plan locally. No ledger write, adapter probe, dispatch or echoed objective."""
+    if resources not in ("auto", "off"):
+        raise InputError("invalid resource selection", code="invalid_assignment")
     try:
         route, pending, matched = preview_plan(objective, **options)
     except ValueError:
@@ -147,6 +151,13 @@ def plan_work(objective: str, **options) -> dict:
             "scope": scope.get(route["sequence"], "team"), "dispatched": False}
     if pending:
         plan["follow_up"] = pending
+    if resources == "auto":
+        recommendation = resource_plan(objective, route["providers"], resource_inventory.inventory,
+                                       resource_inventory.role_available)
+        if recommendation:
+            plan["resource_plan"] = recommendation
+            if recommendation["roles"].keys() == roles.keys():
+                route["profile"] = recommendation["category"]
     return plan
 
 
@@ -158,15 +169,22 @@ def _roles(assignment: dict) -> dict:
             route = plan_work("Work", tier=assignment.get("tier"), lead=assignment.get("lead"),
                               specialist=providers[0] if len(providers) == 1 else "auto",
                               sequence=assignment.get("sequence") if len(providers) == 2 else "auto")
+            if "profile" in assignment:
+                profile = assignment["profile"]
+                if not isinstance(profile, str) or profile not in resource_roles.PROFILES:
+                    raise InputError("invalid profile", code="invalid_assignment")
+                route["assignment"]["profile"] = profile
             if route["assignment"] == assignment:
                 return route["roles"]
     raise InputError("invalid assignment", code="invalid_assignment")
 
 
-def _assigned_text(provider: str, role: str, task: str) -> str:
+def _assigned_text(provider: str, role: str, task: str, profile=None) -> str:
     text = f"{provider.title()} role: {role}\nRespect the requested output format.\n\nTask:\n{task}"
     task_size(text)
-    return text
+    # Drop the optional perspective before it can crowd out approved material.
+    cue = resource_roles.hint(profile, provider, task)
+    return cue + text if len((cue + text).encode("utf-8")) <= MAX_TASK_UTF8_BYTES else text
 
 
 def _routed_digest(digest, assignment, after_key=None, after_ref=None):
@@ -555,7 +573,7 @@ class Coordinator:
             if size > MAX_TASK_UTF8_BYTES:
                 raise InputError("task exceeds UTF-8 byte limit", code="input_too_large")
             if assignment is not None:
-                task = _assigned_text(provider, roles[provider], task)
+                task = _assigned_text(provider, roles[provider], task, assignment.get("profile"))
                 if second:
                     # Check and consume the reviewed first result in the same
                     # transaction as the second reservation. No automatic forwarding.
@@ -700,7 +718,9 @@ class Coordinator:
                     for text in tasks.values():
                         task_size(text)
                 if assignment is not None:
-                    tasks = {p: _assigned_text(p, roles[p], tasks[p]) for p in PAIR_PROVIDERS}
+                    # An exact file format takes precedence over a general perspective.
+                    profile = None if paths else assignment.get("profile")
+                    tasks = {p: _assigned_text(p, roles[p], tasks[p], profile) for p in PAIR_PROVIDERS}
                     conn.execute("INSERT INTO work_assignments(request_key,assignment) VALUES (?,?)",
                                  (request_key, _canonical(assignment)))
                 conn.execute("INSERT INTO requests VALUES (?,?,?,'pair','pair_registered',NULL,NULL)",

@@ -421,6 +421,47 @@ class EntryPointTests(unittest.TestCase):
         self.assertNotIn("--background", command)
         self.assertNotIn("--desktop-notify", command)
 
+    def test_resources_install_checks_before_marker_and_forwards_absolute_path(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(ai_team, "executable", return_value="/synthetic/codex"), \
+             patch.object(ai_team.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            directory = Path(tmp) / "tool library"
+            args = ["install", "--grok-model", "grok-synthetic", "--data-dir", tmp, "--resources-dir"]
+            for invalid in ("relative", str(directory)):
+                self.assertEqual(ai_team.main([*args, invalid]), 1)
+                run.assert_not_called()
+                self.assertFalse(Path(tmp, "codex-install-attempt.txt").exists())
+            directory.mkdir()
+            with patch.object(ai_team, "inventory", return_value={"gsap": True}):
+                self.assertEqual(ai_team.main([*args, str(directory)]), 0)
+            command = run.call_args.args[0]
+            self.assertEqual(command[command.index("--resources-dir") + 1], str(directory))
+
+    def test_resource_root_not_passed_to_official_clients(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            resources = str(root / "private-library")
+            with patch.dict(os.environ, AI_TEAM_RESOURCES=resources):
+                grok = ai_team.GrokLoginAdapter(str(root / "grok"), "demo", "medium", str(root))
+                for env in (grok._env(root), ai_team.claude_rules.child_environment(os.environ, str(root), str(root))):
+                    self.assertNotIn("AI_TEAM_RESOURCES", env)
+                    self.assertNotIn(resources, env.values())
+
+    def test_cli_plan_no_login_or_ledger(self):
+        with patch.object(ai_team.subprocess, "run") as run, patch("sqlite3.connect") as connect, \
+             redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(ai_team.main(["plan", "Create an animated video"]), 0)
+        plan = json.loads(output.getvalue())
+        self.assertFalse(plan["dispatched"])
+        self.assertEqual(plan["resource_plan"]["category"], "video")
+        connect.assert_not_called()
+        run.assert_not_called()
+        with redirect_stdout(io.StringIO()) as disabled, patch.object(ai_team, "inventory") as inspect:
+            self.assertEqual(ai_team.main(["plan", "Create an animated video", "--resources", "off"]), 0)
+        self.assertNotIn("resource_plan", json.loads(disabled.getvalue()))
+        inspect.assert_not_called()
+
     def test_install_forwards_background_and_notification_opt_ins(self):
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(ai_team, "executable", return_value="/synthetic/codex"), \
@@ -870,7 +911,7 @@ class EntryPointTests(unittest.TestCase):
                                     capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0)
             replies = {r["id"]: r["result"] for r in map(json.loads, result.stdout.splitlines())}
-            self.assertEqual(replies[1]["serverInfo"]["version"], "0.4.0")
+            self.assertEqual(replies[1]["serverInfo"]["version"], "0.5.0")
             plan = replies[2]["structuredContent"]
             self.assertEqual(plan["assignment"], dict(tier="team", lead="claude",
                              sequence="grok_first", providers=["grok", "claude"]))

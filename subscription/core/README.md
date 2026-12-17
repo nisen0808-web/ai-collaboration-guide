@@ -55,7 +55,14 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.4.0
+## Tool behavior in MCP 0.5.0
+
+* For matching objectives, `collab_plan` includes a local `resource_plan`.
+  Only a fixed optional `assignment.profile` enters the request digest.
+  Preserve it during handoff and replay. The server builds each optional
+  focus from its own map, never from files, paths, or another member's text.
+  Missing resources do not block ordinary work. Use `resources="off"`
+  on the planner to skip recommendations. See [setup](../RESOURCES.md).
 
 * Use `collab_develop` in place of a text pair for two independent files.
   It binds `claude_path` and `grok_path` to the pair digest and reserves both

@@ -1,11 +1,11 @@
-# 本机 AI 协作（0.4.0 测试版）
+# 本机 AI 协作（0.5.0 测试版）
 
 首次使用或希望让新项目默认尝试协作，请先看 [Codex 首次配置指南](CODEX_SETUP.md)。
 其中包括官方登录、连接验证和经使用者选择后合并的[通用规则模板](CODEX_GLOBAL_RULES.md)。
 
 让主控 AI 先处理任务，再分别邀请使用者自己的 Claude 和 Grok 协作，并检查各自结果。每个人使用自己的官方客户端和账号；程序不要求使用者生成或向主控提供 API 密钥。
 
-**当前是 0.4.0 测试版。** [并行开发和完成通知](#并行开发和完成通知)支持两份独立文本文件、状态提醒和断线补查。独立后台与 Windows 桌面提醒分别选开。已用模拟客户端验证 Windows 任务交接，真实账号、桌面提示和跨平台限制见[验证记录](EVIDENCE.md)。
+**当前是 0.5.0 测试版。** [并行开发和完成通知](#并行开发和完成通知)支持两份独立文本文件、状态提醒和断线补查。独立后台与 Windows 桌面提醒分别选开。已用模拟客户端验证 Windows 任务交接，真实账号、桌面提示和跨平台限制见[验证记录](EVIDENCE.md)。
 
 ## 使用方式
 
@@ -154,6 +154,20 @@ python legacy_reconcile.py release <账本路径> <私有对账单路径> --atte
 某一家没有启动时，状态接口的 `setup_issue` 会给出固定原因码，包括 `cli_not_found`（找不到客户端）、`invalid_configuration`（模型、思考强度等参数不合法）、`unsafe_ledger_permissions`（账本所有者或权限不符合要求，或访问被拒绝）、`local_state_unavailable`（本地目录或数据库不可用）或 `session_evidence_model_invalid`。原因码不含路径和错误原文。
 
 ## 自动分工
+
+### 专业角色与本机工具
+
+按[可选资源指南](RESOURCES.md)把 Agency Agents、HyperFrames 和 GSAP 装到受信任的独立目录。注册时传 `--resources-dir`，现有连接只更新原参数。使用者直接说明交付物即可。先在 `subscription` 目录执行以下命令检查样例，不必登录。
+
+```sh
+python -B ai_team.py plan "制作带中文字幕的动画视频" --resources-dir "<资源目录的绝对路径>"
+```
+
+匹配时，`collab_plan` 在原分工旁增加 `resource_plan`。其中 `available` 表示找到了必要文件，`missing` 标出缺项，`executed=false` 表示尚未执行。完整角色组合可用时，`assignment.profile` 是固定类别，派单只传原样的 `assignment` 和各自获准的任务。中枢根据类别为每家生成简短职责提示。文件交付、严格格式和接近字节上限的任务优先保留原约定。
+
+资料和角色文件的内容、工具目录、预览目标都不会因此自动转发。没有安装或没有命中时继续使用原分工。要关闭本次专业角色和工具建议，在预览时传 `resources="off"`，或在终端预览命令后加 `--resources off`。旧请求按原键和原分工查询。
+
+### 领队、顺序和派单
 
 0.3.0 增加本地规划工具 `collab_plan`。简单请求由 Codex 直接答。需要协作时，Codex 用一句脱敏的任务目标生成建议。规划工具不探测账号、不提交任务，也不把目标写入任务账本。客户端自身可能保留工具调用记录。
 
