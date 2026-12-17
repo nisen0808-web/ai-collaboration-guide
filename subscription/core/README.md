@@ -55,7 +55,9 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.7.1
+## Tool behavior in MCP 0.7.2
+
+For an interrupted ordinary Grok-first assignment use [collab_resume](../RESUME.md) with its original key. Inspection does not dispatch. The host must verify content and permission before continuing. Ordinary and resumed follow-ups compete for the same single child. The coordinator stores digests and a recipient restriction flag, not the original answer.
 
 For [tier-four discussions](../DISCUSSION.md), `collab_plan` returns a
 top-level `tier: 4` and `discussion`. Preserve the parallel team assignment.

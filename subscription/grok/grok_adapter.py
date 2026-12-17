@@ -360,6 +360,7 @@ class GrokAdapter:
                        "evidence_source": "official_grok_client_session", "server_effort_verified": False}
             saved = self._update(job_id, status="succeeded", phase="completed", error=None,
                                  output=text,
+                                 exit_code=code, output_kind="partial" if truncated else "final",
                                  truncated=truncated, quality_verified=False, billing_verified=False,
                                  quality_verification=pending, local_exit_confirmed=True)
             if saved is not True:

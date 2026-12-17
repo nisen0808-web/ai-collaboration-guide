@@ -361,6 +361,7 @@ def _revoke_review(conn, key):
                  "AND decision IS NULL AND review_ref IS NOT NULL", (key,))
     conn.execute("UPDATE work_assignments SET review_ref=NULL WHERE request_key=? "
                  "AND review_ref IS NOT NULL", (key,))
+    conn.execute("UPDATE resume_guards SET reviewed_digest=NULL WHERE request_key=?", (key,))
 
 
 def _check_late_receipt(conn, key, provider, task_id, job_id, *, conflict=False):
@@ -426,6 +427,35 @@ def _grok_client_quality_projection(quality: dict, *, complete_success: bool) ->
                 client_model_matches_requested=model_match, client_effort_matches_requested=effort_match,
                 observed_model=model, observed_effort=effort)
     return safe
+
+
+def _resume_recipient(task):
+    """Only a veto. Permission to send the next task still comes from the host."""
+    return (not discussion_route.restriction(task, "claude")
+            and not discussion_route.prohibits_sharing(task)
+            and discussion_route.ordered_first(task) != "claude")
+
+
+def _resume_digest(key, first, ref, response):
+    """Bind this ticket to the actual complete answer and matched client record."""
+    if (not isinstance(response, dict) or response.get("status") != "succeeded"
+            or response.get("local_exit_confirmed") is not True
+            or type(response.get("exit_code")) is not int or response.get("exit_code") != 0
+            or response.get("release_basis") == "operator_confirmed"
+            or response.get("error") not in (None, "") or response.get("truncated") is not False
+            or response.get("content_status") is not None or response.get("output_kind") != "final"
+            or not isinstance(response.get("output"), str) or not response["output"].strip()
+            or not _matches_request(response, "grok", first["task_id"], key)
+            or response.get("job_id") != first["job_id"]):
+        return None
+    quality = response.get("quality_verification")
+    if (not isinstance(quality, dict) or quality.get("client_record_verified", True) is not True
+            or quality.get("model_usage_matches_requested", True) is not True):
+        return None
+    safe = _grok_client_quality_projection(quality, complete_success=True)
+    if safe["client_record_verified"]:
+        return _fingerprint(["resume-v1", key, first["task_id"], first["job_id"], ref,
+                             response["output"], safe["observed_model"], safe["observed_effort"]])
 
 
 class Coordinator:
@@ -505,6 +535,11 @@ class Coordinator:
             conn.execute("""CREATE TABLE IF NOT EXISTS work_assignments (
                 request_key TEXT PRIMARY KEY, assignment TEXT NOT NULL,
                 after_key TEXT UNIQUE, review_ref TEXT
+            )""")
+            # A legacy root has no recipient check. Verify its original task
+            # against requests.digest before permitting the new continuation.
+            conn.execute("""CREATE TABLE IF NOT EXISTS resume_guards (
+                request_key TEXT PRIMARY KEY, recipient_ok INTEGER, reviewed_digest TEXT
             )""")
             # Only an opening pair can issue discussion points. Never store
             # the topic, answers or the text authorized for the other party.
@@ -647,7 +682,7 @@ class Coordinator:
                             after_key=after_key, after_ref=after_ref)
 
     def _submit(self, provider, task, request_key, *, assignment, after_key=None,
-                after_ref=None, chain=None):
+                after_ref=None, chain=None, resume_digest=None):
         size, digest = self._validate(provider, task, request_key, allow_historical=True)
         second = False
         if assignment is not None:
@@ -690,6 +725,9 @@ class Coordinator:
                 conn.execute("INSERT INTO relay_receipts(request_key,chain_plan) VALUES (?,?)",
                              (request_key, chain["plan"]))
             if assignment is not None:
+                if not chain and not second and assignment["sequence"] == "grok_first":
+                    conn.execute("INSERT INTO resume_guards(request_key,recipient_ok) VALUES (?,?)",
+                                 (request_key, _resume_recipient(task)))
                 task = _assigned_text(provider, roles[provider], task, assignment.get("profile"))
                 if second:
                     # Check and consume the reviewed first result in the same
@@ -701,11 +739,17 @@ class Coordinator:
                             or (chain and tuple(row) != (chain["plan"], chain["original"]))
                             or conn.execute("SELECT 1 FROM result_reads WHERE request_key=?", (after_key,)).fetchone()):
                         raise InputError("review first stage", code="review_ref_stale")
+                    guard = conn.execute("SELECT * FROM resume_guards WHERE request_key=?", (after_key,)).fetchone()
+                    if guard and guard["recipient_ok"] == 0:
+                        raise InputError("recipient restricted", code="provider_excluded")
+                    if resume_digest and (not guard or guard["reviewed_digest"] != resume_digest):
+                        raise InputError("verification changed", code="review_ref_stale")
                     consumed = conn.execute("""UPDATE work_assignments SET review_ref=NULL
-                        WHERE request_key=? AND review_ref=? AND assignment=?
+                        WHERE request_key=? AND review_ref=? AND assignment=? AND after_key IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM work_assignments WHERE after_key=?)
                         AND EXISTS (SELECT 1 FROM requests WHERE request_key=?
                                     AND provider=? AND status='succeeded')""",
-                        (after_key, after_ref, _canonical(assignment), after_key, assignment["providers"][0]))
+                        (after_key, after_ref, _canonical(assignment), after_key, after_key, assignment["providers"][0]))
                     if not consumed.rowcount or not _owns_job(conn, after_key, assignment["providers"][0]):
                         raise InputError("review first stage", code="review_ref_stale")
                 conn.execute("INSERT INTO work_assignments(request_key,assignment,after_key) VALUES (?,?,?)",
@@ -797,6 +841,114 @@ class Coordinator:
     def submit_pair(self, claude_task: str, grok_task: str, request_key: str,
                     independent: bool, *, slots=None, assignment=None) -> dict:
         return self._pair(claude_task, grok_task, request_key, independent, slots, assignment)
+
+    def _resume_record(self, key):
+        """Look up one ordinary Grok-first root and its actual successor, if any."""
+        with self._read_db(timeout=10) as conn:
+            row = conn.execute("""SELECT r.*,w.assignment,w.after_key,w.review_ref,
+                    g.recipient_ok,g.reviewed_digest,
+                    EXISTS (SELECT 1 FROM result_reads WHERE request_key=r.request_key) AS reading,
+                    EXISTS (SELECT 1 FROM relay_receipts WHERE request_key=r.request_key) AS relay,
+                    EXISTS (SELECT 1 FROM pair_members WHERE request_key=r.request_key) AS member
+                FROM requests r LEFT JOIN work_assignments w USING(request_key)
+                LEFT JOIN resume_guards g USING(request_key) WHERE r.request_key=?""", (key,)).fetchone()
+            if not row:
+                return None, None
+            first = dict(row)
+            if (first["provider"] != "grok" or not first["assignment"] or first["after_key"] is not None
+                    or first["relay"] or first["member"]):
+                raise InputError("not an ordinary ordered root", code="invalid_assignment")
+            assignment = json.loads(first["assignment"])
+            _roles(assignment)
+            if assignment["sequence"] != "grok_first":
+                raise InputError("wrong sequence", code="invalid_assignment")
+            child = conn.execute("""SELECT w.request_key,w.assignment,r.digest,r.provider
+                FROM work_assignments w LEFT JOIN requests r USING(request_key) WHERE w.after_key=?""",
+                (key,)).fetchone()
+            if child and (child["provider"] != "claude" or child["assignment"] != first["assignment"]):
+                raise InputError("inconsistent child", code="invalid_assignment")
+            first["assignment"] = assignment
+            first["owned"] = _owns_job(conn, key, "grok")
+            return first, child
+
+    def resume(self, *, request_key, stage, **extra):
+        """Recover a single ordered workflow. Inspection never dispatches or accepts."""
+        validate_request_key(request_key)
+        inspect = stage == "inspect"
+        required = {"approved", "first_ref", "next_task"}
+        if not (inspect and not extra):
+            if (stage != "continue" or not required <= extra.keys() <= required | {"original_task"}
+                    or extra["approved"] is not True):
+                raise InputError("invalid continuation")
+            ref = extra["first_ref"]
+            if not isinstance(ref, str) or not re.fullmatch("[0-9a-f]{32}", ref):
+                raise InputError("invalid reference", code="review_ref_invalid")
+            task = extra["next_task"]
+            _, task_digest = self._validate("claude", task, request_key)
+        first, child = self._resume_record(request_key)
+        if first is None:
+            if inspect:
+                return {"state": "not_found", "status": "not_found"}
+            raise InputError("unknown root", code="request_not_found")
+        poll = {}
+        if (inspect and not child and not first["reading"] and first["reason"] != _RECEIPT_CONFLICT
+                and first["status"] in ("queued", "running", "dispatching", "submission_uncertain")):
+            poll = self.result("grok", request_key, _recover_only=True)
+            first, child = self._resume_record(request_key)
+        assignment = first["assignment"]
+        if child:
+            # Even a failed, dispatching or uncertain child permanently owns the
+            # one available slot. A legacy child may have a host-selected key.
+            if not inspect and child["digest"] != _routed_digest(task_digest, assignment, request_key, ref):
+                raise InputError("different continuation", code="request_key_conflict")
+            key = child["request_key"]
+            return {**self.get(key), "request_key": key, "first_key": request_key,
+                    "state": "second_exists", "replayed": True}
+        eligible = (first["status"] == "succeeded" and first["owned"] and not first["reading"]
+                    and first["recipient_ok"] != 0)
+        if inspect:
+            status = "submission_uncertain" if first["status"] == "dispatching" else first["status"]
+            state = "blocked"
+            if status in ("queued", "running") and not poll.get("poll_error") and not poll.get("error"):
+                state = "waiting"
+            if eligible and first["review_ref"] and first["reviewed_digest"]:
+                state = "review_required"
+            return {"state": state, "provider": "grok", "request_key": request_key, "status": status,
+                    "reason": first["reason"], "read_pending": bool(first["reading"]),
+                    "needs_original_task": first["recipient_ok"] is None,
+                    "needs_fresh_read": bool(eligible and not (first["review_ref"] and first["reviewed_digest"])),
+                    "recipient_restricted": first["recipient_ok"] == 0,
+                    "matched_record": bool(eligible and first["review_ref"] and first["reviewed_digest"]),
+                    **{k: poll[k] for k in ("poll_error", "error") if k in poll}}
+        if not eligible or ref != first["review_ref"] or not first["reviewed_digest"]:
+            raise InputError("review the original result", code="review_ref_stale")
+        if first["recipient_ok"] is None or "original_task" in extra:
+            source = extra.get("original_task")
+            _, original = self._validate("grok", source, request_key, allow_historical=True)
+            if _routed_digest(original, assignment) != first["digest"] or not _resume_recipient(source):
+                raise InputError("original request not confirmed", code="invalid_assignment")
+        _recipient(task, "claude")
+        # Poll only the same job. Do not mint a fresh ticket or hold the ledger
+        # lock while verifying that the host-approved result is still intact.
+        try:
+            response = self.adapters["grok"].poll(first["job_id"])
+            digest = _resume_digest(request_key, first, ref, response)
+        except Exception:
+            digest = None
+        if not digest or digest != first["reviewed_digest"]:
+            # A rejected verification cannot leave a reusable reference on the
+            # ordinary handoff path. Never disturb a concurrent newer result.
+            with self._db() as conn:
+                if conn.execute("""UPDATE work_assignments SET review_ref=NULL
+                        WHERE request_key=? AND review_ref=? AND EXISTS
+                        (SELECT 1 FROM resume_guards WHERE request_key=? AND reviewed_digest=?)""",
+                        (request_key, ref, request_key, first["reviewed_digest"])).rowcount:
+                    conn.execute("UPDATE resume_guards SET reviewed_digest=NULL WHERE request_key=?", (request_key,))
+            raise InputError("original result changed", code="review_ref_stale")
+        key = "resume-" + hashlib.sha256(request_key.encode()).hexdigest()
+        receipt = self._submit("claude", task, key, assignment=assignment, after_key=request_key,
+                               after_ref=ref, resume_digest=digest)
+        return {**receipt, "request_key": key, "first_key": request_key, "state": "second_exists"}
 
     def chain(self, *, request_key, topic, next_task, first_provider, stage, assignment=None, **extra):
         """One ordered pair. The host checks the result before approving a bounded handoff."""
@@ -1139,7 +1291,7 @@ class Coordinator:
         return {"status": "completed", "replayed": state == "completed", "scope": "content_only",
                 "decisions": {p: decision for p, (decision, _) in reviews.items()}}
 
-    def result(self, provider: str, request_key: str) -> dict:
+    def result(self, provider: str, request_key: str, *, _recover_only=False) -> dict:
         """Query the original job without resubmitting and return available text.
 
         Provider adapters must retain output and never dispatch from poll(job_id).
@@ -1192,6 +1344,16 @@ class Coordinator:
         # invalidating a receipt, so late responses can do neither.
         token = uuid.uuid4().hex
         with self._db() as conn:
+            if _recover_only:
+                # An inspection must not replace a live read, rotate a review
+                # already obtained by the host or read behind an existing child.
+                conn.execute("BEGIN IMMEDIATE")
+                if not conn.execute("""SELECT 1 FROM requests WHERE request_key=?
+                        AND status IN ('queued','running','submission_uncertain')
+                        AND NOT EXISTS (SELECT 1 FROM result_reads WHERE request_key=?)
+                        AND NOT EXISTS (SELECT 1 FROM work_assignments WHERE after_key=?)""",
+                        (request_key, request_key, request_key)).fetchone():
+                    return current
             conn.execute("INSERT OR REPLACE INTO result_reads VALUES (?, ?)", (request_key, token))
             bound = _owns_job(conn, request_key, provider, current)
 
@@ -1325,6 +1487,11 @@ class Coordinator:
                         point_available = _opening_point(ticket, response) is not None
                         original = _fingerprint([ticket, response["output"]]) if point_available else None
                         conn.execute("UPDATE relay_receipts SET original=? WHERE request_key=?", (original, request_key))
+                    elif provider == "grok":
+                        digest = _resume_digest(request_key, current, ticket, response)
+                        conn.execute("INSERT OR IGNORE INTO resume_guards(request_key) VALUES (?)", (request_key,))
+                        conn.execute("UPDATE resume_guards SET reviewed_digest=? WHERE request_key=?",
+                                     (digest, request_key))
             elif actual == "succeeded":
                 _revoke_review(conn, request_key)
         if actual != observed and actual in terminals:

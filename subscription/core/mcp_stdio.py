@@ -81,7 +81,25 @@ _CHAIN = {
     "point": _DISCUSS["claude_point"], "evidence": _EVIDENCE,
 }
 _CHAIN_REQUIRED = ["stage", "request_key", "topic", "first_provider", "next_task"]
+_RESUME = {
+    "stage": {"type": "string", "enum": ["inspect", "continue"]},
+    "request_key": {**_KEY, "description": "Original ordinary Grok-first request key from this chat."},
+    "approved": {**_DISCUSS["approved"], "description": "Confirm review and permission for this Claude task."},
+    "first_ref": {**_REF, "description": "Latest review_ref from the verified original Grok collab_result."},
+    "next_task": {**_PAIR_TASK, "description": "Complete approved Claude task including all required materials."},
+    "original_task": {**_PAIR_TASK, "description": "Legacy only. Exact Grok task for local digest and recipient checks."},
+}
+_RESUME_REQUIRED = ["stage", "request_key"]
 TOOLS = [
+    {"name": "collab_resume",
+     "description": ("Recover only this chat's original Grok-first collab_submit. Inspect by request_key "
+                     "alone after interruption. If second_exists, read that Claude key. Otherwise check "
+                     "Grok collab_result, complete sources, client model and effort, content and permission. "
+                     "Continue only once with approved=true, first_ref, authorized full next_task and, "
+                     "if needs_original_task, original_task. Never retry or use for chains or pairs."),
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+     "inputSchema": {"type": "object", "properties": _RESUME, "required": _RESUME_REQUIRED,
+                     "additionalProperties": False}},
     {"name": "collab_chain",
      "description": ("Two ordered jobs. Open once with a sanitized topic and next_task. Inspect collab_result "
                      "and permission first. For handoff repeat the inputs, set approved=true and first_ref to "
@@ -236,6 +254,8 @@ def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=No
         return core.discuss(**arguments, slots=submit_slots)
     if name == "collab_chain" and set(_CHAIN_REQUIRED) <= arguments.keys() <= _CHAIN.keys():
         return core.chain(**arguments)
+    if name == "collab_resume" and set(_RESUME_REQUIRED) <= arguments.keys() <= _RESUME.keys():
+        return core.resume(**arguments)
     if name == "collab_status" and arguments.keys() <= {"scope"}:
         return core.status(**arguments)
     if name in ("collab_submit", "collab_submit_pair", "collab_develop", "collab_discuss") and "assignment" in arguments:
@@ -312,7 +332,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}, "logging": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.7.1"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.7.2"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Use resource_plan in addition to roles. Consult only relevant local references "
@@ -326,6 +346,10 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "Pass the scope to collab_status and the unchanged assignment to submissions. "
                           "The lead proposes the approach. Codex owns execution, checks and final decisions. "
                           "Send a separate task per recipient. Use collab_submit for single or ordered work. "
+                          "On reconnect inspect an interrupted ordinary Grok-first request from this chat "
+                          "via collab_resume using its original key. Follow an existing child. Continue only "
+                          "after checking collab_result, matched client evidence, complete source coverage, "
+                          "same topic and permission for the full Claude task. Never infer acceptance. "
                           "For a tier 4 plan, use collab_discuss open instead of a regular pair. Independently "
                           "assess the question. Review both results and permissions before one exchange of the "
                           "authorized POINT lines and optional EVIDENCE. Stop on gaps. Review the final pair. "
@@ -417,7 +441,8 @@ class _Notices:
         if self.stop.is_set() or result.get("replayed") is not False:
             return
         params = request["params"]
-        if params.get("name") not in ("collab_submit", "collab_submit_pair", "collab_develop", "collab_discuss", "collab_chain"):
+        if params.get("name") not in ("collab_submit", "collab_submit_pair", "collab_develop",
+                                      "collab_discuss", "collab_chain", "collab_resume"):
             return
         key = params["arguments"]["request_key"]
         members = result.get("members", {result.get("provider"): result})
@@ -525,6 +550,8 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
                         slots = preview_slots
                     elif tool_name in ("collab_submit_pair", "collab_develop", "collab_discuss"):
                         slots = pair_slots
+                    elif tool_name == "collab_resume" and isinstance(arguments, dict):
+                        slots = submit_slots["claude"] if arguments.get("stage") == "continue" else result_slots["grok"]
                     elif tool_name == "collab_chain" and isinstance(arguments, dict):
                         first = arguments.get("first_provider")
                         destination = ("claude" if first == "grok" else "grok") if arguments.get("stage") == "handoff" else first

@@ -49,7 +49,7 @@ class PairTransportTests(unittest.TestCase):
     def test_discovery_describes_effects_and_required_arguments(self):
         core = Mock()
         request = {"jsonrpc": "2.0", "id": 1, "method": "initialize"}
-        self.assertEqual(handle(core, request)["result"]["serverInfo"]["version"], "0.7.1")
+        self.assertEqual(handle(core, request)["result"]["serverInfo"]["version"], "0.7.2")
         request["method"] = "tools/list"
         tools = {item["name"]: item for item in handle(core, request)["result"]["tools"]}
         for name, readonly, external, required in (
