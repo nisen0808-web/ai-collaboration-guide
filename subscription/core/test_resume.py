@@ -30,6 +30,7 @@ class ResumeTests(unittest.TestCase):
         self.claude, self.grok = Mock(), Mock()
         self.adapters = dict(grok=self.grok, claude=self.claude)
         for adapter in self.adapters.values():
+            adapter.status.return_value = {"configured": True}
             adapter.submit.side_effect = lambda **kw: dict(status="queued", job_id="job-" + kw["task_id"])
             adapter.find_job.return_value = None
         self.grok.poll.side_effect = lambda job_id: {"job_id": job_id, **self.grok.poll.return_value}

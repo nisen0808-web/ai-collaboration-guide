@@ -25,6 +25,7 @@ class DiscussionLedgerTests(unittest.TestCase):
         self.adapters = {"claude": Mock(), "grok": Mock()}
         self.slots = {p: threading.BoundedSemaphore(1) for p in self.adapters}
         for p, adapter in self.adapters.items():
+            adapter.status.return_value = {"configured": True}
             adapter.submit.side_effect = lambda **kw: {"status": "queued", "job_id": kw["task_id"]}
             adapter.poll.return_value = dict(status="succeeded", output=f"private-note\nPOINT: {p}-idea",
                                              truncated=False, local_exit_confirmed=True)

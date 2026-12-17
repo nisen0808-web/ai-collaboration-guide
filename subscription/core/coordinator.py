@@ -14,14 +14,16 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 if __package__:
-    from . import discussion, discussion_route, lanes, resource_roles
+    from . import continuation, discussion, discussion_route, lanes, resource_roles
     from .routing import file_roles, preview_plan, resource_plan
 else:
+    import continuation
     import discussion
     import discussion_route
     import lanes
@@ -67,6 +69,7 @@ REVIEWABLE = frozenset({"succeeded", "failed", "cancelled", "timed_out", "blocke
 # user data, filesystem paths, credentials, or authentication information.
 SUBMIT_REASONS = frozenset({
     "adapter_unavailable", "adapter_error", "login_required", "billing_unverified",
+    "provider_unavailable", "status_unavailable",
     "provider_busy", "invalid_task", "invalid_task_id", "cli_or_profile_unavailable",
     "task_id_conflict", "worker_unavailable", "already_submitted",
     "state_unavailable", "state_write_failed", "dispatch_interrupted", "session_evidence_unavailable",
@@ -185,7 +188,8 @@ def plan_work(objective: str, *, resources="auto", recent_posts=False, **options
             "x_search_enabled": False, "reading_verified": False, "latest_verified": False,
             "instructions": ("Use an authorized source and check pages with core/recent_posts.py. "
                              "Send only approved text to Grok. Verify coverage and reading evidence. "
-                             "Wait for a user topic and acceptance before any Claude draft."),
+                             "Wait for a user topic and acceptance before any dependent draft. "
+                             "On gaps, continue independent work with authorized verified facts."),
         }
     if pending:
         plan["follow_up"] = pending
@@ -276,15 +280,22 @@ def _bundle(ticket, point, evidence):
     return _fingerprint([ticket, point, evidence])
 
 
-def _opening_point(ticket, response):
+def _handoff_issue(response):
     # Evidence is optional in public deployments. Never promote an explicit
     # mismatch or forward a point while client evidence is still pending.
     quality = response.get("quality_verification", {})
     fields = ("client_model_matches_requested", "client_effort_matches_requested")
-    if (not isinstance(quality, dict) or quality.get("client_evidence_status") in ("mismatch", "pending")
+    if (not isinstance(quality, dict) or quality.get("client_evidence_status") == "mismatch"
             or any(quality.get(k) is False for k in (*fields, "model_usage_matches_requested"))
             or (quality.get("client_evidence_status") == "matched" and
                 not all(quality.get(k) is True for k in fields))):
+        return "evidence_mismatch"
+    if quality.get("client_evidence_status") == "pending":
+        return "evidence_pending"
+
+
+def _opening_point(ticket, response):
+    if _handoff_issue(response):
         return None
     try:
         return _point_digest(ticket, discussion.point(response["output"]))
@@ -479,7 +490,8 @@ class Coordinator:
         # Why a provider did not start: one fixed code each, set at startup.
         self._setup_issues = {name: code for name, code in dict(setup_issues or {}).items()
                               if name in ("claude", "grok") and isinstance(code, str) and code in SETUP_ISSUES}
-        self._status_slots = {name: threading.BoundedSemaphore(1) for name in ("claude", "grok")}
+        self._probe_lock = threading.Lock()
+        self._probes = {}
         self._pair_slots = {name: threading.BoundedSemaphore(2) for name in PAIR_PROVIDERS}
         self._initialise()
 
@@ -565,6 +577,31 @@ class Coordinator:
                 sha256 TEXT, review_ref TEXT
             )""")
 
+    def _probe(self, name):
+        # Join a simultaneous local check without denying another batch a slot.
+        # Never reuse a finished observation or block on an adapter under the lock.
+        with self._probe_lock:
+            prior = self._probes.get(name)
+            if prior is not None and not prior.done():
+                return prior
+            pending = self._probes[name] = Future()
+
+        def run():
+            try:
+                # A status attribute may itself be a blocking property. Legacy
+                # adapters without a probe still enforce their own submit checks.
+                probe = getattr(self.adapters.get(name), "status", None)
+                safe = continuation.observation(probe()) if probe is not None else {}
+            except Exception:
+                safe = {"probe_failed": True}
+            pending.set_result(safe)
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except (RuntimeError, OSError):
+            pending.set_result({"probe_failed": True})
+        return pending
+
     def status(self, scope="team") -> dict:
         if scope not in ("claude", "grok", "team"):
             raise InputError("invalid scope")
@@ -578,55 +615,19 @@ class Coordinator:
         for name, code in self._setup_issues.items():
             if name in values:
                 values[name]["setup_issue"] = code
-        finished = {}
-        observations = {}
-        for name in selected:
-            probe = getattr(self.adapters.get(name), "status", None)
-            slot = self._status_slots[name]
-            if not callable(probe) or not slot.acquire(blocking=False):
-                continue
-            event = finished[name] = threading.Event()
-            def run(current=name, fn=probe, sem=slot, done=event):
-                try:
-                    value = fn()
-                    if isinstance(value, dict):
-                        # Configuration is an adapter observation, not proof
-                        # of authentication, availability, or model execution.
-                        safe = {key: value[key] for key in ("configured", "ready", "loggedIn") if type(value.get(key)) is bool}
-                        method = value.get("authMethod")
-                        if method in ("oauth", "claude.ai", "subscription", "cached_token", "api_key", "unknown"):
-                            safe["authMethod"] = method
-                        for key in ("local_active", "local_limit", "local_active_jobs", "local_max_concurrency", "local_available_slots", "local_observed_inflight", "local_uncertain", "local_finished_unresolved"):
-                            count = value.get(key)
-                            if type(count) is int and 0 <= count <= 1000:
-                                safe[key] = count
-                        if value.get("official_quota_verified") is False:
-                            safe["official_quota_verified"] = False
-                        safe["reported_by_adapter"] = True
-                        observations[current] = safe
-                except Exception:
-                    pass
-                finally:
-                    sem.release()
-                    done.set()
-            try:
-                threading.Thread(target=run, daemon=True).start()
-            except (RuntimeError, OSError):
-                # No probe was launched. Keep this provider unknown and
-                # allow both the peer and future status checks to run.
-                slot.release()
-                del finished[name]
+        probes = {name: self._probe(name) for name in selected if name in self.adapters}
         deadline = time.monotonic() + self.status_timeout
-        for event in finished.values():
-            event.wait(max(0.0, deadline - time.monotonic()))
-        for name, event in finished.items():
-            if event.is_set() and name in observations:
-                values[name].update(observations[name])
+        for name, pending in probes.items():
+            try:
+                values[name].update(pending.result(timeout=max(0.0, deadline - time.monotonic())))
+            except TimeoutError:
+                values[name]["probe_failed"] = True
             if name in self._unconfigured_providers:
                 values[name]["configured"] = False
                 values[name]["ready"] = False
                 values[name].pop("loggedIn", None)
-        return {"providers": values}
+        reply = {"providers": values}
+        return {**reply, **continuation.guidance(reply)}
 
     @staticmethod
     def _assignment(conn, key):
@@ -1189,6 +1190,16 @@ class Coordinator:
     def _start_pair(self, tasks, jobs, slots):
         def run(provider, key, ident, slot):
             try:
+                # Capacity can change since planning. Check only this leg, after
+                # reservation, outside the ledger lock and off the peer's path.
+                local = self.status(provider)["providers"][provider]
+                reason = continuation.unavailable(local)
+                if reason:
+                    with self._db() as conn:
+                        conn.execute("UPDATE requests SET status='not_submitted', reason=? "
+                                     "WHERE request_key=? AND task_id=? AND status='dispatching'",
+                                     (reason, key, ident))
+                    return
                 self._dispatch(provider, tasks[provider], key, ident)
             except Exception:
                 # A lost receipt is uncertain. Never infer a local refusal.
@@ -1248,7 +1259,8 @@ class Coordinator:
             item.pop("review_ref")
             if item["status"] == "dispatching":
                 item["status"] = "submission_uncertain"
-        return {"status": state, "members": members, "refreshed": False, **assignment}
+        reply = {"status": state, "members": members, "refreshed": False, **assignment}
+        return {**reply, **continuation.guidance(reply)}
 
     def review_and_finish(self, request_key: str, claude_decision: str, grok_decision: str,
                           claude_ref=None, grok_ref=None) -> dict:
@@ -1459,6 +1471,7 @@ class Coordinator:
             # Never expose the reference in submission or snapshot responses.
             review_ref = None
             point_available = None
+            handoff_issue = None
             if (actual == observed == "succeeded" and response["output"].strip()
                     and response.get("local_exit_confirmed") is True
                     and response.get("error") in (None, "") and response.get("release_basis") != "operator_confirmed"):
@@ -1477,7 +1490,14 @@ class Coordinator:
                             conn.execute("INSERT OR REPLACE INTO relay_receipts(request_key,bundle) VALUES (?,?)",
                                          (request_key, bundle))
                 route = current.get("assignment", {})
-                if (route.get("sequence") == provider + "_first" and
+                ordered_first = route.get("sequence") == provider + "_first"
+                if ordered_first:
+                    handoff_issue = _handoff_issue(response)
+                if handoff_issue:
+                    # A later contradictory read invalidates the older ticket
+                    # for both ordinary after_ref and automatic continuation.
+                    _revoke_review(conn, request_key)
+                elif (ordered_first and
                         conn.execute("""UPDATE work_assignments SET review_ref=? WHERE request_key=?
                             AND NOT EXISTS (SELECT 1 FROM work_assignments WHERE after_key=?)""",
                                      (ticket, request_key, request_key)).rowcount):
@@ -1501,6 +1521,8 @@ class Coordinator:
                 return _result_unavailable({**current, "status": actual, "execution_status": "succeeded", "truncated": True}, "provider_state_inconsistent")
             return {**current, "status": actual, "poll_error": "provider_state_inconsistent"}
         result = {**current, "status": actual}
+        if handoff_issue:
+            result["handoff_issue"] = handoff_issue
         if review_ref is not None:
             result["review_ref"] = review_ref
         if point_available is not None:
@@ -1661,7 +1683,7 @@ class Coordinator:
         return batch, files, [members[p]["review_ref"] for p in PAIR_PROVIDERS]
 
     def _event_jobs(self, key):
-        """Do not advance a pair cursor until both job identities are known."""
+        """Return verified member bindings and whether any receipt is unresolved."""
         validate_request_key(key)
         with self._read_db(timeout=2) as conn:
             parent = conn.execute("SELECT provider FROM requests WHERE request_key=?", (key,)).fetchone()
@@ -1672,29 +1694,39 @@ class Coordinator:
                 keys = [item["request_key"] for item in members.values()]
             else:
                 keys = [key]
-            jobs = {}
+            bindings = {}
+            pending = False
             for member in keys:
                 item = conn.execute("SELECT * FROM requests WHERE request_key=?", (member,)).fetchone()
                 if item["status"] == "not_submitted":
                     continue
                 p = item["provider"]
                 if p not in PAIR_PROVIDERS or not _owns_job(conn, member, p, item):
-                    return None
-                jobs[p] = item["job_id"]
-            return jobs
+                    pending = True
+                    continue
+                bindings[p] = (member, item["task_id"], item["job_id"])
+            return bindings, pending
 
     def wait(self, request_key, after=0, seconds=0):
         if (type(after) is not int or not 0 <= after < 2**63 or
                 type(seconds) is not int or not 0 <= seconds <= 45):
             raise InputError("invalid cursor or timeout")
-        jobs = self._event_jobs(request_key)
-        if not jobs:
-            return {"events": [], "cursor": after, "timed_out": False,
-                    "error": "receipt_pending" if jobs is None else "not_submitted"}
+        bindings, pending = self._event_jobs(request_key)
+        empty = {"events": [], "cursor": after, "timed_out": False}
+        unresolved = {**empty, "error": "receipt_pending"}
+        if not bindings:
+            return unresolved if pending else {**empty, "error": "not_submitted"}
+        jobs = {p: job for p, (_, _, job) in bindings.items()}
         try:
-            response = completion.events(Path(self.path).parent, jobs, after, seconds)
+            response = completion.events(Path(self.path).parent, jobs, after, 0 if pending else seconds)
         except Exception:
-            return {"events": [], "cursor": after, "timed_out": False, "error": "notification_unavailable"}
-        if self._event_jobs(request_key) != jobs:
-            return {"events": [], "cursor": after, "timed_out": False, "error": "receipt_pending"}
+            return unresolved if pending else {**empty, "error": "notification_unavailable"}
+        if self._event_jobs(request_key) != (bindings, pending):
+            return unresolved
+        if pending:
+            # The missing receipt may own an earlier event. Preview the peer
+            # without consuming either notice from the ordered pair stream.
+            if response["events"]:
+                unresolved["partial_events"] = response["events"]
+            return unresolved
         return response

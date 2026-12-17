@@ -55,7 +55,11 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.7.2
+## Tool behavior in MCP 0.7.3
+
+On affected responses, `continuation.host_action=continue_independent` directs the host to keep working from authorized, independently checked inputs. `skip` maps affected members to fixed codes. `track_original` and `review` identify original jobs to track or inspect. An uncertain submission stays tracked even if its dependent step is skipped. These hints grant no permissions and never accept results. Only status reports can suggest `remaining` participants for a fresh, independent plan.
+
+New pair members check local availability separately after reservation. A negative check records `not_submitted` for that member only. A replay never fills an empty slot. With a missing receipt, `collab_wait` may return `partial_events` from a bound peer while keeping the pair cursor unchanged. The same notices can reappear in the ordered stream. Use the member key for independent progress.
 
 For an interrupted ordinary Grok-first assignment use [collab_resume](../RESUME.md) with its original key. Inspection does not dispatch. The host must verify content and permission before continuing. Ordinary and resumed follow-ups compete for the same single child. The coordinator stores digests and a recipient restriction flag, not the original answer.
 

@@ -1,11 +1,13 @@
-# Codex + Claude + Grok 本机协作 · 0.7.2 测试版
+# Codex + Claude + Grok 本机协作 · 0.7.3 测试版
 
 [![客户端离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml)
 [![API 示例离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml)
 
-**[下载 0.7.2 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.7.2.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.7.2/subscription/CODEX_SETUP.md) · [版本源码](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.7.2) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.7.2/subscription/EVIDENCE.md)
+**[下载 0.7.3 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.7.3.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.7.3/subscription/CODEX_SETUP.md) · [版本源码](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.7.3) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.7.3/subscription/EVIDENCE.md)
 
-**0.7.2 新增[断线自动续接](subscription/RESUME.md)。** 如果原任务安排 Grok 先读、Claude 后写，原聊天恢复执行后，Codex 会按原请求键找回结果。核验内容和授权后，缺少第二步才继续。Claude 已有回执就直接查原单，提交不明不重发。需要加载本版协作规则。离线期间不会自行启动聊天。
+**0.7.3 新增[一家受限时继续工作](subscription/README.md#协作者受限时如何继续)。** Claude 或 Grok 忙碌、超时或回答不完整时，Codex 跳过受影响的步骤，继续核对另一家的结果。两家都不可用时，Codex 根据已有授权和能独立核实的资料完成可做的部分。无需仅因协作者缺席再次确认。
+
+**[断线自动续接](subscription/RESUME.md)**。 如果原任务安排 Grok 先读、Claude 后写，原聊天恢复执行后，Codex 会按原请求键找回结果。核验内容和授权后，缺少第二步才继续。Claude 已有回执就直接查原单，提交不明不重发。需要加载本版协作规则。离线期间不会自行启动聊天。
 
 **支持[自动接力和论据交换](subscription/DISCUSSION.md)。** 说“先核对这些数字，再让另一家检查结论”，Codex 可以把已核实的观点和最多三条获准的依据交给下一家，不用你复制回答。说“重大决策，要不要迁到云上，权衡利弊”，会建议第四级讨论，两家先独立判断，必要时再互相质疑一次。
 
@@ -19,9 +21,9 @@
 
 [三套可选资源的安装与实测](subscription/RESOURCES.md) · [5 秒动画示例](examples/media-demo/) · [并行开发、独立后台与通知](subscription/README.md#并行开发和完成通知)
 
-**验证范围**。Windows 离线测试 821 项，795 项通过，26 项跳过。已在独立配置验证安装和续接入口。真实两步任务在原有连接上分段验证，公开版断线续接的全流程使用模拟客户端。详见[本版记录](subscription/EVIDENCE.md)。自动分工预览不派单。真实接力会使用两个账号的额度，两步接力最多两笔，完整两轮讨论最多四笔。
+**验证范围**。本版在 Windows 上运行 842 项离线测试，816 项通过，26 项按环境跳过。另用临时账本和模拟客户端测试四种可用情况，重启测试进程、重放同一批次后，新增派单均为零。未对真实账号制造故障。详见[本版记录](subscription/EVIDENCE.md)。自动分工预览不派单。真实接力会使用两个账号的额度，两步接力最多两笔，完整两轮讨论最多四笔。
 
-复现本版请使用上面的 ZIP 或检出 `v0.7.2`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
+复现本版请使用上面的 ZIP 或检出 `v0.7.3`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
 
 把仓库链接和下面的[配置说明](#直接交给你的-codex)发给你电脑上的 Codex。配置完成后，你只需说明想拿到什么结果。**按任务选组长、自动分工。** 小事直接答，需要一项专长就找一家，复杂项目再让三家配合。
 
@@ -39,7 +41,7 @@
 请在这台电脑上帮我配置 Codex、Claude 和 Grok 协作。
 仓库 https://github.com/nisen0808-web/ai-collaboration-guide
 
-请使用固定标签 v0.7.2 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
+请使用固定标签 v0.7.3 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
 先检查已有协作服务、在途任务和规则。如已有服务，先核对版本，不要重复注册。
 将完整源码放在我同意长期保留的目录，不要覆盖正在使用的版本。
 缺少软件时，请从官方渠道指导我安装。
@@ -50,7 +52,8 @@
 用“制作带中文字幕的动画视频”预览自动分工。告诉我识别到的职责、工具和缺项。先用仓库样例验证本机渲染，不把我的文件或账号资料发给别人。
 让我分别选择是否启用独立后台、Windows 静默提醒。并行开发只生成预览，未经许可不要应用或运行生成的代码。
 派单前分别核对允许 Claude 和 Grok 看到的内容。高风险任务不扩大授权，范围不清的资料先留在本机。
-保留原设置。经我确认后配置连接，合并新版通用规则，启用动态领队和四级分工。
+保留原设置。经我确认后配置连接，合并新版通用规则，启用动态领队、四级分工和受限时继续工作。
+若一家受限，继续其他已授权且能独立完成的部分。保留前置核验要求，交付时说明实际参与者和缺口。
 先用“评估大型项目架构方案的取舍”预览第四级。实际讨论时只接力获准分享的观点，最多两轮。
 先只预览几种任务的分工，不发送给供应商。我同意真实测试后，再在新聊天里用同一道合成题各测一次。
 告诉我两家各自返回了什么、哪些证据可核对、哪些没完成。遇到超时或提交不明不要重发。
@@ -220,6 +223,19 @@ python ai_team.py install --grok-model "<Grok 模型 ID>"
 | 有先后顺序 | “先让 Claude 根据这段材料列出假设，你核对后再让 Grok 检查假设是否成立。” |
 | 只查进度 | “查看刚才那批任务，告诉我哪家已完成，只查原记录，不重新发送。” |
 
+### 一家受限时怎么继续
+
+例如，两家分别检查同一份计算，Claude 忙碌而 Grok 已返回。Codex 可以立即复算、核对 Grok 的依据并交付，说明还缺 Claude 的独立检查。不会把 Claude 的任务转给 Grok。
+
+| 发生了什么 | 后续处理 |
+| --- | --- |
+| 派单前已知一家不可用 | 普通并行工作尚未提交、且允许单独完成时，只派另一家原本负责的部分。 |
+| 派单后超时或一方没回执 | 用原任务编号取回另一家的结果。状态不明的只查原单，不换编号重发。 |
+| 下一步依赖缺失的结果 | 保留前置核验，不转发未通过的内容。Codex 继续处理不依赖该结果的部分。 |
+| 要求两家都通过才交付 | 保留这个条件，明确说明哪一项还没通过。 |
+
+已有用户需在原先选定的范围内更新[协作规则](subscription/CODEX_GLOBAL_RULES.md)，并在空闲时加载新版连接。服务返回各成员状态，由当前聊天里的 Codex 继续执行。工具审批、材料分享范围和账号设置保持不变。详情见[分工与查单方法](subscription/README.md#协作者受限时如何继续)。根目录的付费 API 示例仍要求两家配置都通过检查。
+
 ### 新版如何减少重复操作
 
 **分工示例**　“修复无法再搜索的工具”由 Codex 牵头处理代码。“翻译文档，但不需要搜索”会建议只请 Claude 翻译。分工预览不发送任务，派单前仍需核对你的实际要求。
@@ -237,7 +253,8 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 | `collab_discuss` | 第四级用同一请求键开启讨论，再按需核验接力。每轮各派两家一次，不叠加普通双家派单。 |
 | `collab_submit_pair` | 两项独立任务带上同一份分工并行提交。各自只收到自己的职责和任务，每份含职责最多 100,000 个 UTF-8 字节。 |
 | `collab_develop` | 并行生成两个独立文本文件。该调用已经派单，同批不用再调 `collab_submit_pair`。 |
-| `collab_wait` | 只读本机完成记录，按请求键和游标补查，单次最多等 45 秒。 |
+| `collab_wait` | 只读本机完成记录，单次最多等 45 秒。批次缺回执时，先看 `partial_events`，批次游标保持不变。 |
+| `collab_resume` | 在原聊天按原键恢复先读后写任务，核实前序结果和授权后才继续。 |
 | `collab_workspace` | 取回两份完整原结果后，校验文件并合并预览。 |
 | `collab_submit` | 单家工作或按顺序分步提交。带分工的第二步需要上一步核对后的回执。 |
 | `collab_snapshot`、`collab_check` | 前者只读批次快照，后者查看单个请求的已存状态。两者都可能滞后。 |
@@ -264,7 +281,7 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 
 - **从 0.4.x 或 0.5.x 升级**。等任务结束，保留原服务名和数据目录，把原启动命令指向新版 `subscription/ai_team.py`。如需新增资源，在原 `serve` 参数中增加 `--resources-dir` 和目录绝对路径，合并[通用规则](subscription/CODEX_GLOBAL_RULES.md)并重新加载。用 `collab_plan` 查看 `resource_plan`。不要重新派发旧任务，也不要为此再注册一套服务。
 
-- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.7.2`，工具列表应包含 `collab_resume`、`collab_chain`、`collab_discuss`、`collab_develop`、`collab_workspace` 和 `collab_wait`。在原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，保留自己的设置。旧请求继续按原标识查询，不必重新注册或重发。
+- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.7.3`，工具列表应包含 `collab_resume`、`collab_chain`、`collab_discuss`、`collab_develop`、`collab_workspace` 和 `collab_wait`。在原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，保留自己的设置。旧请求继续按原标识查询，不必重新注册或重发。
 - **升级前**，先在独立目录检查新版。等在途任务安全结束，备份现有配置，核对服务指向的代码、模型参数、数据目录与规则，再更新原连接并重载。保留原账本，避免两套服务同时派单。
 - **停用前**，等在途任务结束。只移除自己选择添加的协作规则，再在 Codex 中停用对应的 MCP 连接。保留其他服务和指令。注册仍指向源码目录时不要直接删除目录。[Codex MCP 管理](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 

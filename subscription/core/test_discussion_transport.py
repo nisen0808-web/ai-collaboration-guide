@@ -20,6 +20,7 @@ class DiscussionTransport(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.core = Coordinator(Path(tmp.name) / "requests.sqlite3", self.adapters)
         for name, adapter in self.adapters.items():
+            adapter.status.return_value = {"configured": True}
             adapter.submit.side_effect = lambda **kw: {"status": "queued", "job_id": kw["task_id"]}
             adapter.poll.return_value = dict(status="succeeded", output="hidden\nPOINT: " + name + "-idea",
                                              truncated=False, local_exit_confirmed=True)

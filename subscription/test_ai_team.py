@@ -911,7 +911,7 @@ class EntryPointTests(unittest.TestCase):
                                     capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0)
             replies = {r["id"]: r["result"] for r in map(json.loads, result.stdout.splitlines())}
-            self.assertEqual(replies[1]["serverInfo"]["version"], "0.7.2")
+            self.assertEqual(replies[1]["serverInfo"]["version"], "0.7.3")
             plan = replies[2]["structuredContent"]
             self.assertEqual(plan["assignment"], dict(tier="team", lead="claude",
                              sequence="grok_first", providers=["grok", "claude"]))

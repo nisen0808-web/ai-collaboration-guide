@@ -20,6 +20,7 @@ class RelayTests(unittest.TestCase):
         self.adapters = {name: Mock() for name in ("claude", "grok")}
         self.core = Coordinator(self.path, self.adapters)
         for name, adapter in self.adapters.items():
+            adapter.status.return_value = {"configured": True}
             adapter.submit.side_effect = lambda **kw: dict(status="queued", job_id=kw["task_id"])
             adapter.poll.return_value = dict(status="succeeded", local_exit_confirmed=True, truncated=False,
                 output=f"Unshared-{name}\n**Point:** {name}-estimate\n- EVIDENCE：{name}-count\nEvidence: {name}-rate")

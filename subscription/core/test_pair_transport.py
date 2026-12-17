@@ -49,7 +49,7 @@ class PairTransportTests(unittest.TestCase):
     def test_discovery_describes_effects_and_required_arguments(self):
         core = Mock()
         request = {"jsonrpc": "2.0", "id": 1, "method": "initialize"}
-        self.assertEqual(handle(core, request)["result"]["serverInfo"]["version"], "0.7.2")
+        self.assertEqual(handle(core, request)["result"]["serverInfo"]["version"], "0.7.3")
         request["method"] = "tools/list"
         tools = {item["name"]: item for item in handle(core, request)["result"]["tools"]}
         for name, readonly, external, required in (
@@ -157,6 +157,7 @@ class PairTransportTests(unittest.TestCase):
     def test_pair_to_final_review_uses_existing_member_result_tool(self):
         adapters = {"claude": Mock(), "grok": Mock()}
         for provider, adapter in adapters.items():
+            adapter.status.return_value = {"configured": True}
             adapter.submit.return_value = {"status": "queued", "job_id": provider}
             adapter.poll.return_value = {"status": "succeeded", "output": "answer", "local_exit_confirmed": True}
         with tempfile.TemporaryDirectory() as tmp:
@@ -208,6 +209,7 @@ class PairTransportTests(unittest.TestCase):
             return {"status": "queued", "job_id": "slow"}
 
         fast = Mock()
+        fast.status.return_value = {"configured": True}
         fast.submit.return_value = {"status": "queued", "job_id": "fast"}
         with tempfile.TemporaryDirectory() as tmp:
             core = ObservedCoordinator(Path(tmp) / "db", {"claude": blocked, "grok": fast})
@@ -225,6 +227,7 @@ class PairTransportTests(unittest.TestCase):
     def test_review_failures_are_specific_and_leave_decisions_unchanged(self):
         adapters = {"claude": Mock(), "grok": Mock()}
         for provider, adapter in adapters.items():
+            adapter.status.return_value = {"configured": True}
             adapter.submit.return_value = {"status": "queued", "job_id": provider}
         adapters["claude"].poll.return_value = {"status": "succeeded", "output": "synthetic-private-answer",
                                                 "local_exit_confirmed": True}

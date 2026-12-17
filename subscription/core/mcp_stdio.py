@@ -13,6 +13,7 @@ import secrets
 import sys
 import threading
 import time
+import continuation
 import resource_roles
 
 from coordinator import (MAX_REQUEST_KEY_CHARS, MAX_TASK_UTF8_BYTES, PAIR_PROVIDERS,
@@ -136,6 +137,7 @@ TOOLS = [
                      "required": ["request_key"], "additionalProperties": False}},
     {"name": "collab_wait",
      "description": ("Read local completion events for one request or pair. Resume after the last cursor. "
+                     "partial_events on a pending pair are repeatable hints and never advance its cursor. "
                      "No events is not evidence of non-submission. Never polls providers."),
      "annotations": {"readOnlyHint": True, "openWorldHint": False},
      "inputSchema": {"type": "object", "properties": {
@@ -155,7 +157,8 @@ TOOLS = [
                      "additionalProperties": False}},
     {"name": "collab_status",
      "description": ("Probe adapter configuration and local activity. Adapters may update local records "
-                     "of pre-launch failures. This does not verify login, quota or billing."),
+                     "of pre-launch failures. Use continuation for independent work if a provider is "
+                     "limited. This does not verify login, quota or billing."),
      "annotations": {"readOnlyHint": False, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": {
          "scope": {"type": "string", "enum": ["claude", "grok", "team"],
@@ -332,7 +335,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}, "logging": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.7.2"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.7.3"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Use resource_plan in addition to roles. Consult only relevant local references "
@@ -352,7 +355,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "same topic and permission for the full Claude task. Never infer acceptance. "
                           "For a tier 4 plan, use collab_discuss open instead of a regular pair. Independently "
                           "assess the question. Review both results and permissions before one exchange of the "
-                          "authorized POINT lines and optional EVIDENCE. Stop on gaps. Review the final pair. "
+                          "authorized POINT lines and optional EVIDENCE. Stop the exchange on gaps. Review the final pair. "
                           "For a chain plan use collab_chain open, review the original result and permission, "
                           "then handoff once. Keep writing, source-reading and custom dependencies separate. "
                           "For two independent files use collab_develop instead of another pair submission. "
@@ -366,8 +369,14 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "Use collab_submit_pair only for independent tasks. Read collab_snapshot with the "
                           "pair key and collab_result with each member key. Review actual final output before "
                           "accepting it via collab_review_and_finish. "
-                          "If a provider is unavailable, continue feasible work and report the missing "
-                          "collaboration; do not treat login, configuration, or a queued job as a verified result. "
+                          "On any limitation follow continuation: skip only the affected step. Continue independent "
+                          "work from authorized, verified inputs without asking just because a member is unavailable. "
+                          "Only before any submission, for ordinary independent parallel tasks, replan the remaining "
+                          "member's original task as specialist with lead=codex if permitted. Never transfer tasks, "
+                          "weaken required checks or bypass dependencies. After dispatch track_original only by "
+                          "original member keys, even if the pair is pending. Review available answers separately. "
+                          "Never repeat failed, refused or unknown work. Report limitations and actual contributors. "
+                          "Do not treat login, configuration, or a queued job as a verified result. "
                           "The user manages provider accounts and billing. Do not claim a particular model, "
                           "reasoning strength, billing channel, or execution unless supported by evidence.")}
         elif method == "logging/setLevel":
@@ -380,6 +389,9 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             result = {"tools": TOOLS}
         elif method == "tools/call":
             output = _tool_call(core, params.get("name"), params.get("arguments", {}), submit_slots=submit_slots)
+            if params.get("name") in ("collab_submit", "collab_check", "collab_result",
+                                      "collab_resume", "collab_chain"):
+                output = {**output, **continuation.guidance(output)}
             result = {"content": [{"type": "text", "text": json.dumps(output, ensure_ascii=True)}],
                       "structuredContent": output, "isError": False}
         else:
