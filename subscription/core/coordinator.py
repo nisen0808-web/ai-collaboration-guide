@@ -285,8 +285,11 @@ def _handoff_issue(response):
     # mismatch or forward a point while client evidence is still pending.
     quality = response.get("quality_verification", {})
     fields = ("client_model_matches_requested", "client_effort_matches_requested")
-    if (not isinstance(quality, dict) or quality.get("client_evidence_status") == "mismatch"
-            or any(quality.get(k) is False for k in (*fields, "model_usage_matches_requested"))
+    if (not isinstance(quality, dict)
+            or ("client_evidence_status" in quality and quality["client_evidence_status"] not in
+                ("pending", "matched", "unavailable", "disabled"))
+            or any(quality.get(k) is not None and quality[k] is not True
+                   for k in (*fields, "model_usage_matches_requested"))
             or (quality.get("client_evidence_status") == "matched" and
                 not all(quality.get(k) is True for k in fields))):
         return "evidence_mismatch"
@@ -587,14 +590,17 @@ class Coordinator:
             pending = self._probes[name] = Future()
 
         def run():
+            safe = {"probe_failed": True}
             try:
                 # A status attribute may itself be a blocking property. Legacy
                 # adapters without a probe still enforce their own submit checks.
                 probe = getattr(self.adapters.get(name), "status", None)
                 safe = continuation.observation(probe()) if probe is not None else {}
             except Exception:
-                safe = {"probe_failed": True}
-            pending.set_result(safe)
+                pass
+            finally:
+                # Even a worker that exits early must release its observers.
+                pending.set_result(safe)
 
         try:
             threading.Thread(target=run, daemon=True).start()

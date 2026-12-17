@@ -123,6 +123,42 @@ class ContinuationTests(unittest.TestCase):
                 self.assertEqual(hint["skip"], {"claude": "status_unavailable"})
                 self.assertEqual(hint["remaining"], ["grok"])
 
+    def test_history_size_is_not_active_capacity(self):
+        self.claude.status.return_value = dict(local_active=0, local_limit=1,
+                                               local_finished_unresolved=1001)
+        self.grok.status.return_value = dict(local_available_slots=0, local_finished_unresolved=1001)
+        hint = self.call("status")["continuation"]
+        self.assertEqual(hint["skip"], {"grok": "provider_busy"})
+        self.settled_pair()
+        self.claude.submit.assert_called_once()
+        self.grok.submit.assert_not_called()
+
+    def test_exited_status_worker_cannot_poison_next_independent_check(self):
+        self.core.status_timeout = 1
+        self.claude.status.side_effect = [SystemExit(1), {"ready": True}]
+        first = self.call("status")["continuation"]
+        self.assertEqual(first["skip"], {"claude": "status_unavailable"})
+        self.assertNotIn("continuation", self.call("status"))
+        self.claude.submit.assert_not_called()
+        self.grok.submit.assert_not_called()
+
+    def test_malformed_evidence_cannot_create_a_handoff_ticket(self):
+        route = self.call("plan", objective="Verify then summarize", tier="team",
+                          sequence="grok_first")["assignment"]
+        item = dict(provider="grok", request_key="evidence")
+        self.call("submit", **item, task="right-only", assignment=route)
+        for quality in ({"client_effort_matches_requested": "false"},
+                        {"model_usage_matches_requested": 0},
+                        {"client_evidence_status": "private-invalid"}):
+            with self.subTest(quality=quality):
+                self.grok.poll.return_value["quality_verification"] = quality
+                result = self.call("result", **item)
+                self.assertNotIn("review_ref", result)
+                self.assertEqual(result["continuation"]["skip"], {"grok": "evidence_mismatch"})
+                self.assertEqual(result["output"], "private-output")
+        self.grok.submit.assert_called_once()
+        self.claude.submit.assert_not_called()
+
     def test_unreadable_probe_attribute_cannot_block_peer(self):
         class Broken:
             @property

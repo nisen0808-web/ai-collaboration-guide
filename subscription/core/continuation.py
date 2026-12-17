@@ -21,6 +21,10 @@ def observation(value: object) -> dict:
         count = value.get(key)
         if type(count) is int and 0 <= count <= 1000:
             safe[key] = count
+        elif key == "local_finished_unresolved" and type(count) is int and count > 1000:
+            # An unbounded lifetime counter is not an occupied slot. Keep the
+            # public count limit and still validate all actual capacity fields.
+            continue
         elif key in value:
             return {"probe_failed": True}
     if value.get("official_quota_verified") is False:
