@@ -22,10 +22,34 @@ def call(name, arguments, number=1):
 
 
 class PairTransportTests(unittest.TestCase):
+    def test_optional_recent_posts_plan_has_no_side_effects(self):
+        core = Mock()
+        args = {"objective": "写推文", "resources": "off"}
+        def preview(**options):
+            result = handle(core, call("collab_plan", {**args, **options}))["result"]
+            return json.loads(result["content"][0]["text"])
+        self.assertNotIn("recent_posts", preview())
+        self.assertEqual(preview(), preview(recent_posts=False))
+        plan = preview(recent_posts=True)
+        self.assertEqual(plan["assignment"]["sequence"], "grok_first")
+        self.assertEqual(plan["assignment"]["providers"], ["grok", "claude"])
+        self.assertFalse(plan["dispatched"])
+        hints = plan["recent_posts"]
+        self.assertEqual((hints["target"], hints["page_limit"]), (30, 10))
+        self.assertTrue(hints["source_required"])
+        for field in ("latest_verified", "reading_verified", "x_search_enabled"):
+            self.assertFalse(hints[field])
+        for conflict in ({"tier": "direct"}, {"sequence": "parallel"}, {"tier": "specialist"},
+                         {"sequence": "claude_first"}, {"specialist": "grok"},
+                         {"recent_posts": 1}, {"recent_posts": "true"}):
+            result = handle(core, call("collab_plan", {**args, "recent_posts": True, **conflict}))
+            self.assertTrue(result["result"]["isError"])
+        self.assertEqual(core.mock_calls, [])
+
     def test_discovery_describes_effects_and_required_arguments(self):
         core = Mock()
         request = {"jsonrpc": "2.0", "id": 1, "method": "initialize"}
-        self.assertEqual(handle(core, request)["result"]["serverInfo"]["version"], "0.5.1")
+        self.assertEqual(handle(core, request)["result"]["serverInfo"]["version"], "0.5.2")
         request["method"] = "tools/list"
         tools = {item["name"]: item for item in handle(core, request)["result"]["tools"]}
         for name, readonly, external, required in (

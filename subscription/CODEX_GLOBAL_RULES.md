@@ -15,6 +15,7 @@
 - `single` 用 `collab_submit` 一次联系选中的一家。`parallel` 在两家可用且任务独立时，普通文本用 `collab_submit_pair`，传 `independent=true` 并分别填写两份任务。独立检查采用同一版本和验收范围，首次不互给结论。已提交的批次只查原记录，不能拆开补发。
 - 若交付恰好为两份互不依赖、已确定相对路径的文本文件，且连接提供 `collab_develop`，用它单次提交两家任务和路径，带同一 `assignment` 与 `independent=true`。不再另调普通双家派单。若先后依赖或需要修改同一文件，保留顺序和审查流程。
 - 保存原键。独立后台须逐个确认 `execution=independent`，不以排队或配置代替。收到提醒或用 `collab_wait` 查到完成状态后，按各自子键取回 `collab_result`。两份文件均就绪时用原批次键调 `collab_workspace`。核对预览、证据与项目差异，在授权范围内再决定是否应用或测试。不得直接执行未经检查的生成内容。
+- 使用者要求参考账号的近期公开帖时，预览 `recent_posts=true`。先确认作者、授权来源、截止时间和可分享内容。用 `core/recent_posts.py` 核对清单，每页最多 10 条，满 30 条即停。仅将获准的完整原文交给 Grok 阅读。逐条核对回执，列出节选、缺失和时间线疑点。有缺口或没有主题时不派起草。
 - `grok_first` 或 `claude_first` 按参与者次序使用两次 `collab_submit`，每步独立标识。先取回第一步原结果并确认完整、正确、可采纳。第二步带同一 `assignment`、第一步请求键 `after_key` 和最新的 `review_ref` 作为 `after_ref`。只传经核实且允许分享的必要内容。缺少前序结果、证据或回执时停止依赖步骤，不能去掉分工参数绕过检查。
 - 将预览中的 `follow_up` 与原要求逐项核对，保留成稿后的复核、独立计算等后续工作。待前序完成后另行规划，不把提示当作已经派单或完成，也不随 `assignment` 提交。
 - 用批次标识调用 `collab_snapshot` 查看已存进度。需要最新结果时，用各自的子请求标识调用 `collab_result`。逐份检查内容和证据后，才用 `collab_review_and_finish` 一次记录两项判断。未完成或无法确认的任务不得当作成功。

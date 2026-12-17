@@ -134,11 +134,17 @@ def _canonical(value: dict) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def plan_work(objective: str, *, resources="auto", **options) -> dict:
+def plan_work(objective: str, *, resources="auto", recent_posts=False, **options) -> dict:
     """Plan locally. No ledger write, adapter probe, dispatch or echoed objective."""
-    if resources not in ("auto", "off"):
+    if type(recent_posts) is not bool or resources not in ("auto", "off"):
         raise InputError("invalid resource selection", code="invalid_assignment")
     try:
+        if recent_posts:
+            if (options.get("sequence", "auto") not in ("auto", "grok_first")
+                    or options.get("tier", "auto") not in ("auto", "team")
+                    or options.get("specialist", "auto") != "auto"):
+                raise ValueError("post reading needs a sequential team")
+            options["sequence"] = "grok_first"
         route, pending, matched = preview_plan(objective, **options)
     except ValueError:
         raise InputError("invalid plan", code="invalid_assignment") from None
@@ -149,6 +155,18 @@ def plan_work(objective: str, *, resources="auto", **options) -> dict:
                           "If collaboration is needed, request a new plan with explicit choices before dispatch.")
     plan = {"assignment": route, "roles": roles, "rule_matched": matched,
             "scope": scope.get(route["sequence"], "team"), "dispatched": False}
+    if recent_posts:
+        if __package__:
+            from .recent_posts import LIMIT, TARGET
+        else:
+            from recent_posts import LIMIT, TARGET
+        plan["recent_posts"] = {
+            "target": TARGET, "page_limit": LIMIT, "source_required": True,
+            "x_search_enabled": False, "reading_verified": False, "latest_verified": False,
+            "instructions": ("Use an authorized source and check pages with core/recent_posts.py. "
+                             "Send only approved text to Grok. Verify coverage and reading evidence. "
+                             "Wait for a user topic and acceptance before any Claude draft."),
+        }
     if pending:
         plan["follow_up"] = pending
     if resources == "auto":

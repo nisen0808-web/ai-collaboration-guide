@@ -28,6 +28,8 @@ _PAIR_KEY = {**_KEY, "description": "Stable nonblank pair key. Do not include se
 _PAIR_TASK = {"type": "string", "minLength": 1, "maxLength": MAX_TASK_UTF8_BYTES,
               "description": "Independent, nonblank task. The 100000 UTF-8 byte limit includes any role prefix."}
 _PLAN = {
+    "recent_posts": {"type": "boolean", "default": False,
+                     "description": "Opt in to a recent-post reading plan. No X access or dispatch."},
     "resources": {"type": "string", "enum": ["auto", "off"],
                   "description": "Use off to skip specialist perspectives and local media suggestions."},
     "objective": {"type": "string", "minLength": 1, "maxLength": 2000,
@@ -258,7 +260,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}, "logging": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.5.1"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.5.2"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Use resource_plan in addition to roles. Consult only relevant local references "

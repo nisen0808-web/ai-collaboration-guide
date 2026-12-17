@@ -14,3 +14,6 @@ state/
 profiles/
 # Generated file previews if the data directory is here.
 /dev/
+
+pages.json
+recent-posts*.json

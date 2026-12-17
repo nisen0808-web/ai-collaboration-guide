@@ -55,7 +55,9 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.5.1
+## Tool behavior in MCP 0.5.2
+
+An optional `recent_posts=true` on `collab_plan` selects Grok first and reports a 30-post target with a 10-post page limit. [Validate local pages](../RECENT_POSTS.md) from an authorized source. This does not grant X access or establish completeness, reading or approval.
 
 * For matching objectives, `collab_plan` includes a local `resource_plan`.
   Only a fixed optional `assignment.profile` enters the request digest.
