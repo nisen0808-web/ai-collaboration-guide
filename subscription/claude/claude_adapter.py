@@ -23,6 +23,9 @@ _TASK_ID = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
 _SURROGATES = re.compile(r"[\ud800-\udfff]+")
 _EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 MIN_CLAUDE_VERSION = (2, 1, 285)
+# An explicit model can require a newer client than the shared CLI options.
+# Do not infer the target of aliases or apply its floor to unrelated models.
+_MODEL_MINIMUMS = {"claude-fable-5-2": (2, 1, 290)}
 PRELAUNCH_ERRORS = frozenset({
     "claude_version_unavailable", "claude_version_too_old", "claude_print_mode_unverified",
     "subscription_login_unavailable", "preflight_error", "session_evidence_unavailable",
@@ -133,7 +136,12 @@ def _print_options_compatible(help_text: str) -> bool:
             and "bare" not in print_help and "claude_code_simple" not in print_help)
 
 
-def check_client(cli_path: str, work_dir: str, env: dict[str, str]) -> tuple[str | None, str | None]:
+def minimum_version(model: str | None = None) -> tuple[int, int, int]:
+    return max(MIN_CLAUDE_VERSION, _MODEL_MINIMUMS.get((model or "").lower(), MIN_CLAUDE_VERSION))
+
+
+def check_client(cli_path: str, work_dir: str, env: dict[str, str],
+                 model: str | None = None) -> tuple[str | None, str | None]:
     """Return a numeric version and a fixed problem code. No prompt or login."""
     def probe(option: str) -> str:
         result = subprocess.run([cli_path, option], stdin=subprocess.DEVNULL,
@@ -151,7 +159,7 @@ def check_client(cli_path: str, work_dir: str, env: dict[str, str]) -> tuple[str
     if match is None:
         return None, "claude_version_unavailable"
     version = match[1]
-    if tuple(map(int, version.split("."))) < MIN_CLAUDE_VERSION:
+    if tuple(map(int, version.split("."))) < minimum_version(model):
         return version, "claude_version_too_old"
     try:
         if "CLAUDE_CODE_SIMPLE" not in env and _print_options_compatible(probe("--help")):
@@ -474,19 +482,39 @@ class ClaudeAdapter:
                 if known_prelaunch_failure or job.get("local_exit_confirmed") is True:
                     self._active -= 1
 
+    def _auth_status(self, env):
+        auth = subprocess.run([self.cli_path, "auth", "status"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              cwd=self.work_dir, env=env, timeout=20,
+                              shell=False, text=True, encoding="utf-8",
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return auth.returncode, _unambiguous_json(auth.stdout)
+
+    def _uncertain_response(self, job_id, env, exited):
+        # An expired login can look valid until the first real request.
+        # Recheck only local login state, never replay the task. This hint
+        # does not establish whether the provider received the request.
+        error = "invalid_provider_response"
+        if exited:
+            try:
+                code, status = self._auth_status(env)
+                if code in (0, 1) and isinstance(status, dict) and status.get("loggedIn") is False:
+                    error = "login_required"
+            except (OSError, ValueError, TypeError, RecursionError, subprocess.TimeoutExpired):
+                pass
+        self._update(job_id, status="submission_uncertain", error=error,
+                     local_exit_confirmed=exited)
+
     def _run_worker(self, job_id: str, task: str) -> None:
         try:
             self._update(job_id, status="running")
             env = child_environment(os.environ, self.profile_dir, self.work_dir)
-            _, issue = check_client(self.cli_path, self.work_dir, env)
+            _, issue = check_client(self.cli_path, self.work_dir, env, self.model)
             if issue:
                 self._update(job_id, status="failed", error=issue)
                 return
-            auth = subprocess.run([self.cli_path, "auth", "status"], stdin=subprocess.DEVNULL,
-                                  capture_output=True, cwd=self.work_dir, env=env, timeout=20,
-                                  shell=False, text=True, encoding="utf-8", errors="replace",
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            if auth.returncode != 0 or not _subscription_login(_unambiguous_json(auth.stdout)):
+            code, status = self._auth_status(env)
+            if code != 0 or not _subscription_login(status):
                 self._update(job_id, status="failed", error="subscription_login_unavailable")
                 return
         except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -553,15 +581,15 @@ class ClaudeAdapter:
                 self._update(job_id, session_quality=session_quality)
                 self._update(job_id, quality_verification={**_stored_model_quality(None), **session_quality})
             if session and (not isinstance(payload, dict) or payload.get("session_id") != session):
-                self._update(job_id, status="submission_uncertain", error="invalid_provider_response",
-                             local_exit_confirmed=process_exit_confirmed)
+                self._uncertain_response(job_id, env, process_exit_confirmed)
                 return
             if isinstance(payload, dict) and payload.get("is_error") is True:
                 if not _error_refusal(payload, process.returncode):
                     error = _reported_error(payload) if process_exit_confirmed and not damaged else None
-                    self._update(job_id, status="failed" if error else "submission_uncertain",
-                                 error=error or "invalid_provider_response",
-                                 local_exit_confirmed=process_exit_confirmed)
+                    if error:
+                        self._update(job_id, status="failed", error=error, local_exit_confirmed=True)
+                    else:
+                        self._uncertain_response(job_id, env, process_exit_confirmed)
                     return
             elif not process_exit_confirmed or process.returncode != 0:
                 self._update(job_id, status="submission_uncertain", error="provider_process_failed",
@@ -572,8 +600,7 @@ class ClaudeAdapter:
                   or payload.get("api_error_status") is not None or payload.get("api_error") is not None
                   or payload.get("terminal_reason") not in (None, "completed")
                   or not isinstance(payload.get("result"), str)):
-                self._update(job_id, status="submission_uncertain", error="invalid_provider_response",
-                             local_exit_confirmed=process_exit_confirmed)
+                self._uncertain_response(job_id, env, process_exit_confirmed)
                 return
             if session:
                 self._update(job_id, session_bound=True)

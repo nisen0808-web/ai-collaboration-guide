@@ -55,7 +55,7 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.5.0
+## Tool behavior in MCP 0.5.1
 
 * For matching objectives, `collab_plan` includes a local `resource_plan`.
   Only a fixed optional `assignment.profile` enters the request digest.

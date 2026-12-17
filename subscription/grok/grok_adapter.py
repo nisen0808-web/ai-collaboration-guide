@@ -35,6 +35,30 @@ _INSPECT_KEYS = ("hooks", "plugins", "mcpServers", "skills", "lspServers", "proj
 _MAX_TASK_BYTES = 100_000
 _MAX_RESULT_BYTES = 256_000
 
+
+def _listed_models(stdout: bytes, stderr: bytes) -> list[str]:
+    """Project recognized CLI rows only. A logged-out CLI can exit 0 with defaults."""
+    if len(stdout) + len(stderr) > 1_000_000:
+        return []
+    try:
+        # CLI color codes can split a diagnostic or obscure a word boundary.
+        colors = re.compile(r"\x1b\[[0-9;:]*m")
+        text = colors.sub("", stdout.decode("utf-8-sig"))
+        warnings = colors.sub("", stderr.decode("utf-8-sig"))
+    except UnicodeError:
+        return []
+    if "\x1b" in text + warnings:
+        return []
+    if re.search(r"\b(?:not authenticated|not logged in|not signed in|unauthenticated)\b",
+                 " ".join((text + "\n" + warnings).split()), re.I):
+        return []
+    models = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r"(?:[-*]\s+)?(grok-[A-Za-z0-9._-]+)(?:\s+\(default\))?", line.strip())
+        if match and valid_model(match[1]):
+            models[match[1]] = None
+    return list(models)
+
 # An empty allowlist can select the CLI defaults. Use a nonempty filter
 # and remove its one member as well (denylist takes precedence). Keep
 # permission denial independent of client-specific tool display names.
@@ -121,19 +145,19 @@ class GrokAdapter:
                 pass  # Never recursively delete CLI-created data.
 
     def list_models(self) -> int:
-        """Let the official client print the models this profile can select.
-
-        Uses the same isolated environment as login and tasks, so the answer
-        is for this tool's profile, not the user's everyday one. Output goes
-        straight to the caller's terminal and is never read or stored here.
-        A listed model is not proof that a task with it will succeed.
-        """
+        """Show model IDs for this profile without echoing account text or diagnostics."""
         if not self._paths_ready():
             raise ValueError("install official CLI and create a dedicated profile directory first")
         home = Path(tempfile.mkdtemp(prefix="grok-models-"))
         try:
-            return subprocess.call([str(self.cli), "models"], cwd=str(home), env=self._env(home),
-                                   stdin=subprocess.DEVNULL, shell=False)
+            result = subprocess.run([str(self.cli), "models"], cwd=str(home), env=self._env(home),
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                                    check=False, shell=False)
+            models = _listed_models(result.stdout, result.stderr) if result.returncode == 0 else []
+            if not models:
+                return 1
+            print("\n".join(models))
+            return 0
         finally:
             try:
                 home.rmdir()

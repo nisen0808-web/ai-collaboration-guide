@@ -552,6 +552,54 @@ class ClaudeAdapterTests(unittest.TestCase):
         launch.assert_called_once()
         process.communicate.assert_called_once_with(input="task", timeout=900)
 
+    def test_expired_login_is_a_hint_only_and_the_prompt_is_not_retried(self):
+        payload = {"type": "result", "subtype": "success", "is_error": True,
+                   "terminal_reason": "api_error", "stop_reason": "stop_sequence",
+                   "result": "private error"}
+        logged_out = SimpleNamespace(returncode=1, stdout='{"loggedIn":false}')
+        for check, hint in (
+                (logged_out, "login_required"),
+                (self.auth, "invalid_provider_response"),
+                (SimpleNamespace(returncode=1, stdout='{"loggedIn":0}'), "invalid_provider_response"),
+                (SimpleNamespace(returncode=1, stdout='{"loggedIn":false,"loggedIn":true}'),
+                 "invalid_provider_response"),
+                (SimpleNamespace(returncode=2, stdout=logged_out.stdout), "invalid_provider_response"),
+                (subprocess.TimeoutExpired("private command", 20), "invalid_provider_response")):
+            with self.subTest(hint=hint):
+                adapter = ClaudeAdapter(*self.options, enabled=True)
+                process = Mock(returncode=1)
+                process.communicate.return_value = (json.dumps(payload), "private stderr")
+                with patch("claude_adapter.subprocess.run", side_effect=[self.auth, check]) as status, \
+                     patch("claude_adapter.subprocess.Popen", return_value=process) as launch:
+                    adapter.submit("private task", "expired")
+                    result = self.wait_job(adapter, "expired")
+                    replay = adapter.submit("private task", "expired")
+                self.assertEqual(result["status"], "submission_uncertain")
+                self.assertEqual(result["error"], hint)
+                self.assertTrue(result["local_exit_confirmed"])
+                self.assertNotIn("private", repr(result))
+                self.assertTrue(replay["replayed"])
+                self.assertEqual([c.args[0] for c in status.call_args_list],
+                                 [[self.cli, "auth", "status"]] * 2)
+                self.assertTrue(all(c.kwargs["stdin"] == c.kwargs["stderr"] == subprocess.DEVNULL
+                                    for c in status.call_args_list))
+                launch.assert_called_once()
+                process.communicate.assert_called_once_with(input="private task", timeout=900)
+
+    def test_no_auth_recheck_for_a_conclusive_error_or_unconfirmed_exit(self):
+        for code, expected in ((1, "rate_limited"), (None, "invalid_provider_response")):
+            adapter = ClaudeAdapter(*self.options, enabled=True)
+            process = Mock(returncode=code)
+            payload = {"type": "result", "subtype": "success", "is_error": True,
+                       "terminal_reason": "api_error", "api_error_status": 429}
+            process.communicate.return_value = (json.dumps(payload), "")
+            with patch("claude_adapter.subprocess.run", return_value=self.auth) as status, \
+                 patch("claude_adapter.subprocess.Popen", return_value=process):
+                adapter.submit("task", "rejection")
+                result = self.wait_job(adapter, "rejection")
+            self.assertEqual(result["error"], expected)
+            status.assert_called_once()
+
     def test_success_envelope_api_rejections_use_only_fixed_codes(self):
         for status, code in ((401, "login_required"), (403, "provider_permission_error"),
                              (429, "rate_limited"), (400, "provider_reported_error"),

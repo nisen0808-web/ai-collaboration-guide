@@ -1,17 +1,19 @@
-# Codex + Claude + Grok 本机协作 · 0.5.0 测试版
+# Codex + Claude + Grok 本机协作 · 0.5.1 测试版
 
 [![客户端离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml)
 [![API 示例离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml)
 
-**[下载 0.5.0 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.5.0.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.5.0/subscription/CODEX_SETUP.md) · [版本源码](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.5.0) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.5.0/subscription/EVIDENCE.md)
+**[下载 0.5.1 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.5.1.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.5.1/subscription/CODEX_SETUP.md) · [版本源码](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.5.1) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.5.1/subscription/EVIDENCE.md)
 
-**0.5.0 新增按任务选择专业角色和制作工具。** 例如说“做一段带字幕的动画短片”，Codex 会先检查本机资源。配置齐全时，Codex 负责剪辑与导出，Claude 关注画面和节奏，Grok 核对证据。实际制作由 Codex 在本机使用 GSAP 和 HyperFrames 完成。你可以随时指定角色、禁用工具或只要预览。
+**0.5.1 增加了模型版本检查，改进了两家的登录诊断。** Claude 在安装和派单前检查已知的模型版本要求，在部分出错场景复查登录状态。Grok 未登录却返回默认模型时，查询会拦下已知的未登录提示。遇到结果不明的请求请保留原任务，不自动重发。
+
+从 0.5.0 起可以按任务选择专业角色和制作工具。例如说“做一段带字幕的动画短片”，Codex 会先检查本机资源。配置齐全时，Codex 负责剪辑与导出，Claude 关注画面和节奏，Grok 核对证据。实际制作由 Codex 在本机使用 GSAP 和 HyperFrames 完成。你可以随时指定角色、禁用工具或只要预览。
 
 [三套可选资源的安装与实测](subscription/RESOURCES.md) · [5 秒动画示例](examples/media-demo/) · [并行开发、独立后台与通知](subscription/README.md#并行开发和完成通知)
 
-本版在 Windows 实际安装三套资源，预览 9 类分工并渲染了 5 秒样片。离线回归 717 项通过、26 项跳过。公开版派单测试使用模拟客户端。[查看验证范围](subscription/EVIDENCE.md)
+**Windows 真实双家测试已跑通。** 在隔离配置中安装，预览 6 种分工，再用注册的 MCP 服务把一道代码审查题并行发给 Claude 和 Grok。取回并核对两份回答后，批次结项成功。Claude 的客户端记录自动匹配，Grok 的模型与强度另行对照了本次客户端记录。离线回归 723 项通过、26 项跳过。[查看验证范围](subscription/EVIDENCE.md)
 
-复现本版请使用上面的 ZIP 或检出 `v0.5.0`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
+复现本版请使用上面的 ZIP 或检出 `v0.5.1`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
 
 把仓库链接和下面的[配置说明](#直接交给你的-codex)发给你电脑上的 Codex。配置完成后，你只需说明想拿到什么结果。**按任务选组长、自动分工。** 小事直接答，需要一项专长就找一家，复杂项目再让三家配合。
 
@@ -29,7 +31,7 @@
 请在这台电脑上帮我配置 Codex、Claude 和 Grok 协作。
 仓库 https://github.com/nisen0808-web/ai-collaboration-guide
 
-请使用固定标签 v0.5.0 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
+请使用固定标签 v0.5.1 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
 先检查已有协作服务、在途任务和规则。如已有服务，先核对版本，不要重复注册。
 将完整源码放在我同意长期保留的目录，不要覆盖正在使用的版本。
 缺少软件时，请从官方渠道指导我安装。
@@ -80,7 +82,7 @@ python -B ai_team.py check-claude
 
 `setup-check` 只做本机初查。确认 `python_supported` 和 `clients_found` 下的 `codex`、`claude`、`grok` 都为 `true`。
 
-`check-claude` 在临时目录执行 `--version` 和 `--help`，`issue` 为 `null` 才通过。版本过旧、找不到客户端或启动参数有变化时，先看[排查说明](subscription/README.md#claude-启动检查)。两条检查都不登录、不发题，也不验证账号额度。
+`check-claude` 在临时目录检查版本和启动选项，`issue` 为 `null` 才通过。选好模型后，带上与安装时一致的 `--claude-model` 和客户端路径再检查。部分模型要求更高版本，请看输出中的 `minimum` 和[排查说明](subscription/README.md#claude-启动检查)。两条检查都不登录、不发题，也不验证账号额度。
 
 ### 第三步：本人登录并选模型
 
@@ -94,7 +96,7 @@ python ai_team.py login grok
 python ai_team.py models grok
 ```
 
-默认使用独立配置，日常客户端已经登录也可能需要再验证一次。最后一条命令用相同配置查询 Grok 模型，不发送任务。请确认输出中列出了你要用的模型。若提示 `not authenticated`，即使命令正常退出，也请先在这份专用配置中完成官方登录，再核对模型列表。Claude 的模型也由你根据账号选择。
+默认使用独立配置，日常客户端已经登录也可能需要再验证一次。最后一条命令用相同配置查询 Grok 模型，不发送任务。正常时每行只显示一个识别出的模型 ID。若看到 `No usable model list`，先核对专用配置的登录和客户端版本。确认列表里有你要用的模型后再安装。Claude 的模型也由你根据账号选择。
 
 ### 第四步：注册连接并设置使用范围
 
@@ -249,7 +251,7 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 
 - **从 0.4.x 升级**。等任务结束，保留原服务名和数据目录，把原启动命令指向新版 `subscription/ai_team.py`。如需新增资源，在原 `serve` 参数中增加 `--resources-dir` 和目录绝对路径，合并[通用规则](subscription/CODEX_GLOBAL_RULES.md)并重新加载。用 `collab_plan` 查看 `resource_plan`。不要重新派发旧任务，也不要为此再注册一套服务。
 
-- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.5.0`，工具列表应包含 `collab_develop`、`collab_workspace` 和 `collab_wait`。从 0.2.x 升级时，在你原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，避免旧规则仍要求每次都派给两家。旧请求继续按原标识查询，不必重新注册或重发。
+- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.5.1`，工具列表应包含 `collab_develop`、`collab_workspace` 和 `collab_wait`。从 0.2.x 升级时，在你原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，避免旧规则仍要求每次都派给两家。旧请求继续按原标识查询，不必重新注册或重发。
 - **升级前**，先在独立目录检查新版。等在途任务安全结束，备份现有配置，核对服务指向的代码、模型参数、数据目录与规则，再更新原连接并重载。保留原账本，避免两套服务同时派单。
 - **停用前**，等在途任务结束。只移除自己选择添加的协作规则，再在 Codex 中停用对应的 MCP 连接。保留其他服务和指令。注册仍指向源码目录时不要直接删除目录。[Codex MCP 管理](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 

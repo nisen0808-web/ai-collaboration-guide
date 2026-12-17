@@ -250,6 +250,12 @@ def build_adapters(args: argparse.Namespace, issues: dict | None = None) -> dict
     return adapters
 
 
+def _check_claude(cli, model):
+    with tempfile.TemporaryDirectory() as work:
+        env = claude_rules.child_environment(os.environ, work, work)
+        return claude_rules.check_client(cli, work, env, model=model)
+
+
 def build_login_adapter(args: argparse.Namespace):
     """Prepare only the chosen official login without opening job databases.
 
@@ -438,10 +444,9 @@ def _run(args: argparse.Namespace) -> int:
             cli = executable(args.claude_cli)
             version, issue = None, "cli_not_found"
             if cli:
-                with tempfile.TemporaryDirectory() as work:
-                    env = claude_rules.child_environment(os.environ, work, work)
-                    version, issue = claude_rules.check_client(cli, work, env)
-            print(json.dumps({"version": version, "minimum": ".".join(map(str, claude_rules.MIN_CLAUDE_VERSION)),
+                version, issue = _check_claude(cli, args.claude_model)
+            minimum = claude_rules.minimum_version(args.claude_model)
+            print(json.dumps({"version": version, "minimum": ".".join(map(str, minimum)),
                               "issue": issue, "login_checked": False, "provider_requests_sent": False}))
             return int(issue is not None)
         if args.mode == "setup-check":
@@ -474,6 +479,13 @@ def _run(args: argparse.Namespace) -> int:
                 print("This attempt did not register a service or write markers. Client not found or not executable. "
                       "Check " + ", ".join(missing) + " or install the missing client on PATH.", file=sys.stderr)
                 return 1
+            minimum = claude_rules.minimum_version(args.claude_model)
+            if minimum > claude_rules.MIN_CLAUDE_VERSION:
+                _, issue = _check_claude(claude_cli, args.claude_model)
+                if issue:
+                    print(f"Claude client check failed ({issue}). This model requires Claude Code "
+                          f"{'.'.join(map(str, minimum))} or newer. Nothing was installed.", file=sys.stderr)
+                    return 1
             codex_cli = executable(args.codex_cli)
             if codex_cli is None:
                 print("Codex was not found. Install it or specify its path.", file=sys.stderr)
@@ -576,7 +588,7 @@ def _run(args: argparse.Namespace) -> int:
                 return 1
         if args.mode == "models":
             # Same profile and isolation as login and tasks; no job database
-            # is opened and no task is sent. The client prints its own list.
+            # is opened and no task is sent. Only recognized model IDs are printed.
             try:
                 provider = build_login_adapter(args)
             except Exception:
@@ -590,7 +602,7 @@ def _run(args: argparse.Namespace) -> int:
             except Exception:
                 listed = None
             if type(listed) is not int or listed != 0:
-                print("The official client did not list models. Check login for this profile; "
+                print("No usable model list. Check login for this profile and the CLI version; "
                       "model availability is not verified.", file=sys.stderr)
                 return 1
             return 0

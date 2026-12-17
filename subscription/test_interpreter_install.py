@@ -235,6 +235,21 @@ class InterpreterInstallTests(unittest.TestCase):
             self.assertFalse(Path(work).exists())
             self.assertNotIn("private-profile", work)
 
+    def test_model_floor_shared_by_check_and_install_before_registration(self):
+        with patch.object(ai_team, "_check_claude",
+                          return_value=("2.1.287", "claude_version_too_old")) as check, \
+             patch.object(ai_team, "installation_python", return_value=sys.executable), \
+             redirect_stdout(self.stdout):
+            self.assertEqual(ai_team.main(["check-claude", "--claude-model", "claude-fable-5-2"]), 1)
+            self.assertEqual(json.loads(self.stdout.getvalue())["minimum"], "2.1.290")
+            self.assertEqual(self.install("--claude-model", "claude-fable-5-2"), 1)
+        self.assertEqual([call.args[1] for call in check.call_args_list], ["claude-fable-5-2"] * 2)
+        self.assertIn("claude_version_too_old", self.stderr.getvalue())
+        self.assertIn("2.1.290", self.stderr.getvalue())
+        self.registry.assert_not_called()
+        self.assertFalse((self.codex_home / ".ai-collaboration-guide-install-attempt").exists())
+        self.assertFalse((self.data / "codex-install-attempt.txt").exists())
+
     def test_client_check_missing_executable_does_not_read_login(self):
         with patch.object(ai_team, "executable", return_value=None), \
              patch.object(ai_team.claude_rules, "check_client") as check, redirect_stdout(self.stdout):

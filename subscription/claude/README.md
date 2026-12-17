@@ -7,7 +7,10 @@ The adapter does not ask for, read or supply API keys, and does not copy login
 credentials. It removes API environment variables from child processes; it does
 not modify existing shell settings or the original collaboration system.
 
-Claude Code 2.1.285 or later is required. Run `python -B ai_team.py check-claude`
+The baseline is Claude Code 2.1.285. The explicit model ID `claude-fable-5-2`
+requires 2.1.290 or newer in the tested environment. The installer checks
+that additional requirement before writing either marker. Aliases are not
+resolved. Run `python -B ai_team.py check-claude --claude-model <model-id>`
 from the parent directory to check the selected executable without a prompt or login.
 Before sending a task, the worker checks the version, print-mode help and login.
 It excludes `CLAUDE_CODE_SIMPLE` and requests zero normal and non-streaming timeout
@@ -26,7 +29,10 @@ whether these settings take effect. See [model switching](https://code.claude.co
 For a failed final API call, the CLI can still return `subtype: success`.
 The adapter checks `is_error`, process exit and the structured HTTP status.
 It reports fixed categories for known rejections. Ambiguous API errors stay
-uncertain. Neither outcome triggers another submission.
+uncertain. After a confirmed exit with an ambiguous error, the adapter can
+check `auth status` once more without sending the prompt. An explicit
+`loggedIn: false` changes the diagnostic to `login_required` while the
+submission remains uncertain. Neither outcome triggers another submission.
 
 For [declined turns](https://code.claude.com/docs/en/agent-sdk/python#resultmessage),
 Claude Code may set `is_error` to true and `terminal_reason` to `api_error`

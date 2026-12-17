@@ -67,6 +67,21 @@ class ClientCompatibilityTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0], [self.cli, "--version"])
                 launch.assert_not_called()
 
+    def test_explicit_model_floor_blocks_older_client_before_auth_or_dispatch(self):
+        self.adapter.model = "claude-fable-5-2"
+        for version in ("2.1.287", "2.1.289"):
+            result, run, launch = self.run_job(response(version))
+            self.assertEqual(result, {"status": "failed", "error": "claude_version_too_old"})
+            self.assertEqual(run.call_count, 1)
+            launch.assert_not_called()
+        self.assertEqual(ca.minimum_version("CLAUDE-FABLE-5-2"), (2, 1, 290))
+        self.assertEqual(ca.minimum_version("other"), ca.MIN_CLAUDE_VERSION)
+        self.assertEqual(ca.minimum_version("claude-fable-5-20"), ca.MIN_CLAUDE_VERSION)
+        result, _, launch = self.run_job(response("2.1.290"), response(HELP),
+            response('{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"pro"}'))
+        self.assertEqual(result["status"], "succeeded")
+        launch.assert_called_once()
+
     def test_changed_or_ambiguous_help_stops_before_auth(self):
         for help_reply in (
             response(HELP.replace("Minimal mode", "On by default for -p")),

@@ -1,11 +1,11 @@
-# 本机 AI 协作（0.5.0 测试版）
+# 本机 AI 协作（0.5.1 测试版）
 
 首次使用或希望让新项目默认尝试协作，请先看 [Codex 首次配置指南](CODEX_SETUP.md)。
 其中包括官方登录、连接验证和经使用者选择后合并的[通用规则模板](CODEX_GLOBAL_RULES.md)。
 
 让主控 AI 先处理任务，再分别邀请使用者自己的 Claude 和 Grok 协作，并检查各自结果。每个人使用自己的官方客户端和账号；程序不要求使用者生成或向主控提供 API 密钥。
 
-**当前是 0.5.0 测试版。** [并行开发和完成通知](#并行开发和完成通知)支持两份独立文本文件、状态提醒和断线补查。独立后台与 Windows 桌面提醒分别选开。已用模拟客户端验证 Windows 任务交接，真实账号、桌面提示和跨平台限制见[验证记录](EVIDENCE.md)。
+**当前是 0.5.1 测试版。** Windows 已完成从隔离安装到双家真实派单、回答回收和内容验收的测试。[并行开发和完成通知](#并行开发和完成通知)支持两份独立文本文件、状态提醒和断线补查。独立后台与 Windows 桌面提醒分别选开。后台交接仍只用模拟客户端验证。详见[验证记录](EVIDENCE.md)。
 
 ## 使用方式
 
@@ -50,7 +50,7 @@ python /absolute/path/to/ai_team.py serve
 
 安装前请用官方客户端列出当前账号可用模型；新安装必须在 `install` 命令中通过 `--grok-model` 显式选择其中一个。已安装连接及其他命令的默认行为不变。[官方设置示例](https://docs.grok.com/build/settings)使用 `grok-build` 作为默认名称，但一次只读检查的模型列表没有列出这个名称；这不能证明它无效，也不能证明其他账号可用相同模型。模型出现在列表中不等于已通过真实任务测试。
 
-官方客户端的默认配置和本工具的专用配置可能不同；直接运行 `grok models` 可能使用其他配置，不能证明本工具使用的账号或模型可用；用 `python ai_team.py models grok` 则按本工具的专用配置和隔离环境查询（自定义过数据目录、profile 或客户端路径时带上相同参数）。配置引导中的[模型选择步骤](CODEX_SETUP.md#3-选择模型并接入-codex)说明如何避免混用；将下面的 `可用模型名` 替换为使用者选择的名称后安装：
+直接运行 `grok models` 可能使用另一份配置。请用 `python ai_team.py models grok`，并沿用登录时指定的数据目录、配置目录和客户端路径。成功时每行只显示一个识别出的模型 ID。发现已知的未登录提示、没有识别到模型或客户端报错时，查询失败，不显示原始诊断。详情见[选择模型](CODEX_SETUP.md#3-选择模型并接入-codex)。将下面的 `可用模型名` 替换为使用者选定的名称后安装。
 
 ```text
 python ai_team.py install --grok-model 可用模型名
@@ -62,13 +62,13 @@ python ai_team.py install --grok-model 可用模型名
 
 ### Claude 启动检查
 
-`python -B ai_team.py check-claude` 只在临时目录运行 `claude --version` 和 `claude --help`。指定路径时加 `--claude-cli "客户端完整路径"`。每次 Claude 新任务也会在提交正文前用选定的客户端和隔离环境重做检查，再执行 `auth status`。失败会释放本次本地占位，Grok 可继续。旧请求不会自动补发。
+`python -B ai_team.py check-claude` 只在临时目录检查版本和启动选项。指定路径时加 `--claude-cli "客户端完整路径"`。选好模型后加 `--claude-model <选定的模型名>`，否则只查通用要求。基础版本为 2.1.285。根据本次[实测](EVIDENCE.md)，指定 `claude-fable-5-2` 时要求至少 2.1.290，安装器也会在写入标记之前检查。此规则只匹配明确的型号，不推测别名或其他型号的要求。每次 Claude 新任务在发送正文前再次检查，再执行 `auth status`。检查失败会释放本次本地占位，Grok 可继续。旧请求不会自动补发。
 
 | `issue` 或任务错误码 | 如何处理 |
 | --- | --- |
 | `cli_not_found` | 检查安装和路径，必要时指定 `--claude-cli`。 |
 | `claude_version_unavailable` | 版本查询失败或输出不符合预期。只在本机核对 `claude --version`。 |
-| `claude_version_too_old` | 更新至 2.1.285 或更高，再重做兼容性检查。 |
+| `claude_version_too_old` | 使用满足 `minimum` 的官方客户端，再带上相同型号和路径重做检查。 |
 | `claude_print_mode_unverified` | 帮助读取失败、关键选项缺失或提示默认模式可能变化。核对 `--help` 和[官方说明](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode)，确认适配器兼容后再使用。 |
 | `subscription_login_unavailable` | 任务启动前未确认订阅登录，核对专用配置及[认证顺序](https://code.claude.com/docs/en/authentication#authentication-precedence)。 |
 
@@ -81,6 +81,8 @@ python ai_team.py install --grok-model 可用模型名
 Claude 的 [`success` 结果](https://code.claude.com/docs/en/agent-sdk/python#resultmessage)也可能带有 `is_error=true`。如果 `stop_reason=refusal`，即使 `terminal_reason=api_error`，工具也会在核对退出状态、会话及其他字段后报告 `refused`。只保留 `result` 中的拒答文字，标记为部分输出。若该字符串为空，工具不会另读会话补全正文。报文同时带有 API 错误标签或 HTTP 错误状态时，按冲突处理并隐藏正文。
 
 确认本机进程退出且 API 错误字段一致时，401 对应 `login_required`，403 对应 `provider_permission_error`，429 对应 `rate_limited`。400、402、404、413、422 统一为 `provider_reported_error`，不凭状态码猜测模型或余额。缺少可核对状态的 API 错误、408、5xx 和矛盾报文仍按提交不明处理。拒答、失败和提交不明均不自动重发。
+
+**登录预检通过后仍可能过期。** 从 0.5.1 起，如果 Claude 已退出，返回的错误或结果无法判定，适配器会在部分原本只显示 `invalid_provider_response` 的情形下复查一次 `auth status`。明确显示已退出登录时，结果为 `submission_uncertain`，错误提示改为 `login_required`。它只说明当前登录已失效，无法判断原任务是否执行。请保留原请求键，核对原任务。重新登录后也不要自动重发。
 
 ### Grok 模型和思考强度
 
@@ -349,7 +351,7 @@ Windows 使用者可明确选择 `--claude-session-evidence`，让新任务尝�
 
 ## 开发验证
 
-运行 `python run_offline_tests.py` 可执行当前本机模拟测试；该命令不会向供应商提交任务。公开发布前还需完成真实官方客户端连接、不同操作系统、任务中断恢复、隐私清理和供应商独立审查。客户端版本与可用订阅可能变化，请参照 [Claude Code](https://code.claude.com/docs/en/overview) 和 [Grok Build](https://docs.grok.com/build/overview) 官方说明。
+运行 `python run_offline_tests.py` 可执行本机模拟测试，不会向供应商提交任务。Windows 的一次真实双家测试不覆盖跨平台运行、任务中断恢复或全部隐私清理场景。客户端版本与可用订阅可能变化，请参照 [Claude Code](https://code.claude.com/docs/en/overview) 和 [Grok Build](https://docs.grok.com/build/overview) 官方说明。
 
 可在当前用户的 Windows 测试环境里单独验证调度权限。以下 PowerShell 命令只在本次启动的 Python 进程中开启一次性调度测试，会创建临时计划任务，使用临时目录和模拟客户端，不需要真实登录。
 
