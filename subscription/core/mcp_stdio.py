@@ -59,21 +59,43 @@ _REF = {"type": "string", "pattern": "^[0-9a-f]{32}$",
 
 _PATH = {"type": "string", "minLength": 1, "maxLength": 240,
          "description": "A distinct relative preview path. Use / between file names."}
+_EVIDENCE = {"type": "array", "maxItems": 3, "uniqueItems": True,
+             "items": {"type": "string", "minLength": 1, "maxLength": 1000}}
 _DISCUSS = {
     "stage": {"type": "string", "enum": ["open", "exchange"]},
     "request_key": _PAIR_KEY, "assignment": _ASSIGNMENT,
     "topic": {"type": "string", "minLength": 1, "maxLength": 4000},
     "approved": {"type": "boolean", "const": True},
     "claude_ref": _REF, "grok_ref": _REF,
+    "claude_evidence": _EVIDENCE, "grok_evidence": _EVIDENCE,
     **{key: {"type": "string", "minLength": 1, "maxLength": 1000}
        for key in ("claude_point", "grok_point", "codex_view")},
 }
 _DISCUSS_REQUIRED = ["request_key", "topic", "assignment", "stage"]
+_CHAIN = {
+    "stage": {"type": "string", "enum": ["open", "handoff"]},
+    "request_key": _KEY, "assignment": _ASSIGNMENT,
+    "first_provider": {"type": "string", "enum": ["claude", "grok"]},
+    "topic": _DISCUSS["topic"], "next_task": _DISCUSS["topic"],
+    "first_ref": _REF, "approved": _DISCUSS["approved"], "share_all": _DISCUSS["approved"],
+    "point": _DISCUSS["claude_point"], "evidence": _EVIDENCE,
+}
+_CHAIN_REQUIRED = ["stage", "request_key", "topic", "first_provider", "next_task"]
 TOOLS = [
+    {"name": "collab_chain",
+     "description": ("Two ordered jobs. Open once with a sanitized topic and next_task. Inspect collab_result "
+                     "and permission first. For handoff repeat the inputs, set approved=true and first_ref to "
+                     "the latest review_ref. Set share_all=true to transfer only the verified POINT and all "
+                     "EVIDENCE lines, or supply the exact point and optionally the full evidence array. "
+                     "Use the returned request_key. Never retry an uncertain request."),
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+     "inputSchema": {"type": "object", "properties": _CHAIN, "required": _CHAIN_REQUIRED,
+                     "additionalProperties": False}},
     {"name": "collab_discuss",
      "description": ("Tier 4. Open with a parallel team and a sanitized topic. Check both collab_result outputs "
                      "and sharing permissions. Exchange once with the same key, topic and assignment, approved=true, "
-                     "both latest refs, exact POINT values without prefix and codex_view. Each stage sends two tasks. "
+                     "both latest refs, exact POINT values without prefix and codex_view. Optionally include "
+                     "each approved author's full EVIDENCE list in original order. Each stage sends two tasks. "
                      "Read the returned key for that stage. Never repeat missing or uncertain jobs."),
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": _DISCUSS, "required": _DISCUSS_REQUIRED,
@@ -178,6 +200,13 @@ TOOLS = [
 # Identifiers, task text, review references and arbitrary exception messages
 # must never be included in a diagnostic. Unknown codes stay generic.
 _INPUT_MESSAGES = {
+    "invalid_chain": "Check chain stage, original scope, review and authorization. Do not resubmit.",
+    "sharing_restricted": "Sharing is restricted. Keep the material local.",
+    "provider_excluded": "The intended audience conflicts with a recipient restriction. Do not dispatch.",
+    "discussion_restricted": "Discussion or dispatch is restricted. Respect the original request.",
+    "ordered_work": "Follow the required order instead of opening a discussion.",
+    "writing": "Preserve the original writing and source-review workflow.",
+    "other": "This workflow is not eligible for automatic discussion.",
     "invalid_discussion": "Check the discussion stage, exact approved points, topic and references. Do not resubmit.",
     "invalid_paths": "Choose two distinct safe relative file paths using / separators.",
     "request_not_found": "No matching local request. Verify the original key. Do not submit again.",
@@ -205,6 +234,8 @@ def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=No
         return plan_work(**arguments)
     if (name == "collab_discuss" and set(_DISCUSS_REQUIRED) <= arguments.keys() <= _DISCUSS.keys()):
         return core.discuss(**arguments, slots=submit_slots)
+    if name == "collab_chain" and set(_CHAIN_REQUIRED) <= arguments.keys() <= _CHAIN.keys():
+        return core.chain(**arguments)
     if name == "collab_status" and arguments.keys() <= {"scope"}:
         return core.status(**arguments)
     if name in ("collab_submit", "collab_submit_pair", "collab_develop", "collab_discuss") and "assignment" in arguments:
@@ -281,7 +312,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}, "logging": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.6.0"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.7.0"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Use resource_plan in addition to roles. Consult only relevant local references "
@@ -297,7 +328,9 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "Send a separate task per recipient. Use collab_submit for single or ordered work. "
                           "For a tier 4 plan, use collab_discuss open instead of a regular pair. Independently "
                           "assess the question. Review both results and permissions before one exchange of the "
-                          "authorized POINT lines. Stop on gaps. Resolve differences and review the final pair. "
+                          "authorized POINT lines and optional EVIDENCE. Stop on gaps. Review the final pair. "
+                          "For a chain plan use collab_chain open, review the original result and permission, "
+                          "then handoff once. Keep writing, source-reading and custom dependencies separate. "
                           "For two independent files use collab_develop instead of another pair submission. "
                           "Keep the connection open until each execution mode is confirmed independent. "
                           "Use collab_wait on the original key, then collab_result per member "
@@ -384,7 +417,7 @@ class _Notices:
         if self.stop.is_set() or result.get("replayed") is not False:
             return
         params = request["params"]
-        if params.get("name") not in ("collab_submit", "collab_submit_pair", "collab_develop", "collab_discuss"):
+        if params.get("name") not in ("collab_submit", "collab_submit_pair", "collab_develop", "collab_discuss", "collab_chain"):
             return
         key = params["arguments"]["request_key"]
         members = result.get("members", {result.get("provider"): result})
@@ -492,6 +525,10 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
                         slots = preview_slots
                     elif tool_name in ("collab_submit_pair", "collab_develop", "collab_discuss"):
                         slots = pair_slots
+                    elif tool_name == "collab_chain" and isinstance(arguments, dict):
+                        first = arguments.get("first_provider")
+                        destination = ("claude" if first == "grok" else "grok") if arguments.get("stage") == "handoff" else first
+                        slots = submit_slots[destination] if destination in ("claude", "grok") else control_slots
                     elif isinstance(provider, str) and provider in submit_slots and tool_name == "collab_submit":
                         slots = submit_slots[provider]
                     elif isinstance(provider, str) and provider in result_slots and tool_name == "collab_result":

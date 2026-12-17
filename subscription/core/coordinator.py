@@ -154,12 +154,15 @@ def plan_work(objective: str, *, resources="auto", recent_posts=False, **options
                                and discussion_route.wants_discussion(objective))
         if request:
             route, pending, matched = preview_plan(objective, **{**options, "tier": "team"})
-            if not discussion_route.eligible(objective) or pending or route["sequence"] != "parallel":
+            reason = discussion_route.ineligible_reason(objective)
+            if reason or pending or route["sequence"] != "parallel":
                 if explicit:
-                    raise ValueError("discussion requires independent opening tasks")
+                    raise InputError("ineligible discussion", code=reason or "ordered_work")
                 request = False
         if not request:
             route, pending, matched = preview_plan(objective, **options)
+    except InputError:
+        raise
     except ValueError:
         raise InputError("invalid plan", code="invalid_assignment") from None
     roles = route.pop("roles")
@@ -186,6 +189,23 @@ def plan_work(objective: str, *, resources="auto", recent_posts=False, **options
         }
     if pending:
         plan["follow_up"] = pending
+    if not request:
+        recipients = route["providers"]
+        issue = discussion_route.preview_restriction(
+            objective, recipients[0] if len(recipients) == 1 else "pair")
+        if issue:
+            # An objective is not kept by the service. Never hand a conflicting
+            # assignment to the host, even when an explicit tier was requested.
+            if options.get("tier", "auto") != "auto" or options.get("specialist", "auto") != "auto":
+                raise InputError("restricted assignment", code=issue)
+            return {"assignment": {"tier": "direct", "lead": "codex", "providers": [], "sequence": "direct"},
+                    "roles": {"codex": "Restricted: resolve locally. Do not dispatch."},
+                    "scope": "none", "rule_matched": True, "restriction": issue, "dispatched": False}
+        if (not recent_posts and not pending and route["sequence"] in ("grok_first", "claude_first")
+                and not _protected_chain(objective)
+                and not discussion_route.restriction(objective, "chain")):
+            plan["chain"] = {"tool": "collab_chain", "first_provider": recipients[0],
+                             "requires_review": True, "max_provider_calls": 2}
     if resources == "auto":
         recommendation = resource_plan(objective, route["providers"], resource_inventory.inventory,
                                        resource_inventory.role_available)
@@ -234,6 +254,26 @@ def _routed_digest(digest, assignment, after_key=None, after_ref=None):
 def _point_digest(ticket, point):
     # A later poll replaces the ticket, even when the answer is unchanged.
     return hashlib.sha256(ticket.encode("ascii") + point.encode("utf-8")).hexdigest()
+
+
+def _fingerprint(data):
+    return hashlib.sha256(_canonical(data).encode("utf-8")).hexdigest()
+
+
+def _protected_chain(text):
+    text = discussion_route.detection_text(text)
+    return (discussion_route.writing_request(text)
+            or bool(re.search(r"原文阅读|阅读原文|先读后写|\boriginal_reading\b", text, re.I)))
+
+
+def _recipient(text, recipient):
+    issue = discussion_route.restriction(text, recipient)
+    if issue:
+        raise InputError("recipient restriction", code=issue)
+
+
+def _bundle(ticket, point, evidence):
+    return _fingerprint([ticket, point, evidence])
 
 
 def _opening_point(ticket, response):
@@ -471,6 +511,10 @@ class Coordinator:
             conn.execute("""CREATE TABLE IF NOT EXISTS discussion_points (
                 request_key TEXT PRIMARY KEY, topic_digest TEXT NOT NULL, point_digest TEXT
             )""")
+            # Only opaque digests. An old point-only ticket cannot approve evidence.
+            conn.execute("""CREATE TABLE IF NOT EXISTS relay_receipts (
+                request_key TEXT PRIMARY KEY, chain_plan TEXT, bundle TEXT, original TEXT
+            )""")
             # Multiple hosts may read one job concurrently. Keep only the most
             # recent poll in flight, never a lock across an adapter call.
             conn.execute("""CREATE TABLE IF NOT EXISTS result_reads (
@@ -599,6 +643,11 @@ class Coordinator:
 
     def submit(self, provider: str, task: str, request_key: str, *, assignment=None,
                after_key=None, after_ref=None) -> dict:
+        return self._submit(provider, task, request_key, assignment=assignment,
+                            after_key=after_key, after_ref=after_ref)
+
+    def _submit(self, provider, task, request_key, *, assignment, after_key=None,
+                after_ref=None, chain=None):
         size, digest = self._validate(provider, task, request_key, allow_historical=True)
         second = False
         if assignment is not None:
@@ -613,6 +662,8 @@ class Coordinator:
         elif after_key is not None or after_ref is not None:
             raise InputError("unexpected handoff", code="invalid_assignment")
         digest = _routed_digest(digest, assignment, after_key, after_ref)
+        if chain:
+            digest = chain["digest"]
         task_id = uuid.uuid4().hex
         with self._db() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -633,11 +684,23 @@ class Coordinator:
             # replay their original receipt without starting new work.
             if size > MAX_TASK_UTF8_BYTES:
                 raise InputError("task exceeds UTF-8 byte limit", code="input_too_large")
+            if not chain:
+                _recipient(task, provider)
+            elif not second:
+                conn.execute("INSERT INTO relay_receipts(request_key,chain_plan) VALUES (?,?)",
+                             (request_key, chain["plan"]))
             if assignment is not None:
                 task = _assigned_text(provider, roles[provider], task, assignment.get("profile"))
                 if second:
                     # Check and consume the reviewed first result in the same
-                    # transaction as the second reservation. No automatic forwarding.
+                    # transaction as the second reservation. A chain must not be
+                    # advanced through ordinary submit or while refreshing a result.
+                    row = conn.execute("SELECT chain_plan,original FROM relay_receipts WHERE request_key=?",
+                                       (after_key,)).fetchone()
+                    if (bool(row) != bool(chain)
+                            or (chain and tuple(row) != (chain["plan"], chain["original"]))
+                            or conn.execute("SELECT 1 FROM result_reads WHERE request_key=?", (after_key,)).fetchone()):
+                        raise InputError("review first stage", code="review_ref_stale")
                     consumed = conn.execute("""UPDATE work_assignments SET review_ref=NULL
                         WHERE request_key=? AND review_ref=? AND assignment=?
                         AND EXISTS (SELECT 1 FROM requests WHERE request_key=?
@@ -735,6 +798,90 @@ class Coordinator:
                     independent: bool, *, slots=None, assignment=None) -> dict:
         return self._pair(claude_task, grok_task, request_key, independent, slots, assignment)
 
+    def chain(self, *, request_key, topic, next_task, first_provider, stage, assignment=None, **extra):
+        """One ordered pair. The host checks the result before approving a bounded handoff."""
+        validate_request_key(request_key)
+        if not isinstance(first_provider, str) or first_provider not in PAIR_PROVIDERS or stage not in ("open", "handoff"):
+            raise InputError("invalid chain", code="invalid_chain")
+        other = "grok" if first_provider == "claude" else "claude"
+        if assignment is None:
+            assignment = plan_work("Work", tier="team", sequence=first_provider + "_first",
+                                   resources="off")["assignment"]
+        _roles(assignment)
+        if assignment["sequence"] != first_provider + "_first":
+            raise InputError("invalid order", code="invalid_assignment")
+        try:
+            first_task = discussion.chain_opening(topic)
+            discussion.validate_text(next_task, 4000)
+            for text in (topic, next_task):
+                _recipient(text, "chain")
+                if _protected_chain(text):
+                    raise InputError("protected workflow", code="writing")
+                if discussion_route.ordered_first(text) not in (None, first_provider):
+                    raise InputError("conflicting order", code="invalid_assignment")
+            plan = _fingerprint(["chain-v1", request_key, assignment, topic, next_task])
+            if stage == "open" and not extra:
+                receipt = self._submit(first_provider, first_task, request_key, assignment=assignment,
+                                       chain={"plan": plan, "digest": plan})
+                return {**receipt, "stage": stage, "request_key": request_key}
+            allowed = {"first_ref", "approved"}
+            automatic = extra.get("share_all") is True
+            allowed |= {"share_all"} if automatic else {"point"}
+            if not automatic and "evidence" in extra:
+                allowed.add("evidence")
+            if (stage != "handoff" or extra.keys() != allowed or extra.get("approved") is not True
+                    or not isinstance(extra["first_ref"], str)
+                    or not re.fullmatch("[0-9a-f]{32}", extra["first_ref"])):
+                raise InputError("invalid chain", code="invalid_chain")
+            ref = extra["first_ref"]
+            key = "handoff-" + hashlib.sha256(request_key.encode()).hexdigest()[:40]
+            if not automatic:
+                discussion.chain_task(next_task, extra["point"], extra.get("evidence"))
+            digest = _fingerprint(["handoff-v1", plan, extra])
+            with self._db() as conn:
+                old = conn.execute("SELECT digest FROM requests WHERE request_key=?", (key,)).fetchone()
+                if old:
+                    if old["digest"] != digest:
+                        raise InputError("different handoff", code="request_key_conflict")
+                    return {**self.get(key), "request_key": key, "stage": stage, "replayed": True}
+                row = conn.execute("""SELECT r.task_id,r.job_id,s.original FROM requests r
+                    JOIN relay_receipts s USING(request_key) JOIN work_assignments w USING(request_key)
+                    WHERE r.request_key=? AND r.provider=? AND r.status='succeeded'
+                    AND s.chain_plan=? AND s.original IS NOT NULL AND w.review_ref=?
+                    AND NOT EXISTS(SELECT 1 FROM result_reads WHERE request_key=?)""",
+                    (request_key, first_provider, plan, ref, request_key)).fetchone()
+                if not row or not _owns_job(conn, request_key, first_provider):
+                    raise InputError("missing review", code="review_ref_stale")
+            # Read the original job without refreshing the host's ticket. Never
+            # keep plaintext in this ledger or hold a lock across adapter I/O.
+            try:
+                result = self.adapters[first_provider].poll(row["job_id"])
+                valid = (isinstance(result, dict) and result.get("status") == "succeeded"
+                         and result.get("local_exit_confirmed") is True and not result.get("error")
+                         and result.get("truncated", False) is False
+                         and result.get("release_basis") != "operator_confirmed"
+                         and _matches_request(result, first_provider, row["task_id"], request_key)
+                         and result.get("job_id", row["job_id"]) == row["job_id"]
+                         and _opening_point(ref, result) is not None
+                         and row["original"] == _fingerprint([ref, result["output"]]))
+            except Exception:
+                valid = False
+            if not valid:
+                raise InputError("result not confirmed", code="review_ref_stale")
+            point = discussion.point(result["output"])
+            facts = discussion.evidence(result["output"])
+            if not automatic:
+                if extra["point"] != point or ("evidence" in extra and extra["evidence"] != facts):
+                    raise InputError("unapproved excerpt", code="review_ref_stale")
+                if "evidence" not in extra:
+                    facts = []
+            task = discussion.chain_task(next_task, point, facts)
+            receipt = self._submit(other, task, key, assignment=assignment, after_key=request_key,
+                                   after_ref=ref, chain=dict(plan=plan, digest=digest, original=row["original"]))
+            return {**receipt, "stage": stage, "request_key": key}
+        except discussion.Invalid as exc:
+            raise InputError("invalid chain", code=exc.code) from None
+
     def discuss(self, *, request_key, topic, assignment, stage, slots=None, **extra) -> dict:
         """Reserve an independent opening or its one approved cross-review."""
         validate_request_key(request_key)
@@ -742,24 +889,34 @@ class Coordinator:
             raise InputError("parallel team required", code="invalid_assignment")
         task_size(topic)
         key = request_key
+        legacy = None
         try:
             if stage == "open" and not extra:
                 left = right = discussion.opening(topic)
-            elif (stage == "exchange" and set(extra) == {"approved", "codex_view", "claude_point", "grok_point",
+                legacy = dict.fromkeys(PAIR_PROVIDERS, discussion.legacy_opening(topic))
+            elif (stage == "exchange" and set(extra) - {"claude_evidence", "grok_evidence"} == {"approved", "codex_view", "claude_point", "grok_point",
                                                          "claude_ref", "grok_ref"} and extra["approved"] is True):
                 for p in PAIR_PROVIDERS:
                     ref = extra[p + "_ref"]
                     if not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{32}", ref):
                         raise InputError("invalid review reference", code="review_ref_invalid")
-                prompts = discussion.exchange(topic, extra["codex_view"], extra["claude_point"], extra["grok_point"])
+                excerpts = {k: v for k, v in extra.items() if k.endswith("_evidence")}
+                if any(not isinstance(value, list) for value in excerpts.values()):
+                    raise InputError("invalid evidence", code="invalid_discussion")
+                args = (topic, extra["codex_view"], extra["claude_point"], extra["grok_point"])
+                prompts = discussion.exchange(*args, **excerpts)
+                if not excerpts:
+                    legacy = discussion.legacy_exchange(*args)
                 left, right = prompts["claude"], prompts["grok"]
                 key = discussion.exchange_key(request_key)
             else:
                 raise InputError("invalid discussion", code="invalid_discussion")
-        except (discussion.Invalid, UnicodeError):
+        except discussion.Invalid as exc:
+            raise InputError("invalid discussion", code=exc.code) from None
+        except UnicodeError:
             raise InputError("invalid discussion", code="invalid_discussion") from None
         step = (request_key, hashlib.sha256(topic.encode()).hexdigest(), extra)
-        result = self._pair(left, right, key, True, slots, assignment, discussion_step=step)
+        result = self._pair(left, right, key, True, slots, assignment, discussion_step=step, legacy=legacy)
         return {**result, "request_key": key, "stage": stage, "tier": 4}
 
     def _accept_opening(self, conn, assignment, opening_key, topic_digest, approval):
@@ -773,6 +930,11 @@ class Coordinator:
         for provider, item in members.items():
             key = item["request_key"]
             ticket = approval[provider + "_ref"]
+            if provider + "_evidence" in approval:
+                bundle = _bundle(ticket, approval[provider + "_point"], approval[provider + "_evidence"])
+                if not conn.execute("SELECT 1 FROM relay_receipts WHERE request_key=? AND bundle=?",
+                                    (key, bundle)).fetchone():
+                    raise InputError("unapproved evidence", code="review_ref_stale")
             if (item["status"] != "succeeded" or item["decision"] is not None or ticket != item["review_ref"]
                     or not _owns_job(conn, key, provider)
                     or not conn.execute("""SELECT 1 FROM discussion_points
@@ -797,7 +959,7 @@ class Coordinator:
                           {"claude": claude_path, "grok": grok_path})
 
     def _pair(self, claude_task, grok_task, request_key, independent, slots, assignment, paths=None, *,
-              discussion_step=None):
+              discussion_step=None, legacy=None):
         """Commit both reservations together. Only the creator may start either leg."""
         if independent is not True:
             raise InputError("independent tasks required")
@@ -825,9 +987,19 @@ class Coordinator:
             conn.execute("BEGIN IMMEDIATE")
             old = conn.execute("SELECT digest,provider FROM requests WHERE request_key=?", (request_key,)).fetchone()
             if old:
-                if old["provider"] != "pair" or old["digest"] != digest:
+                if old["provider"] != "pair":
                     raise InputError("request_key conflict", code="request_key_conflict")
+                if old["digest"] != digest:
+                    if not legacy:
+                        raise InputError("request_key conflict", code="request_key_conflict")
+                    prior = _fingerprint({p: self._validate(p, legacy[p], request_key)[1] for p in PAIR_PROVIDERS})
+                    prior = _fingerprint({"discussion": discussion_step, "pair": _routed_digest(prior, assignment)})
+                    if old["digest"] != prior:
+                        raise InputError("request_key conflict", code="request_key_conflict")
             else:
+                if discussion_step is None:
+                    for text in tasks.values():
+                        _recipient(text, "pair")
                 # The parent occupies the ordinary request namespace too. A
                 # previous single-submit client cannot spend the same key again.
                 if after_key is not None:
@@ -1137,12 +1309,22 @@ class Coordinator:
                         point_available = point is not None
                         conn.execute("UPDATE discussion_points SET point_digest=? WHERE request_key=?",
                                      (point, request_key))
+                        if point_available:
+                            bundle = _bundle(ticket, discussion.point(response["output"]),
+                                             discussion.evidence(response["output"]))
+                            conn.execute("INSERT OR REPLACE INTO relay_receipts(request_key,bundle) VALUES (?,?)",
+                                         (request_key, bundle))
                 route = current.get("assignment", {})
                 if (route.get("sequence") == provider + "_first" and
                         conn.execute("""UPDATE work_assignments SET review_ref=? WHERE request_key=?
                             AND NOT EXISTS (SELECT 1 FROM work_assignments WHERE after_key=?)""",
                                      (ticket, request_key, request_key)).rowcount):
                     review_ref = ticket
+                    if conn.execute("SELECT 1 FROM relay_receipts WHERE request_key=? AND chain_plan IS NOT NULL",
+                                    (request_key,)).fetchone():
+                        point_available = _opening_point(ticket, response) is not None
+                        original = _fingerprint([ticket, response["output"]]) if point_available else None
+                        conn.execute("UPDATE relay_receipts SET original=? WHERE request_key=?", (original, request_key))
             elif actual == "succeeded":
                 _revoke_review(conn, request_key)
         if actual != observed and actual in terminals:
@@ -1156,6 +1338,8 @@ class Coordinator:
             result["review_ref"] = review_ref
         if point_available is not None:
             result["point_available"] = point_available
+            if point_available:
+                result["evidence_count"] = len(discussion.evidence(response["output"]))
         if was_truncated:
             result.update(reason="truncated_output", execution_status="succeeded", truncated=True)
         elif response.get("truncated") is True:

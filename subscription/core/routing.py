@@ -3,8 +3,9 @@
 import re
 
 if __package__:
-    from . import resource_roles
+    from . import discussion_route, resource_roles
 else:
+    import discussion_route
     import resource_roles
 
 
@@ -221,7 +222,11 @@ def _suggest(text):
     lead = ("claude" if last in ("writing", "text") else
             "grok" if last in ("lookup", "research") else "codex")
     sequence = "parallel"
-    if not parallel_required and _handoff(work):
+    first = discussion_route.ordered_first(text, work) if not parallel_required and "code" not in work else None
+    if first:
+        sequence = first + "_first"
+        lead = "claude" if first == "grok" else "grok"
+    elif not parallel_required and _handoff(work):
         sequence = "grok_first" if lead == "claude" else "claude_first"
     direct_only = bool(actions) and not work
     if (parallel_required or pending or _TEAM.search(objective)

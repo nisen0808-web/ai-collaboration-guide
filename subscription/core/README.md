@@ -55,7 +55,7 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.6.0
+## Tool behavior in MCP 0.7.0
 
 For [tier-four discussions](../DISCUSSION.md), `collab_plan` returns a
 top-level `tier: 4` and `discussion`. Preserve the parallel team assignment.
@@ -65,7 +65,9 @@ permissions before passing their exact `POINT:` excerpts and current references
 to `exchange`. The ledger checks both excerpts against their stored digests
 and consumes both references when reserving the second pair. Use the returned
 second key for polling and final pair review. There is no third stage.
-Ordinary pairs and ordered handoffs keep their original behavior.
+For supporting evidence, supply each approved author's exact ordered list of up to three EVIDENCE lines. Omit the list to share only the argument. Ordinary pairs and manual ordered handoffs keep their original behavior.
+
+For a suggested chain use `collab_chain` with `open` and one reviewed `handoff`. The root binds the order, original instruction, next task and assignment. Only a fresh receipt for the same complete result can authorize transmission. The service reads the provider's existing result, checks its digest, consumes the reference and reserves a single successor under the ledger lock. A fresh result read invalidates the previous review reference. The coordinator stores hashes, not the excerpt text. Use the returned second request key to retrieve the outcome.
 
 An optional `recent_posts=true` on `collab_plan` selects Grok first and reports a 30-post target with a 10-post page limit. [Validate local pages](../RECENT_POSTS.md) from an authorized source. This does not grant X access or establish completeness, reading or approval.
 
