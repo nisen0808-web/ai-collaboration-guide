@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import discussion
+from pair_test_support import queued_pair
 from coordinator import Coordinator, InputError
 from mcp_stdio import handle, TOOLS
 
@@ -45,6 +46,7 @@ class RelayTests(unittest.TestCase):
                     assignment=self.call("plan", objective=question)["assignment"])
         start = self.call("discuss", stage="open", **args)
         approval = {}
+        queued_pair(self.core, start["request_key"])
         for p, item in start["members"].items():
             result = self.call("result", request_key=item["request_key"], provider=p)
             approval[p+"_ref"] = result["review_ref"]

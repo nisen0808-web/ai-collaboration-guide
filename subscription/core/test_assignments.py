@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from pair_test_support import queued_pair
 from coordinator import Coordinator, InputError, resource_roles
 from mcp_stdio import handle
 
@@ -713,6 +714,7 @@ class AssignmentTests(unittest.TestCase):
 
     def test_late_success_does_not_resurrect_a_revoked_pair_reference(self):
         receipt = self.invoke("submit_pair", **PAIR)
+        queued_pair(self.core, "pair")
         key = receipt["members"]["grok"]["request_key"]
         other = receipt["members"]["claude"]["request_key"]
         self.core.result("claude", other)

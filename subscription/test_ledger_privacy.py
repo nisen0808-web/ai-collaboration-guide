@@ -20,6 +20,36 @@ class LedgerPrivacy(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.db = self.root / "requests.sqlite3"
 
+    def test_temporary_zero_link_sidecar_only(self):
+        import os
+        if os.name != "nt":
+            self.skipTest("Windows pending delete only")
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from ledger_privacy import _sidecar_stat as check
+        zero = SimpleNamespace(st_mode=stat.S_IFREG, st_nlink=0)
+        good = SimpleNamespace(st_mode=stat.S_IFREG, st_nlink=1)
+        for event in (good, FileNotFoundError()):
+            p = Mock()
+            p.lstat.side_effect = [zero, event]
+            if event is good:
+                self.assertIs(check(p), good)
+            else:
+                with self.assertRaises(FileNotFoundError):
+                    check(p)
+            self.assertEqual(p.lstat.call_count, 2)
+        for bad in (SimpleNamespace(st_mode=stat.S_IFREG, st_nlink=2),
+                    SimpleNamespace(st_mode=stat.S_IFREG, st_nlink=0, st_file_attributes=0x400),
+                    SimpleNamespace(st_mode=stat.S_IFDIR, st_nlink=0)):
+            p = Mock()
+            p.lstat.return_value = bad
+            self.assertIs(check(p), bad)
+            p.lstat.assert_called_once()
+        p = Mock()
+        p.lstat.return_value = zero
+        self.assertIs(check(p), zero)
+        self.assertEqual(p.lstat.call_count, 4)
+
     def failed_start(self):
         out, err = io.StringIO(), io.StringIO()
         with patch.object(ai_team, "build_adapters", return_value={}), \

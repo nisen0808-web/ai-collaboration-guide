@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import discussion
+from pair_test_support import queued_pair
 from coordinator import Coordinator
 from mcp_stdio import handle, TOOLS
 
@@ -62,6 +63,7 @@ class DiscussionTransport(unittest.TestCase):
         self.assertIn("error", self.call("discuss", stage="open", slots={}, **args))
         self.assertTrue(self.call("discuss", stage="open", **args)["members"])
         def reviewed(key):
+            queued_pair(self.core, key)
             members = self.call("snapshot", request_key=key)["members"]
             return {p + "_ref": self.call("result", provider=p, request_key=m["request_key"])["review_ref"]
                     for p, m in members.items()}

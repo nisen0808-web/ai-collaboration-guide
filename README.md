@@ -1,11 +1,11 @@
-# Codex + Claude + Grok 本机协作 · 0.7.0 测试版
+# Codex + Claude + Grok 本机协作 · 0.7.1 测试版
 
 [![客户端离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml)
 [![API 示例离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml)
 
-**[下载 0.7.0 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.7.0.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.7.0/subscription/CODEX_SETUP.md) · [版本源码](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.7.0) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.7.0/subscription/EVIDENCE.md)
+**[下载 0.7.1 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.7.1.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.7.1/subscription/CODEX_SETUP.md) · [版本源码](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.7.1) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.7.1/subscription/EVIDENCE.md)
 
-**0.7.0 新增[自动接力和论据交换](subscription/DISCUSSION.md)。** 说“先核对这些数字，再让另一家检查结论”，Codex 可以把已核实的观点和最多三条获准的依据交给下一家，不用你复制回答。说“重大决策，要不要迁到云上，权衡利弊”，会建议第四级讨论，两家先独立判断，必要时再互相质疑一次。
+**0.7.1 改进了 Windows 并发稳定性，支持[自动接力和论据交换](subscription/DISCUSSION.md)。** 说“先核对这些数字，再让另一家检查结论”，Codex 可以把已核实的观点和最多三条获准的依据交给下一家，不用你复制回答。说“重大决策，要不要迁到云上，权衡利弊”，会建议第四级讨论，两家先独立判断，必要时再互相质疑一次。
 
 **接收范围优先。** “只用公开数据”限制资料来源。“只交给 Claude”限制接收人。明确禁止外发时请保留原指令并在本机处理。工具会在派单前再检查实际文字，无法理解所有自然语言，Codex 仍须核对权限。客户端可能要求批准。
 
@@ -17,9 +17,9 @@
 
 [三套可选资源的安装与实测](subscription/RESOURCES.md) · [5 秒动画示例](examples/media-demo/) · [并行开发、独立后台与通知](subscription/README.md#并行开发和完成通知)
 
-**验证范围**。Windows 离线测试 805 项，779 项通过，26 项跳过。已通过原有连接实测两步接力，双向论据交换用模拟客户端验证。详见[本版记录](subscription/EVIDENCE.md)。自动分工预览不派单。真实接力会使用两个账号的额度，两步接力最多两笔，完整两轮讨论最多四笔。
+**验证范围**。Windows 离线测试 806 项，780 项通过，26 项跳过。已通过原有连接实测两步接力，双向论据交换用模拟客户端验证。详见[本版记录](subscription/EVIDENCE.md)。自动分工预览不派单。真实接力会使用两个账号的额度，两步接力最多两笔，完整两轮讨论最多四笔。
 
-复现本版请使用上面的 ZIP 或检出 `v0.7.0`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
+复现本版请使用上面的 ZIP 或检出 `v0.7.1`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
 
 把仓库链接和下面的[配置说明](#直接交给你的-codex)发给你电脑上的 Codex。配置完成后，你只需说明想拿到什么结果。**按任务选组长、自动分工。** 小事直接答，需要一项专长就找一家，复杂项目再让三家配合。
 
@@ -37,7 +37,7 @@
 请在这台电脑上帮我配置 Codex、Claude 和 Grok 协作。
 仓库 https://github.com/nisen0808-web/ai-collaboration-guide
 
-请使用固定标签 v0.7.0 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
+请使用固定标签 v0.7.1 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
 先检查已有协作服务、在途任务和规则。如已有服务，先核对版本，不要重复注册。
 将完整源码放在我同意长期保留的目录，不要覆盖正在使用的版本。
 缺少软件时，请从官方渠道指导我安装。
@@ -262,7 +262,7 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 
 - **从 0.4.x 或 0.5.x 升级**。等任务结束，保留原服务名和数据目录，把原启动命令指向新版 `subscription/ai_team.py`。如需新增资源，在原 `serve` 参数中增加 `--resources-dir` 和目录绝对路径，合并[通用规则](subscription/CODEX_GLOBAL_RULES.md)并重新加载。用 `collab_plan` 查看 `resource_plan`。不要重新派发旧任务，也不要为此再注册一套服务。
 
-- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.7.0`，工具列表应包含 `collab_chain`、`collab_discuss`、`collab_develop`、`collab_workspace` 和 `collab_wait`。在原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，保留自己的设置。旧请求继续按原标识查询，不必重新注册或重发。
+- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.7.1`，工具列表应包含 `collab_chain`、`collab_discuss`、`collab_develop`、`collab_workspace` 和 `collab_wait`。在原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，保留自己的设置。旧请求继续按原标识查询，不必重新注册或重发。
 - **升级前**，先在独立目录检查新版。等在途任务安全结束，备份现有配置，核对服务指向的代码、模型参数、数据目录与规则，再更新原连接并重载。保留原账本，避免两套服务同时派单。
 - **停用前**，等在途任务结束。只移除自己选择添加的协作规则，再在 Codex 中停用对应的 MCP 连接。保留其他服务和指令。注册仍指向源码目录时不要直接删除目录。[Codex MCP 管理](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 

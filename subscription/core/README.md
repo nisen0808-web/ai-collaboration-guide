@@ -55,7 +55,7 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.7.0
+## Tool behavior in MCP 0.7.1
 
 For [tier-four discussions](../DISCUSSION.md), `collab_plan` returns a
 top-level `tier: 4` and `discussion`. Preserve the parallel team assignment.

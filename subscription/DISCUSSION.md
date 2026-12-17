@@ -1,6 +1,6 @@
 # 第四级多轮讨论
 
-[安装和升级](CODEX_SETUP.md)后，确认原连接是 `0.7.0`，工具里有 `collab_discuss`，并在选定范围内合并了[协作规则](CODEX_GLOBAL_RULES.md)。沿用原来的账号、模型和思考强度，无需额外服务。
+[安装和升级](CODEX_SETUP.md)后，确认原连接是 `0.7.1`，工具里有 `collab_discuss`，并在选定范围内合并了[协作规则](CODEX_GLOBAL_RULES.md)。沿用原来的账号、模型和思考强度，无需额外服务。
 
 ## 怎么用
 

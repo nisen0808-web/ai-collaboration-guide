@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import time
 
 
 class LedgerPermissionError(sqlite3.OperationalError):
@@ -21,6 +22,18 @@ def ledger_permission_issue(error: Exception) -> bool:
         isinstance(error, sqlite3.Error) and getattr(error, "sqlite_errorcode", None)
         in (sqlite3.SQLITE_PERM, sqlite3.SQLITE_READONLY_DIRECTORY)
     )
+
+
+def _sidecar_stat(path):
+    """Windows may briefly report zero links as SQLite deletes a WAL or SHM file."""
+    info = path.lstat()
+    for delay in (0.002, 0.004, 0.008):
+        if (os.name != "nt" or info.st_nlink != 0 or not stat.S_ISREG(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & 0x400):
+            break
+        time.sleep(delay)
+        info = path.lstat()
+    return info
 
 
 def checked_database(db: Path, *, create: bool = False) -> Path:
@@ -45,7 +58,7 @@ def checked_database(db: Path, *, create: bool = False) -> Path:
 
         for suffix in ("-journal", "-wal", "-shm"):
             try:
-                validate(db.with_name(db.name + suffix).lstat())
+                validate(_sidecar_stat(db.with_name(db.name + suffix)))
             except FileNotFoundError:
                 pass
         if create:
