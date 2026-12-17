@@ -1,0 +1,12 @@
+{
+  "participants": [
+    {"name": "grok", "backend": "xai", "model": "grok-4.7", "max_tokens": 2048,
+     "role": "先查证事实和反例，列出你不确定的地方。"},
+    {"name": "chatgpt", "backend": "openai", "model": "gpt-6.3-astra", "max_tokens": 2048,
+     "role": "根据上一位的查证整理思路，给出结构化的方案。"},
+    {"name": "claude", "backend": "anthropic", "model": "claude-opus-5-5", "max_tokens": 4096,
+     "effort": "medium", "role": "审稿：挑出前两位的错误和遗漏，改成可以直接用的成稿。"}
+  ],
+  "rounds": 1,
+  "timeout": 300
+}

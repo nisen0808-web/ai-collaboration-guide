@@ -1,0 +1,8 @@
+{
+  "participants": [
+    {"name": "grok", "backend": "mock", "mock_replies": ["排序后是 5、8、13、21。", "确认无误。"]},
+    {"name": "chatgpt", "backend": "mock", "mock_replies": ["中间两个数是 8 和 13，平均 10.5。"]},
+    {"name": "claude", "backend": "mock", "mock_replies": ["复核：中位数为 10.5。\n[[DONE]]"]}
+  ],
+  "rounds": 2
+}

@@ -1,0 +1,16 @@
+{
+  "participants": [
+    {"name": "grok", "backend": "grok-cli", "model": "grok-4.7",
+     "role": "先查证事实和反例，列出你不确定的地方。"},
+    {"name": "chatgpt", "backend": "codex-cli",
+     "role": "根据上一位的查证整理思路，给出结构化的方案。"},
+    {"name": "claude", "backend": "claude-cli", "model": "sonnet",
+     "role": "审稿：挑出前两位的错误和遗漏，改成可以直接用的成稿。"}
+  ],
+  "order": ["grok", "chatgpt", "claude"],
+  "rounds": 2,
+  "context": "full",
+  "max_context_chars": 60000,
+  "timeout": 600,
+  "language": "zh"
+}
