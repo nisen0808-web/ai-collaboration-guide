@@ -1,11 +1,13 @@
-# 本机 AI 协作（0.5.2 测试版）
+# 本机 AI 协作（0.6.0 测试版）
 
 首次使用或希望让新项目默认尝试协作，请先看 [Codex 首次配置指南](CODEX_SETUP.md)。
 其中包括官方登录、连接验证和经使用者选择后合并的[通用规则模板](CODEX_GLOBAL_RULES.md)。
 
 让主控 AI 先处理任务，再分别邀请使用者自己的 Claude 和 Grok 协作，并检查各自结果。每个人使用自己的官方客户端和账号；程序不要求使用者生成或向主控提供 API 密钥。
 
-**当前是 0.5.2 测试版。** 使用者可以启用[最近 30 条公开帖的分页核对](RECENT_POSTS.md)，每页最多 10 条。数据来自使用者授权的来源，工具本身不联网。
+**0.6.0 新增[第四级多轮讨论](DISCUSSION.md)。** 在已获授权的范围内，Codex 可以组织首轮独立分析和第二轮交叉质疑，每家最多接两次任务。
+
+使用者可以启用[最近 30 条公开帖的分页核对](RECENT_POSTS.md)，每页最多 10 条。数据来自使用者授权的来源，工具本身不联网。
 
 0.5.1 在 Windows 已完成从隔离安装到双家真实派单、回答回收和内容验收的测试。[并行开发和完成通知](#并行开发和完成通知)支持两份独立文本文件、状态提醒和断线补查。独立后台与 Windows 桌面提醒分别选开。后台交接仍只用模拟客户端验证。详见[验证记录](EVIDENCE.md)。
 
@@ -159,6 +161,12 @@ python legacy_reconcile.py release <账本路径> <私有对账单路径> --atte
 
 ## 自动分工
 
+### 第四级多轮讨论
+
+例如“评估大型项目架构方案的取舍”。若 `collab_plan` 返回顶层 `tier: 4` 和 `discussion`，Codex 先核对使用者意图及可分享的内容，再用 `collab_discuss` 组织讨论。此时 `assignment` 仍为 `team` 和 `parallel`，不要按它另派普通双家任务。明确指定 `tier="team"` 可保留普通三家分工。
+
+Codex 先形成自己的判断，取回两家独立回答。确需交叉质疑且两份回答符合条件时，只转发可分享的观点。遇到缺口可在第一轮停下。使用者无需自己搬运回答。参见[操作示例、回执与停止条件](DISCUSSION.md)。
+
 ### 专业角色与本机工具
 
 按[可选资源指南](RESOURCES.md)把 Agency Agents、HyperFrames 和 GSAP 装到受信任的独立目录。注册时传 `--resources-dir`，现有连接只更新原参数。使用者直接说明交付物即可。先在 `subscription` 目录执行以下命令检查样例，不必登录。
@@ -190,10 +198,10 @@ python -B ai_team.py plan "制作带中文字幕的动画视频" --resources-dir
 | 规划参数 | 用法 |
 | --- | --- |
 | `objective` | 必填。用不超过 2,000 个字符说明想得到的成果，别粘贴原始材料、账号或私人信息。 |
-| `tier` | `direct` 直接答、`specialist` 只找一家、`team` 三家分工。 |
+| `tier` | `direct` 直接答、`specialist` 只找一家、`team` 普通三家分工、`discussion` 第四级讨论。 |
 | `lead` | `codex`、`claude` 或 `grok`。组长必须参与任务。 |
 | `specialist` | 二级指定 `claude` 或 `grok`。例如由 Codex 领队，只让 Claude 校对。 |
-| `sequence` | 三级可选 `parallel`、`grok_first`、`claude_first`。前一步的结果会影响后一步时按顺序执行。 |
+| `sequence` | 三级可选 `parallel`、`grok_first`、`claude_first`。第四级要求 `parallel`。前一步的结果会影响后一步时按顺序执行。 |
 
 可选项默认 `auto`。建议基于中英文任务描述，可能误判。Codex 根据用户指示、授权范围、实际风险和依赖核对建议，必要时在提交前调整参数。规划不会授予联网、文件访问或额外付费权限。普通文字客户端无法获取原始来源时，应由主控提供获准分享的资料或说明证据不足。
 
@@ -201,7 +209,7 @@ python -B ai_team.py plan "制作带中文字幕的动画视频" --resources-dir
 
 - **先看规则是否命中**。顶层 `rule_matched` 只反映原始文字。比如“算一下 12 × 8”命中直接回答规则，而“未说明”返回 `false`。未命中且没有指定分工时，`direct` 和 `scope=none` 仅用于防止误派。Codex 要重新判断，必要时用明确的参数重新预览。即使原文未命中，显式选择仍然有效。不要把这个标记放进 `assignment`。
 - **直接答**。确认适合直接回答后，不再查状态或派单。
-- **单家或并行**。把其余范围传给 `collab_status` 的 `scope`，可选 `claude`、`grok` 或 `team`。省略时仍检查两家。按 `roles` 分别编写任务，只将 `assignment` 对象原样随 `collab_submit` 、`collab_submit_pair` 或文件任务的 `collab_develop` 传入。服务给每个成员加上自己的职责说明，不转发规划目标和另一份任务。
+- **单家或普通并行**。把其余范围传给 `collab_status` 的 `scope`，可选 `claude`、`grok` 或 `team`。省略时仍检查两家。按 `roles` 分别编写任务，只将 `assignment` 对象原样随 `collab_submit` 、`collab_submit_pair` 或文件任务的 `collab_develop` 传入。服务给每个成员加上自己的职责说明，不转发规划目标和另一份任务。
 - **按顺序**。上例先用 `collab_submit` 提交给 Grok。用 `collab_result` 取回第一步，核对内容、证据和本机退出状态。确认采纳后，第二次 `collab_submit` 给 Claude，使用新的请求键和相同的 `assignment`，并传入 `after_key`（第一步请求键）和 `after_ref`（第一步最新的 `review_ref`）。自行选择已获准分享的内容写入第二份任务。系统不会把上一份回答自动转给下一家。
 
 第一步未完成、拒答、截断或未确认退出时，不能推进第二步。重复读取可能换发或撤销旧回执。第二步一经登记即消耗回执，即使客户端没有成功启动也不自动重发。需要在成稿后独立复核的，等成稿完成后再规划该阶段。回执只能核对交接条件，判断内容是否正确仍由 Codex 负责。
@@ -297,6 +305,7 @@ Grok 新任务在启动前核对原任务内容、作业编号、客户端路径
 | `request_key_conflict` / `provider_mismatch` | 核对原请求内容及供应商，保留原记录。 |
 | `pair_not_found` / `pair_unsettled` | 检查原账本和批次，等两家状态明确，不补发。 |
 | `invalid_assignment` | 检查分工、参与者与顺序是否匹配。不能对直接答复派单。 |
+| `invalid_discussion` | 核对讨论阶段、主题、单行观点和许可。不得通过删掉回执或换键继续。 |
 | `review_ref_invalid` / `review_ref_stale` | 核对采纳或交接所用的最新回执。若已消耗，只查原任务，不另发新单。 |
 | `review_ineligible` / `review_conflict` | 检查成员是否成功、是否已经结项，不覆盖既有决定。 |
 | `no_accepted_content` | 两份都不采纳时不能结项，不为结项勉强采纳。 |

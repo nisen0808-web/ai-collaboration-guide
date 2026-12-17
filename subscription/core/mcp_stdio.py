@@ -34,7 +34,7 @@ _PLAN = {
                   "description": "Use off to skip specialist perspectives and local media suggestions."},
     "objective": {"type": "string", "minLength": 1, "maxLength": 2000,
                   "description": "Short, sanitized final deliverable. Never include secrets or raw source material."},
-    "tier": {"type": "string", "enum": ["auto", "direct", "specialist", "team"]},
+    "tier": {"type": "string", "enum": ["auto", "direct", "specialist", "team", "discussion"]},
     "lead": {"type": "string", "enum": ["auto", "codex", "claude", "grok"]},
     "specialist": {"type": "string", "enum": ["auto", "claude", "grok"]},
     "sequence": {"type": "string", "enum": ["auto", "parallel", "claude_first", "grok_first"]},
@@ -59,7 +59,25 @@ _REF = {"type": "string", "pattern": "^[0-9a-f]{32}$",
 
 _PATH = {"type": "string", "minLength": 1, "maxLength": 240,
          "description": "A distinct relative preview path. Use / between file names."}
+_DISCUSS = {
+    "stage": {"type": "string", "enum": ["open", "exchange"]},
+    "request_key": _PAIR_KEY, "assignment": _ASSIGNMENT,
+    "topic": {"type": "string", "minLength": 1, "maxLength": 4000},
+    "approved": {"type": "boolean", "const": True},
+    "claude_ref": _REF, "grok_ref": _REF,
+    **{key: {"type": "string", "minLength": 1, "maxLength": 1000}
+       for key in ("claude_point", "grok_point", "codex_view")},
+}
+_DISCUSS_REQUIRED = ["request_key", "topic", "assignment", "stage"]
 TOOLS = [
+    {"name": "collab_discuss",
+     "description": ("Tier 4. Open with a parallel team and a sanitized topic. Check both collab_result outputs "
+                     "and sharing permissions. Exchange once with the same key, topic and assignment, approved=true, "
+                     "both latest refs, exact POINT values without prefix and codex_view. Each stage sends two tasks. "
+                     "Read the returned key for that stage. Never repeat missing or uncertain jobs."),
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+     "inputSchema": {"type": "object", "properties": _DISCUSS, "required": _DISCUSS_REQUIRED,
+                     "additionalProperties": False}},
     {"name": "collab_develop",
      "description": ("Send two independent file tasks once. Both use provider accounts. Retrieve each "
                      "collab_result to stage its file. Use collab_workspace to combine the preview. "
@@ -160,6 +178,7 @@ TOOLS = [
 # Identifiers, task text, review references and arbitrary exception messages
 # must never be included in a diagnostic. Unknown codes stay generic.
 _INPUT_MESSAGES = {
+    "invalid_discussion": "Check the discussion stage, exact approved points, topic and references. Do not resubmit.",
     "invalid_paths": "Choose two distinct safe relative file paths using / separators.",
     "request_not_found": "No matching local request. Verify the original key. Do not submit again.",
     "not_development": "A file preview requires a collab_develop key.",
@@ -184,9 +203,11 @@ def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=No
         raise InputError("arguments must be an object")
     if name == "collab_plan" and "objective" in arguments and arguments.keys() <= _PLAN.keys():
         return plan_work(**arguments)
+    if (name == "collab_discuss" and set(_DISCUSS_REQUIRED) <= arguments.keys() <= _DISCUSS.keys()):
+        return core.discuss(**arguments, slots=submit_slots)
     if name == "collab_status" and arguments.keys() <= {"scope"}:
         return core.status(**arguments)
-    if name in ("collab_submit", "collab_submit_pair", "collab_develop") and "assignment" in arguments:
+    if name in ("collab_submit", "collab_submit_pair", "collab_develop", "collab_discuss") and "assignment" in arguments:
         if not isinstance(arguments["assignment"], dict):
             raise InputError("invalid assignment", code="invalid_assignment")
     if name == "collab_submit" and arguments.keys() - {"assignment", "after_key", "after_ref"} == {
@@ -260,7 +281,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}, "logging": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.5.2"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.6.0"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Use resource_plan in addition to roles. Consult only relevant local references "
@@ -274,6 +295,9 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "Pass the scope to collab_status and the unchanged assignment to submissions. "
                           "The lead proposes the approach. Codex owns execution, checks and final decisions. "
                           "Send a separate task per recipient. Use collab_submit for single or ordered work. "
+                          "For a tier 4 plan, use collab_discuss open instead of a regular pair. Independently "
+                          "assess the question. Review both results and permissions before one exchange of the "
+                          "authorized POINT lines. Stop on gaps. Resolve differences and review the final pair. "
                           "For two independent files use collab_develop instead of another pair submission. "
                           "Keep the connection open until each execution mode is confirmed independent. "
                           "Use collab_wait on the original key, then collab_result per member "
@@ -360,7 +384,7 @@ class _Notices:
         if self.stop.is_set() or result.get("replayed") is not False:
             return
         params = request["params"]
-        if params.get("name") not in ("collab_submit", "collab_submit_pair", "collab_develop"):
+        if params.get("name") not in ("collab_submit", "collab_submit_pair", "collab_develop", "collab_discuss"):
             return
         key = params["arguments"]["request_key"]
         members = result.get("members", {result.get("provider"): result})
@@ -466,7 +490,7 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
                         slots = wait_slots
                     elif tool_name == "collab_workspace":
                         slots = preview_slots
-                    elif tool_name in ("collab_submit_pair", "collab_develop"):
+                    elif tool_name in ("collab_submit_pair", "collab_develop", "collab_discuss"):
                         slots = pair_slots
                     elif isinstance(provider, str) and provider in submit_slots and tool_name == "collab_submit":
                         slots = submit_slots[provider]

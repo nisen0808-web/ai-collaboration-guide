@@ -55,7 +55,17 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.5.2
+## Tool behavior in MCP 0.6.0
+
+For [tier-four discussions](../DISCUSSION.md), `collab_plan` returns a
+top-level `tier: 4` and `discussion`. Preserve the parallel team assignment.
+Use `collab_discuss` for both stages, with the **opening** key, topic and
+assignment. The host must review the two original answers and check sharing
+permissions before passing their exact `POINT:` excerpts and current references
+to `exchange`. The ledger checks both excerpts against their stored digests
+and consumes both references when reserving the second pair. Use the returned
+second key for polling and final pair review. There is no third stage.
+Ordinary pairs and ordered handoffs keep their original behavior.
 
 An optional `recent_posts=true` on `collab_plan` selects Grok first and reports a 30-post target with a 10-post page limit. [Validate local pages](../RECENT_POSTS.md) from an authorized source. This does not grant X access or establish completeness, reading or approval.
 

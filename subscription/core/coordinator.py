@@ -19,9 +19,11 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
-    from . import lanes, resource_roles
+    from . import discussion, discussion_route, lanes, resource_roles
     from .routing import file_roles, preview_plan, resource_plan
 else:
+    import discussion
+    import discussion_route
     import lanes
     import resource_roles
     from routing import file_roles, preview_plan, resource_plan
@@ -145,7 +147,19 @@ def plan_work(objective: str, *, resources="auto", recent_posts=False, **options
                     or options.get("specialist", "auto") != "auto"):
                 raise ValueError("post reading needs a sequential team")
             options["sequence"] = "grok_first"
-        route, pending, matched = preview_plan(objective, **options)
+        explicit = options.get("tier") == "discussion"
+        request = explicit or (not recent_posts and options.get("tier", "auto") == "auto"
+                               and options.get("specialist", "auto") == "auto"
+                               and options.get("sequence", "auto") in ("auto", "parallel")
+                               and discussion_route.wants_discussion(objective))
+        if request:
+            route, pending, matched = preview_plan(objective, **{**options, "tier": "team"})
+            if not discussion_route.eligible(objective) or pending or route["sequence"] != "parallel":
+                if explicit:
+                    raise ValueError("discussion requires independent opening tasks")
+                request = False
+        if not request:
+            route, pending, matched = preview_plan(objective, **options)
     except ValueError:
         raise InputError("invalid plan", code="invalid_assignment") from None
     roles = route.pop("roles")
@@ -155,6 +169,9 @@ def plan_work(objective: str, *, resources="auto", recent_posts=False, **options
                           "If collaboration is needed, request a new plan with explicit choices before dispatch.")
     plan = {"assignment": route, "roles": roles, "rule_matched": matched,
             "scope": scope.get(route["sequence"], "team"), "dispatched": False}
+    if request:
+        plan.update(tier=4, discussion=discussion.preview(),
+                    rule_matched=matched or discussion_route.wants_discussion(objective))
     if recent_posts:
         if __package__:
             from .recent_posts import LIMIT, TARGET
@@ -212,6 +229,27 @@ def _routed_digest(digest, assignment, after_key=None, after_ref=None):
         return digest
     inputs = dict(digest=digest, assignment=assignment, after_key=after_key, after_ref=after_ref)
     return hashlib.sha256(_canonical(inputs).encode()).hexdigest()
+
+
+def _point_digest(ticket, point):
+    # A later poll replaces the ticket, even when the answer is unchanged.
+    return hashlib.sha256(ticket.encode("ascii") + point.encode("utf-8")).hexdigest()
+
+
+def _opening_point(ticket, response):
+    # Evidence is optional in public deployments. Never promote an explicit
+    # mismatch or forward a point while client evidence is still pending.
+    quality = response.get("quality_verification", {})
+    fields = ("client_model_matches_requested", "client_effort_matches_requested")
+    if (not isinstance(quality, dict) or quality.get("client_evidence_status") in ("mismatch", "pending")
+            or any(quality.get(k) is False for k in (*fields, "model_usage_matches_requested"))
+            or (quality.get("client_evidence_status") == "matched" and
+                not all(quality.get(k) is True for k in fields))):
+        return None
+    try:
+        return _point_digest(ticket, discussion.point(response["output"]))
+    except discussion.Invalid:
+        return None  # The answer itself is still available for local review.
 
 
 def _proved_prelaunch_abort(provider, adapter, task_id, job_id, reason) -> bool:
@@ -427,6 +465,11 @@ class Coordinator:
             conn.execute("""CREATE TABLE IF NOT EXISTS work_assignments (
                 request_key TEXT PRIMARY KEY, assignment TEXT NOT NULL,
                 after_key TEXT UNIQUE, review_ref TEXT
+            )""")
+            # Only an opening pair can issue discussion points. Never store
+            # the topic, answers or the text authorized for the other party.
+            conn.execute("""CREATE TABLE IF NOT EXISTS discussion_points (
+                request_key TEXT PRIMARY KEY, topic_digest TEXT NOT NULL, point_digest TEXT
             )""")
             # Multiple hosts may read one job concurrently. Keep only the most
             # recent poll in flight, never a lock across an adapter call.
@@ -692,6 +735,55 @@ class Coordinator:
                     independent: bool, *, slots=None, assignment=None) -> dict:
         return self._pair(claude_task, grok_task, request_key, independent, slots, assignment)
 
+    def discuss(self, *, request_key, topic, assignment, stage, slots=None, **extra) -> dict:
+        """Reserve an independent opening or its one approved cross-review."""
+        validate_request_key(request_key)
+        if not isinstance(assignment, dict) or assignment.get("tier") != "team" or assignment.get("sequence") != "parallel":
+            raise InputError("parallel team required", code="invalid_assignment")
+        task_size(topic)
+        key = request_key
+        try:
+            if stage == "open" and not extra:
+                left = right = discussion.opening(topic)
+            elif (stage == "exchange" and set(extra) == {"approved", "codex_view", "claude_point", "grok_point",
+                                                         "claude_ref", "grok_ref"} and extra["approved"] is True):
+                for p in PAIR_PROVIDERS:
+                    ref = extra[p + "_ref"]
+                    if not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{32}", ref):
+                        raise InputError("invalid review reference", code="review_ref_invalid")
+                prompts = discussion.exchange(topic, extra["codex_view"], extra["claude_point"], extra["grok_point"])
+                left, right = prompts["claude"], prompts["grok"]
+                key = discussion.exchange_key(request_key)
+            else:
+                raise InputError("invalid discussion", code="invalid_discussion")
+        except (discussion.Invalid, UnicodeError):
+            raise InputError("invalid discussion", code="invalid_discussion") from None
+        step = (request_key, hashlib.sha256(topic.encode()).hexdigest(), extra)
+        result = self._pair(left, right, key, True, slots, assignment, discussion_step=step)
+        return {**result, "request_key": key, "stage": stage, "tier": 4}
+
+    def _accept_opening(self, conn, assignment, opening_key, topic_digest, approval):
+        """Check and consume both references under the successor's reservation lock."""
+        state, members = self._batch_rows(conn, opening_key)
+        if (state != "pair_registered" or not conn.execute("""
+                SELECT 1 FROM work_assignments WHERE request_key=? AND assignment=? AND after_key IS NULL
+                AND NOT EXISTS (SELECT 1 FROM work_assignments WHERE after_key=?)""",
+                (opening_key, _canonical(assignment), opening_key)).fetchone()):
+            raise InputError("unavailable opening", code="review_ref_stale")
+        for provider, item in members.items():
+            key = item["request_key"]
+            ticket = approval[provider + "_ref"]
+            if (item["status"] != "succeeded" or item["decision"] is not None or ticket != item["review_ref"]
+                    or not _owns_job(conn, key, provider)
+                    or not conn.execute("""SELECT 1 FROM discussion_points
+                        WHERE request_key=? AND topic_digest=? AND point_digest=?
+                        AND NOT EXISTS (SELECT 1 FROM result_reads WHERE request_key=?)""",
+                        (key, topic_digest, _point_digest(ticket, approval[provider + "_point"]), key)).fetchone()):
+                raise InputError("check both opening results", code="review_ref_stale")
+        for member in members.values():
+            conn.execute("UPDATE pair_members SET decision='accepted' WHERE request_key=?", (member["request_key"],))
+        conn.execute("UPDATE requests SET status='completed' WHERE request_key=?", (opening_key,))
+
     def develop(self, claude_task, grok_task, request_key, independent, claude_path, grok_path,
                 *, slots=None, assignment=None):
         """Commit both file destinations with their jobs before adapter calls."""
@@ -704,7 +796,8 @@ class Coordinator:
         return self._pair(claude_task, grok_task, request_key, independent, slots, assignment,
                           {"claude": claude_path, "grok": grok_path})
 
-    def _pair(self, claude_task, grok_task, request_key, independent, slots, assignment, paths=None):
+    def _pair(self, claude_task, grok_task, request_key, independent, slots, assignment, paths=None, *,
+              discussion_step=None):
         """Commit both reservations together. Only the creator may start either leg."""
         if independent is not True:
             raise InputError("independent tasks required")
@@ -720,6 +813,13 @@ class Coordinator:
             digest = _routed_digest(digest, assignment)
         if paths:
             digest = hashlib.sha256(_canonical({"development": paths, "pair": digest}).encode()).hexdigest()
+        after_key = None
+        if discussion_step is not None:
+            root, topic_digest, approval = discussion_step
+            after_key = root if approval else None
+            # Keep ordinary pairs, openings and exchanges separate even when
+            # their generated prompts match. Replays also bind both tickets.
+            digest = hashlib.sha256(_canonical({"discussion": discussion_step, "pair": digest}).encode()).hexdigest()
         jobs = {}
         with self._db() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -730,6 +830,8 @@ class Coordinator:
             else:
                 # The parent occupies the ordinary request namespace too. A
                 # previous single-submit client cannot spend the same key again.
+                if after_key is not None:
+                    self._accept_opening(conn, assignment, after_key, topic_digest, approval)
                 batch = uuid.uuid4().hex
                 if paths:
                     tasks = {p: lanes.prompt(paths[p], tasks[p]) for p in PAIR_PROVIDERS}
@@ -739,8 +841,8 @@ class Coordinator:
                     # An exact file format takes precedence over a general perspective.
                     profile = None if paths else assignment.get("profile")
                     tasks = {p: _assigned_text(p, roles[p], tasks[p], profile) for p in PAIR_PROVIDERS}
-                    conn.execute("INSERT INTO work_assignments(request_key,assignment) VALUES (?,?)",
-                                 (request_key, _canonical(assignment)))
+                    conn.execute("INSERT INTO work_assignments(request_key,assignment,after_key) VALUES (?,?,?)",
+                                 (request_key, _canonical(assignment), after_key))
                 conn.execute("INSERT INTO requests VALUES (?,?,?,'pair','pair_registered',NULL,NULL)",
                              (request_key, digest, batch))
                 for p in PAIR_PROVIDERS:
@@ -749,6 +851,9 @@ class Coordinator:
                                  (key, _routed_digest(validated[p][1], assignment), ident, p))
                     conn.execute("INSERT INTO pair_members(batch_id,provider,request_key) VALUES(?,?,?)",
                                  (batch, p, key))
+                    if discussion_step is not None and after_key is None:
+                        conn.execute("INSERT INTO discussion_points(request_key,topic_digest) VALUES (?,?)",
+                                     (key, topic_digest))
                     if paths:
                         conn.execute("INSERT INTO development_files(task_id,relative_path) VALUES (?,?)",
                                      (ident, paths[p]))
@@ -1019,6 +1124,7 @@ class Coordinator:
             # Only a fresh complete result can mint a content-review reference.
             # Never expose the reference in submission or snapshot responses.
             review_ref = None
+            point_available = None
             if (actual == observed == "succeeded" and response["output"].strip()
                     and response.get("local_exit_confirmed") is True
                     and response.get("error") in (None, "") and response.get("release_basis") != "operator_confirmed"):
@@ -1026,6 +1132,11 @@ class Coordinator:
                 if conn.execute("UPDATE pair_members SET review_ref=? WHERE request_key=? AND decision IS NULL",
                                 (ticket, request_key)).rowcount:
                     review_ref = ticket
+                    if conn.execute("SELECT 1 FROM discussion_points WHERE request_key=?", (request_key,)).fetchone():
+                        point = _opening_point(ticket, response)
+                        point_available = point is not None
+                        conn.execute("UPDATE discussion_points SET point_digest=? WHERE request_key=?",
+                                     (point, request_key))
                 route = current.get("assignment", {})
                 if (route.get("sequence") == provider + "_first" and
                         conn.execute("""UPDATE work_assignments SET review_ref=? WHERE request_key=?
@@ -1043,6 +1154,8 @@ class Coordinator:
         result = {**current, "status": actual}
         if review_ref is not None:
             result["review_ref"] = review_ref
+        if point_available is not None:
+            result["point_available"] = point_available
         if was_truncated:
             result.update(reason="truncated_output", execution_status="succeeded", truncated=True)
         elif response.get("truncated") is True:
