@@ -55,7 +55,13 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.8.4
+## Tool behavior in MCP 0.8.5
+
+A pair member can be accepted only with a current review reference. If a
+successful receipt includes an exit code, it must be the integer zero. A
+contradiction invalidates an unused reference and prevents acceptance.
+An older adapter may omit the numeric field, but local exit confirmation
+is still required. A conflicting read cannot change a completed decision.
 
 On explicit host approval expiry, use the original key and `after_expiry=true`
 with `collab_snapshot` (single, pair, chain or discussion), `collab_resume`

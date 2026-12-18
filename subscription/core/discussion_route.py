@@ -76,7 +76,10 @@ _NO_DISCUSSION = re.compile(
     r"(?:各自|分别)(?:保持)?独立.{0,8}(?:就好|就行|为止)|独立(?:审查|复核|验收)|"
     r"独立.{0,12}即可|(?:只|仅)(?:需|要|做)?独立|(?:单一|一个|一家|单个)(?:公开|官方)?来源|单家|本地处理|"
     + _EN_DENY + r" (?:(?:an?|the|any|further|more|use|have|start|run) ){0,3}"
-    r"(?:multi[- ]round|three[- ]way|debate|discussion|relay|round|tier[- ]?4|tier[- ]four)\w*\b|"
+    # "Don't round the result" concerns arithmetic. Still block "no more rounds".
+    r"(?:multi[- ]round|three[- ]way|debate|discussion|relay|"
+    r"round(?! (?:(?:the|these|this|your|any|all) )?(?:results?|amounts?|numbers?|values?|"
+    r"percentages?|totals?|figures?|prices?|answers?|decimals?)\b)|tier[- ]?4|tier[- ]four)\w*\b|"
     r"\b(?:independent (?:review|verification)|single[- ](?:public )?source|one (?:public )?source|"
     r"independently only|(?:only|just) independent\w*)\b"
 )

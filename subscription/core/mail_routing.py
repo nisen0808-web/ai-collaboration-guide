@@ -11,29 +11,49 @@ else:
 _NAME = r"(?<![a-z0-9_])(claude|grok)(?![a-z0-9_])"
 _SKIP = re.compile(
     r"(?:跳[过過]|略[过過]|[绕繞][过過]|排除|避[开開]|忽略|"
-    r"(?:勿|别|別|不要|禁止|无需|無需|不用|不必|不准)\s*(?:再\s*)?(?:[让讓请請问問找用]|邀[请請])?|"
-    r"(?<![a-z0-9_])(?:skip|omit|exclude|excluding|except|without|bypass|leave\s+out)\b)"
+    r"(?:勿|别|別|不要|禁止|无需|無需|不用|不必|不准|不需要)\s*(?:再\s*)?(?:[让讓请請问問找用]|邀[请請])?|"
+    r"(?<![a-z0-9_])(?:skip|omit|exclude|excluding|except|without|bypass|leave\s+out|no\s+need\s+for)\b)"
     r"[\s:、-]*@?" + _NAME
     + r"|(?<![a-z0-9_])(?:leave|keep)\s+@?" + _NAME + r"\s+out\b", re.I,
 )
+# A negative address can be an instruction about the answer. Recognize only
+# specific content operations; ambiguous requests still stop before dispatch.
+_ADDRESS = (_NAME + r"[\s,、:!。-]*(?:(?:[请請先就]|[暂暫][时時]?|[这這本]一?[次轮輪回]|"
+            r"目前|今天|此[轮輪]|任[务務]|for\s+(?:now|this\s+round))[\s,]*){0,4}")
+_ZH_NEG = r"(?:勿|别|別|不要|禁止|不得|不能|不[许許]|不可|[无無]需|不用|不必|不准|不需要|不[须須])"
+_EN_NEG = (r"(?:no\s+need\s+to|need\s+not|(?:do|does|must|should|can|will|shall)\s+not|"
+           r"don['’]?t|mustn['’]?t|shouldn['’]?t|won['’]?t|cannot|never)\b")
 _VETO = re.compile(
-    _NAME + r"[\s,、:!。-]*(?:(?:[请請先]|[暂暫][时時]?|[这這本]次|[这這本][轮輪])\s*){0,4}"
-    r"(?:勿|别|別|不要|禁止|不得|不能|不[许許]|不可|[无無]需|不用|不必|不准|"
-    r"不(?:参与|參與|参加|參加|接收|加入|介入)|回避|除外|退出|被排除|"
-    r"(?:please\s+)?(?:(?:do|does|must|should|can|will|shall)\s+not|don['’]?t|mustn['’]?t|"
-    r"shouldn['’]?t|won['’]?t|cannot|never|stay\s+out|"
+    _ADDRESS + r"(?:不(?:参与|參與|参加|參加|接收|加入|介入)|回避|除外|退出|被排除|"
+    r"(?:please\s+)?(?:you\s+)?(?:(?:is|are)\s+not\s+(?:needed|required|invited)|"
+    r"no\s+need\s+for\s+you\s+to|sit\s+(?:(?:this|the)\s+(?:one|round)\s+)?out|"
+    r"skip\s+(?:this|the)\s+(?:one|round)|stay\s+out|"
     r"(?:is|was|(?:should|must|can|shall|will|needs\s+to|is\s+to)\s+be|has\s+been)\s+"
     r"(?:temporarily\s+)?(?:excluded|skipped|omitted|left\s+out|not\s+included))\b)",
     re.I,
 )
+_NEGATIVE = re.compile(
+    _ADDRESS + r"(?:" + _ZH_NEG + r"|(?:please\s+)?(?:you\s+)?" + _EN_NEG + r")", re.I,
+)
+_CONTENT = re.compile(
+    r"\s*(?:四[舍捨]五入|取整|翻[译譯]|[删刪]除|改[动動写寫]|省略|截[断斷]|"
+    r"(?:round|truncate|translate|rewrite|omit|reformat|paraphrase|abbreviate)\b)", re.I,
+)
+# A second clause can withdraw permission without repeating the name.
+_NO_PARTICIPATION = re.compile(
+    r"(?:" + _ZH_NEG + r"|不)\s*(?:你|再)?\s*(?:参与|參與|参加|參加|接收|加入|介入)|"
+    + _EN_NEG + r"\s+(?:participate|join|take\s+part|receive|be\s+involved)\b", re.I,
+)
 
 
 def vetoed(text):
-    # A negative salutation must not be interpreted as an invitation.
-    # Treat a conflict with the declared scope as a stop, never a reroute.
+    # Check the entire message, including quotations, before choosing a recipient.
     plain = discussion_route.detection_text(text)
     clean = re.sub(r'[*_~\x60"“”「」『』]', "", plain)
-    return bool(_VETO.search(clean) or _SKIP.search(clean))
+    clean = " ".join(clean.split())
+    if _VETO.search(clean) or _SKIP.search(clean) or _NO_PARTICIPATION.search(clean):
+        return True
+    return any(not _CONTENT.match(clean, m.end()) for m in _NEGATIVE.finditer(clean))
 
 
 _ADDRESSED = re.compile(

@@ -281,11 +281,16 @@ def _bundle(ticket, point, evidence):
     return _fingerprint([ticket, point, evidence])
 
 
+def _compatible_success_exit(response):
+    # Claude's durable reader can omit this field. An explicit bool is not an exit code.
+    code = response.get("exit_code", 0)
+    return type(code) is int and code == 0
+
+
 def _handoff_issue(response):
     # Evidence is optional in public deployments. Never promote an explicit
     # mismatch or forward a point while client evidence is still pending.
-    exit_code = response.get("exit_code", 0)  # Claude's durable reader reports a boolean exit.
-    if (type(exit_code) is not int or exit_code != 0 or response.get("content_status") is not None
+    if (not _compatible_success_exit(response) or response.get("content_status") is not None
             or response.get("output_kind", "final") != "final"):
         return "evidence_mismatch"
     quality = response.get("quality_verification", {})
@@ -1715,7 +1720,8 @@ class Coordinator:
                 if content in ("incomplete", "refused"):
                     observed = content
                 elif (content is not None or not response["output"].strip()
-                      or response.get("output_kind", "final") != "final"):
+                      or response.get("output_kind", "final") != "final"
+                      or not _compatible_success_exit(response)):
                     observed = "incomplete"
         except Exception:
             # Never expose exception text (which might contain credentials).

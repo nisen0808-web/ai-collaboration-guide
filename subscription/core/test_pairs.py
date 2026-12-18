@@ -240,6 +240,40 @@ class PairTests(unittest.TestCase):
             with self.assertRaises(InputError):
                 self.finish(ref)
 
+    def test_nonzero_exit_blocks_acceptance_without_blocking_other_member(self):
+        self.send(wait_for_receipts=True)
+        self.adapters["grok"].poll.return_value["exit_code"] = 1
+        good = self.read("claude")  # Older Claude receipts omit the numeric exit code.
+        bad = self.read("grok")
+        with self.assertRaises(InputError):
+            self.c.review_and_finish("batch", "accepted", "accepted",
+                                     good["review_ref"], bad.get("review_ref"))
+        self.assertNotIn("review_ref", bad)
+        self.assertEqual((bad["status"], bad["output_kind"]), ("incomplete", "partial"))
+        self.assertEqual(bad["output"], "grok-answer")
+        self.assertEqual(self.finish(good["review_ref"])["status"], "completed")
+        for adapter in self.adapters.values():
+            adapter.submit.assert_called_once()
+
+    def test_conflicting_exit_revokes_only_unspent_refs(self):
+        self.send(wait_for_receipts=True)
+        self.read("grok")
+        receipt = self.adapters["claude"].poll.return_value
+        for invalid in (-1, 1, False, True, "0", 0.0, None):
+            with self.subTest(invalid=invalid):
+                receipt["exit_code"] = 0
+                ref = self.read("claude")["review_ref"]
+                receipt["exit_code"] = invalid
+                self.assertNotIn("review_ref", self.read("claude"))
+                with self.assertRaises(InputError):
+                    self.finish(ref)
+        receipt["exit_code"] = 0
+        accepted = self.read("claude")["review_ref"]
+        self.assertFalse(self.finish(accepted)["replayed"])
+        receipt["exit_code"] = 1
+        self.assertNotIn("review_ref", self.read("claude"))
+        self.assertTrue(self.finish(accepted)["replayed"])
+
     def test_observed_limit_and_truncated_output_cannot_be_accepted(self):
         self.send(wait_for_receipts=True)
         self.adapters["claude"].poll.return_value = {"status": "rate_limited", "error": "quota_exceeded"}

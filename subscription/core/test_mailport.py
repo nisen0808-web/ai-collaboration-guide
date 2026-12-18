@@ -122,6 +122,76 @@ class MailPortTests(unittest.TestCase):
         for adapter in self.adapters.values():
             adapter.submit.assert_not_called()
 
+    def test_content_limits_do_not_exclude_the_addressee(self):
+        cases = (("grok", "Grok，请不要四舍五入，计算 10/3"),
+                 ("claude", "Claude, do not translate the product name."),
+                 ("grok", "Grok, please don't round the result."),
+                 ("claude", "Claude，翻译时不要改动数字。"))
+        for i, (provider, msg) in enumerate(cases):
+            with self.subTest(msg=msg):
+                reply = self.invoke({**send(key="limit"+str(i)), "auto_select": True,
+                                     "message": msg})
+                self.assertEqual(reply["provider"], provider)
+                self.assertIn(msg, self.adapters[provider].submit.call_args.kwargs["task"])
+        for adapter in self.adapters.values():
+            self.assertEqual(adapter.submit.call_count, 2)
+
+    def test_forward_rejects_exclusion_without_consuming_the_ticket(self):
+        first = self.invoke(send())
+        args = approve(first)
+        for field, text in (("message", "Claude, no need to participate."),
+                            ("excerpt", "Claude 这一轮不参与")):
+            self.assertEqual(self.invoke({**args, field: text}, error=True)["error"], "mail_blocked")
+        self.claude.submit.assert_not_called()
+        self.assertEqual(self.invoke(args)["provider"], "claude")
+        self.claude.submit.assert_called_once()
+
+    def test_relay_question_can_constrain_format_without_widening_scope(self):
+        limit = "Claude, do not translate the product name."
+        first = self.invoke(self.planned(relay_messages=[limit]))
+        self.assertNotIn(limit, self.grok.submit.call_args.kwargs["task"])
+        next_turn = {**approve(first), "message": limit}
+        self.assertEqual(self.invoke(next_turn)["provider"], "claude")
+        self.assertIn(limit, self.claude.submit.call_args.kwargs["task"])
+        self.assertTrue(self.invoke(next_turn)["replayed"])
+        self.claude.submit.assert_called_once()
+
+    def test_content_limit_never_overrides_another_exclusion(self):
+        for msg in ("Grok，请不要四舍五入；Claude 暂时不需要参与。",
+                    "Claude, do not translate the product name. Leave Grok out.",
+                    "Grok, don't round the result. Do not forward this.",
+                    "Grok, do not round the total. No more rounds.",
+                    "Grok，请不要四舍五入，也不要参与这次讨论。",
+                    "Claude, do not translate the name and do not participate.",
+                    "Grok，请不要分享，核对数字。"):
+            with self.subTest(msg=msg):
+                self.invoke(self.planned(message=msg), error=True)
+        for adapter in self.adapters.values():
+            adapter.submit.assert_not_called()
+
+    def test_exclusion_has_priority_over_recipient_hints(self):
+        for msg in ('Grok，暂时不需要参与，请核对数字。',
+                    'Claude，这一轮不参与，整理文字。',
+                    'Grok, no need to participate. Check the figures.',
+                    'Grok 这一轮不参与，检查合计。',
+                    'Claude，这次不需要你加入。',
+                    'ＧＲＯＫ，這一輪暫時不需要參與。',
+                    'Claude, please sit this round out.',
+                    'Grok, for this round, no need to participate.',
+                    'Grok, you are not needed.',
+                    'Claude，今天这轮任务就不需要你参与。',
+                    'Grok, you do not need to join.',
+                    'Grok, please skip this round.',
+                    'No need for Claude to take part.',
+                    '请先跳过 Grok，这轮请核对数字。',
+                    'Claude, please do not receive this message.'):
+            for change in (dict(message=msg), dict(message=msg, auto_select=False),
+                           dict(relay_messages=[msg])):
+                with self.subTest(change=change):
+                    self.assertEqual(self.invoke(self.planned(**change), error=True)["error"], "mail_blocked")
+        self.grok.submit.assert_not_called()
+        self.claude.submit.assert_not_called()
+
     def test_negative_salutation_cannot_select_or_relay_to_excluded_party(self):
         for msg in ("claude请勿参与，请核对数字", "Grok, please do not participate",
                     "Claude 不得接收此消息", "Grok，請勿參與",
