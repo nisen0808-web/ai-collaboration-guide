@@ -42,6 +42,74 @@ else:
     from ledger_privacy import checked_database
 
 
+class _Performance:
+    """Fixed-size per-process totals. No request data or per-user history."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.groups = {}
+        self.adapters = {}
+        self.collected = self.stopped = self.wait_ns = self.timeouts = 0
+
+    def observe(self, name, start, result):
+        if name in ("collab_submit", "collab_submit_pair", "collab_develop", "collab_assign"):
+            group = "dispatch"
+        elif name in ("collab_review_and_finish", "collab_review", "collab_finish"):
+            group = "review"
+        elif name in ("collab_mailbox", "collab_chain", "collab_discuss", "collab_resume"):
+            group = "relay"
+        elif name in ("collab_wait", "collab_check", "collab_result", "collab_snapshot"):
+            group = "receive"
+        else:
+            return
+        elapsed = max(0, time.monotonic_ns() - start)
+        ok = isinstance(result, dict) and not result.get("error") and result.get("ok") is not False
+        with self.lock:
+            row = self.groups.setdefault(group, [0, 0, 0, 0])
+            row[0] += 1
+            row[1] += elapsed
+            row[2] = max(row[2], elapsed)
+            row[3] += int(not ok)
+            if isinstance(result, dict):
+                self.collected += int(bool(result.get("early_results")))
+                self.stopped += int(result.get("stop_reason") == "identical_arguments")
+                self.timeouts += int(result.get("timed_out") is True or
+                                     result.get("collection") == "timed_out")
+
+    def send(self, provider, task, operation):
+        """Count only adapter attempts. No prompt, IDs or result data retained."""
+        started = time.monotonic_ns()
+        try:
+            return operation()
+        finally:
+            elapsed = max(0, time.monotonic_ns() - started)
+            if provider in ("claude", "grok") and isinstance(task, str):
+                size = len(str.encode(task, "utf-8", "replace"))
+                with self.lock:
+                    row = self.adapters.setdefault(provider, [0, 0, 0])
+                    row[0] += 1
+                    row[1] += elapsed
+                    row[2] += size
+
+    def waited(self, start):
+        with self.lock:
+            self.wait_ns += max(0, time.monotonic_ns() - start)
+
+    def snapshot(self):
+        with self.lock:
+            return {"scope": "process", "provider_tokens": None,
+                    "adapter_calls": {p: {"attempts": n, "mean_submit_ms": round(ns / n / 1e6, 3),
+                                          "task_bytes": size}
+                                      for p, (n, ns, size) in self.adapters.items()},
+                    "calls_with_inline_results": self.collected, "early_stops": self.stopped,
+                    "wait_timeouts": self.timeouts, "inline_wait_ms": round(self.wait_ns / 1e6, 3),
+                    "groups": {key: {"calls": n, "errors": errors, "total_ms": round(total / 1e6, 3),
+                                     "max_ms": round(peak / 1e6, 3), "mean_ms": round(total / n / 1e6, 3)}
+                               for key, (n, total, peak, errors) in self.groups.items()}}
+
+
+_PERF = _Performance()
+
+
 class InputError(ValueError):
     def __init__(self, message: str, *, code: str = "invalid_arguments"):
         super().__init__(message)
@@ -876,6 +944,8 @@ class Coordinator:
                 if not chain and not second and assignment["sequence"] == "grok_first":
                     conn.execute("INSERT INTO resume_guards(request_key,recipient_ok) VALUES (?,?)",
                                  (request_key, _resume_recipient(task)))
+                if chain:
+                    task = discussion.compact_prompt(task)
                 task = _assigned_text(provider, roles[provider], task, assignment.get("profile"))
                 if second:
                     # Check and consume the reviewed first result in the same
@@ -918,7 +988,7 @@ class Coordinator:
             try:
                 # The adapter is called only after the reservation commits.
                 submit = getattr(adapter, "submit", adapter)
-                result = submit(task=task, task_id=task_id)
+                result = _PERF.send(provider, task, lambda: submit(task=task, task_id=task_id))
                 if isinstance(result, dict) and not _matches_request(result, provider, task_id, request_key):
                     conflict = True
                     raise ValueError("mismatched receipt")
@@ -1207,6 +1277,9 @@ class Coordinator:
             raise InputError("parallel team required", code="invalid_assignment")
         task_size(topic)
         key = request_key
+        if "require_exchange" in extra and (stage != "exchange" or extra["require_exchange"] is not True):
+            raise InputError("invalid exchange preference", code="invalid_discussion")
+        require_exchange = extra.pop("require_exchange", False)
         legacy = None
         try:
             if stage == "open" and not extra:
@@ -1234,10 +1307,13 @@ class Coordinator:
         except UnicodeError:
             raise InputError("invalid discussion", code="invalid_discussion") from None
         step = (request_key, hashlib.sha256(topic.encode()).hexdigest(), extra)
-        result = self._pair(left, right, key, True, slots, assignment, discussion_step=step, legacy=legacy)
+        result = self._pair(left, right, key, True, slots, assignment, discussion_step=step,
+                            legacy=legacy, require_exchange=require_exchange)
+        if result.get("stop_reason"):
+            return {**result, "request_key": request_key, "stage": "stopped", "tier": 4}
         return {**result, "request_key": key, "stage": stage, "tier": 4}
 
-    def _accept_opening(self, conn, assignment, opening_key, topic_digest, approval):
+    def _accept_opening(self, conn, assignment, opening_key, topic_digest, approval, require_exchange):
         """Check and consume both references under the successor's reservation lock."""
         state, members = self._batch_rows(conn, opening_key)
         if (state != "pair_registered" or not conn.execute("""
@@ -1260,6 +1336,13 @@ class Coordinator:
                         AND NOT EXISTS (SELECT 1 FROM result_reads WHERE request_key=?)""",
                         (key, topic_digest, _point_digest(ticket, approval[provider + "_point"]), key)).fetchone()):
                 raise InputError("check both opening results", code="review_ref_stale")
+        # Only consider convergence after both original tickets, points and
+        # complete ordered evidence lists have passed their normal checks.
+        reason = discussion.stop_reason(approval["codex_view"], approval["claude_point"],
+                                        approval["grok_point"], approval.get("claude_evidence"),
+                                        approval.get("grok_evidence"))
+        if reason and not require_exchange:
+            return reason
         for member in members.values():
             conn.execute("UPDATE pair_members SET decision='accepted' WHERE request_key=?", (member["request_key"],))
         conn.execute("UPDATE requests SET status='completed' WHERE request_key=?", (opening_key,))
@@ -1277,7 +1360,7 @@ class Coordinator:
                           {"claude": claude_path, "grok": grok_path})
 
     def _pair(self, claude_task, grok_task, request_key, independent, slots, assignment, paths=None, *,
-              discussion_step=None, legacy=None):
+              discussion_step=None, legacy=None, require_exchange=False):
         """Commit both reservations together. Only the creator may start either leg."""
         if independent is not True:
             raise InputError("independent tasks required")
@@ -1321,7 +1404,9 @@ class Coordinator:
                 # The parent occupies the ordinary request namespace too. A
                 # previous single-submit client cannot spend the same key again.
                 if after_key is not None:
-                    self._accept_opening(conn, assignment, after_key, topic_digest, approval)
+                    reason = self._accept_opening(conn, assignment, after_key, topic_digest, approval, require_exchange)
+                    if reason:
+                        return {"stop_reason": reason, "dispatched": False, "review_required": True}
                 batch = uuid.uuid4().hex
                 if paths:
                     tasks = {p: lanes.prompt(paths[p], tasks[p]) for p in PAIR_PROVIDERS}
@@ -1330,6 +1415,8 @@ class Coordinator:
                 if assignment is not None:
                     # An exact file format takes precedence over a general perspective.
                     profile = None if paths else assignment.get("profile")
+                    if discussion_step is not None:
+                        tasks = {p: discussion.compact_prompt(t) for p, t in tasks.items()}
                     tasks = {p: _assigned_text(p, roles[p], tasks[p], profile) for p in PAIR_PROVIDERS}
                     conn.execute("INSERT INTO work_assignments(request_key,assignment,after_key) VALUES (?,?,?)",
                                  (request_key, _canonical(assignment), after_key))

@@ -55,6 +55,62 @@ class MailPortTests(unittest.TestCase):
         return {**send(first="claude"), "auto_select": True,
                 "relay_messages": ["Check the estimate."], **extra}
 
+    def test_wait_backs_off_resets_on_progress_and_stops_at_deadline(self):
+        row = dict(provider="grok", client_key="mb-test")
+        with patch.object(team_mail, "time") as clock:
+            elapsed = 0
+
+            def pause(delay):
+                nonlocal elapsed
+                self.assertGreater(delay, 0)
+                elapsed += delay
+                self.assertLessEqual(elapsed, 30)
+
+            clock.monotonic.side_effect = lambda: elapsed
+            clock.sleep.side_effect = pause
+            port = Mock()
+            port.read.return_value = dict(provider="grok", status="running")
+            self.assertEqual(team_mail._poll(port, row, 30)["status"], "running")
+            self.assertEqual(elapsed, 30)
+            self.assertEqual(port.read.call_count, 19)
+            self.assertEqual({c.args for c in port.read.call_args_list}, {("grok", "mb-test")})
+
+            elapsed = 0
+            port.read.side_effect = [dict(provider="grok", status=state)
+                                     for state in ("queued", "queued", "running", "failed")]
+            self.assertEqual(team_mail._poll(port, row, 30)["status"], "failed")
+            self.assertEqual(elapsed, 1.0)
+            port.send.assert_not_called()
+
+    def test_planned_history_reuse_ends_at_each_request(self):
+        args = self.planned(max_hops=8, relay_messages=["Check item " + str(i) for i in range(7)])
+        answer = self.invoke(args)
+        for message in args["relay_messages"]:
+            answer = self.invoke({**answer["handoff"], "approved": True, "message": message,
+                                  "excerpt": "Sample size 24"})
+        self.assertEqual(answer["progress"]["verified_count"], 8)
+        self.assertEqual(sum(a.poll.call_count for a in self.adapters.values()), 36)
+        self.assertEqual(self.invoke(dict(stage="read", request_key="mail"))["summary"], answer["summary"])
+        self.assertEqual(sum(a.poll.call_count for a in self.adapters.values()), 44)
+        self.assertEqual(sum(a.submit.call_count for a in self.adapters.values()), 8)
+
+    def test_superseded_history_after_dispatch_cannot_authorize_further_hops(self):
+        first = self.invoke(self.planned(max_hops=3, relay_messages=["Check the estimate.", "Check total."]))
+
+        def pending_read(job):
+            with self.core._db() as con:
+                con.execute("""INSERT INTO result_reads SELECT client_key,'pending'
+                               FROM mail_turns WHERE turn=1""")
+            return self.claude.poll.return_value
+
+        self.claude.poll.side_effect = pending_read
+        second = self.invoke(approve(first))
+        self.assertEqual(second["summary"]["missing_turns"], [1])
+        self.assertIsNone(second["summary"]["final_reply"])
+        self.assertFalse({"handoff", "review_ref", "next_recipient"} & second.keys())
+        self.grok.submit.assert_called_once()
+        self.claude.submit.assert_called_once()
+
     def test_select_and_plan_are_opt_in_and_bound_to_the_first_key(self):
         args = self.planned()
         reply = self.invoke(args)

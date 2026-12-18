@@ -18,7 +18,7 @@ import continuation
 import resource_roles
 import team_mail
 
-from coordinator import (MAX_REQUEST_KEY_CHARS, MAX_TASK_UTF8_BYTES, PAIR_PROVIDERS,
+from coordinator import (_PERF, MAX_REQUEST_KEY_CHARS, MAX_TASK_UTF8_BYTES, PAIR_PROVIDERS,
                          Coordinator, InputError, plan_work, task_size, validate_request_key)
 
 
@@ -65,6 +65,8 @@ _PATH = {"type": "string", "minLength": 1, "maxLength": 240,
 _EVIDENCE = {"type": "array", "maxItems": 3, "uniqueItems": True,
              "items": {"type": "string", "minLength": 1, "maxLength": 1000}}
 _DISCUSS = {
+    "require_exchange": {"type": "boolean", "const": True,
+                         "description": "Only on exchange when the user requires both rounds."},
     "stage": {"type": "string", "enum": ["open", "exchange"]},
     "request_key": _PAIR_KEY, "assignment": _ASSIGNMENT,
     "topic": {"type": "string", "minLength": 1, "maxLength": 4000},
@@ -171,6 +173,8 @@ TOOLS = [
                      "limited. This does not verify login, quota or billing."),
      "annotations": {"readOnlyHint": False, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": {
+         "performance_only": {"type": "boolean", "const": True,
+                              "description": "Use alone for anonymous process counters without probing clients."},
          "scope": {"type": "string", "enum": ["claude", "grok", "team"],
                    "description": "Probe only the selected provider, or both for team (default)."}},
          "additionalProperties": False}},
@@ -194,6 +198,8 @@ TOOLS = [
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": {
          "claude_task": _PAIR_TASK, "grok_task": _PAIR_TASK, "request_key": _PAIR_KEY, "assignment": _ASSIGNMENT,
+         "collect_seconds": {"type": "integer", "minimum": 0, "maximum": 30,
+                             "description": "Optional first completion wait and inline original results on fresh pairs only."},
          "independent": {"type": "boolean", "const": True}},
          "required": ["claude_task", "grok_task", "request_key", "independent"], "additionalProperties": False}},
     {"name": "collab_snapshot",
@@ -266,7 +272,50 @@ _INPUT_MESSAGES = {
 }
 
 
+def _collect_first(core, key, receipt, seconds):
+    """Return original results named by completion events. No polling loop or retry."""
+    if not seconds or receipt.get("replayed") is not False:
+        return receipt
+    started = time.monotonic_ns()
+    try:
+        notice = core.wait(key, seconds=seconds)
+    except Exception:
+        return {**receipt, "collection": "unavailable"}
+    finally:
+        _PERF.waited(started)
+    events = notice.get("events") or notice.get("partial_events", [])
+    ready = {event["provider"] for event in events}
+    results = {}
+    for provider in PAIR_PROVIDERS:
+        member = receipt["members"][provider]
+        if provider not in ready or not member.get("task_id"):
+            continue
+        try:
+            reply = core.result(provider, member["request_key"])
+            if reply.get("job_id") and all(reply.get(k) == member.get(k) for k in ("task_id", "provider")):
+                results[provider] = reply
+        except Exception:
+            # Preserve the dispatch receipt and any completed peer.
+            continue
+    state = "received" if results else ("timed_out" if notice.get("timed_out") else "unavailable")
+    return {**receipt, "collection": state, "early_results": results}
+
+
 def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=None) -> dict:
+    if name == "collab_status" and isinstance(arguments, dict) and "performance_only" in arguments:
+        if set(arguments) != {"performance_only"} or arguments["performance_only"] is not True:
+            raise InputError("invalid performance query")
+        return {"performance": _PERF.snapshot()}
+    started = time.monotonic_ns()
+    reply = None
+    try:
+        reply = _invoke(core, name, arguments, submit_slots=submit_slots)
+        return reply
+    finally:
+        _PERF.observe(name, started, reply)
+
+
+def _invoke(core: Coordinator, name: str, arguments: dict, *, submit_slots=None) -> dict:
     if not isinstance(arguments, dict):
         raise InputError("arguments must be an object")
     if name == "collab_mailbox":
@@ -302,13 +351,18 @@ def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=No
         return core.develop(**arguments, slots=submit_slots)
     if name in ("collab_submit_pair", "collab_snapshot", "collab_review_and_finish"):
         validate_request_key(arguments.get("request_key"))
-    if name == "collab_submit_pair" and arguments.keys() - {"assignment"} == {
+    if name == "collab_submit_pair" and arguments.keys() - {"assignment", "collect_seconds"} == {
             "claude_task", "grok_task", "request_key", "independent"}:
         if arguments["independent"] is not True:
             raise InputError("pair tasks must be independent")
         for provider in PAIR_PROVIDERS:
             task_size(arguments[f"{provider}_task"])
-        return core.submit_pair(**arguments, slots=submit_slots)
+        options = arguments.copy()
+        seconds = options.pop("collect_seconds", 0)
+        if type(seconds) is not int or not 0 <= seconds <= 30:
+            raise InputError("invalid collection time")
+        receipt = core.submit_pair(**options, slots=submit_slots)
+        return _collect_first(core, options["request_key"], receipt, seconds)
     if name == "collab_snapshot" and set(arguments) == {"request_key"}:
         return core.snapshot(**arguments)
     if (name == "collab_snapshot" and arguments.keys() == {"request_key", "after_expiry"}
@@ -361,7 +415,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}, "logging": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.8.5"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.8.6"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Use resource_plan in addition to roles. Consult only relevant local references "
@@ -379,6 +433,11 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "via collab_resume using its original key. Follow an existing child. Continue only "
                           "after checking collab_result, matched client evidence, complete source coverage, "
                           "same topic and permission for the full Claude task. Never infer acceptance. "
+                          "After dispatch, do independent work immediately. Only when otherwise idle and authorized "
+                          "to read replies use collect_seconds on a new ordinary pair. Check early_results against "
+                          "original receipts. Use verified parts now and retain pending jobs without resubmission. "
+                          "On stage=stopped review the opening; no exchange was sent. When both rounds are "
+                          "required set require_exchange=true on the approved exchange. "
                           "For a tier 4 plan, use collab_discuss open instead of a regular pair. Independently "
                           "assess the question. Review both results and permissions before one exchange of the "
                           "authorized POINT lines and optional EVIDENCE. Stop the exchange on gaps. Review the final pair. "
@@ -572,6 +631,7 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
     # Bound pair orchestration separately. The coordinator acquires the same
     # provider slots as single submits, independently for each new member.
     pair_slots = threading.BoundedSemaphore(per_provider)
+    collect_slots = threading.BoundedSemaphore(per_provider)
     # A mailbox turn may wait for a reply. Bound these calls separately and
     # borrow the destination's ordinary submission slot only while sending.
     mail_slots = threading.BoundedSemaphore(2 * per_provider)
@@ -622,6 +682,9 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
                         slots = mail_slots
                     elif tool_name == "collab_workspace":
                         slots = preview_slots
+                    elif (tool_name == "collab_submit_pair" and isinstance(arguments, dict)
+                          and arguments.get("collect_seconds")):
+                        slots = collect_slots
                     elif tool_name in ("collab_submit_pair", "collab_develop", "collab_discuss"):
                         slots = pair_slots
                     elif tool_name == "collab_resume" and isinstance(arguments, dict):

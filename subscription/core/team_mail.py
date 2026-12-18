@@ -207,6 +207,8 @@ def _route(row, text):
 
 def _poll(port, row, wait):
     end = time.monotonic() + wait
+    previous = None
+    delay = 0.25
     while True:
         try:
             item = port.read(row["provider"], row["client_key"])
@@ -216,9 +218,16 @@ def _poll(port, row, wait):
                 return {"status": "blocked", "error": "mail_secret", "mailbox_verified": False}
         except Exception:
             return {"status": "submission_uncertain"}
-        if item.get("status") not in _WAIT or time.monotonic() >= end:
+        status = item.get("status")
+        remaining = end - time.monotonic()
+        if status not in _WAIT or remaining <= 0:
             return item
-        time.sleep(min(1.0, max(0, end - time.monotonic())))
+        # Check quickly after a transition, back off on a stationary job.
+        # Neither a transition nor another poll extends the original deadline.
+        if status != previous:
+            delay = 0.25
+        time.sleep(min(delay, remaining))
+        previous, delay = status, min(2.0, delay * 2)
 
 
 def _binding(item):
@@ -263,11 +272,12 @@ def _current_history(port, con, rows, history):
     return observations
 
 
-def _report(port, row, reply, item):
-    """Rebuild the selected prefix from the original jobs only. Never mint old tickets."""
+def _report(port, row, reply, item, history):
+    """Recheck this call's observations in the final transaction. Never mint old tickets."""
     turn, thread = row["turn"], row["thread"]
-    history = {}
-    if turn > 1:
+    if turn == 1:
+        history = {}
+    elif history is None:
         with _tx(port) as con:
             prior = _prefix(con, thread, turn - 1)
         history = _history(port, prior)
@@ -308,13 +318,13 @@ def _report(port, row, reply, item):
     return reply
 
 
-def _receive(port, row, wait, replayed):
+def _receive(port, row, wait, replayed, history=None):
     # The dispatch decision was already committed. Even if a subsequent
     # database read fails, keep the original lookup coordinates available.
     try:
         item = {} if row["busy"] else _poll(port, row, wait)
         reply = _collect(port, row, item, replayed)
-        return _report(port, row, reply, item)
+        return _report(port, row, reply, item, history)
     except Invalid:
         raise
     except Exception:
@@ -529,4 +539,9 @@ def run(port, *, stage=None, request_key=None, **data):
                     row = _get(con, request_key, turn)
         except Exception:
             pass  # Recover by exact original key. Never submit again.
-    return _receive(port, row, wait_seconds, bool(existing))
+    # Only the reservation winner has an accepted source from this call.
+    # Keep object identity for port.current; no observation crosses calls.
+    prior = None
+    if not existing and previous and (questions or turn == 2):
+        prior = {**checked, turn - 1: original}
+    return _receive(port, row, wait_seconds, bool(existing), prior)

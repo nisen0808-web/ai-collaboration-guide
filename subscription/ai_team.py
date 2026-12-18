@@ -2,21 +2,25 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, closing
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "core"))
 
-from coordinator import Coordinator, InputError, plan_work  # noqa: E402
+from coordinator import Coordinator, InputError, REVIEWABLE, plan_work  # noqa: E402
 from resource_inventory import inventory  # noqa: E402
-from ledger_privacy import ledger_permission_issue  # noqa: E402
+from ledger_privacy import checked_database, ledger_permission_issue  # noqa: E402
 from mcp_stdio import serve  # noqa: E402
 from claude.durable_claude import DurableClaudeAdapter as ClaudeAdapter  # noqa: E402
 from claude import durable_claude as claude_ledger  # noqa: E402
@@ -332,6 +336,95 @@ def reconcile(args: argparse.Namespace) -> int:
     return 0 if outcome == "released" else 1
 
 
+def _update_sample(data: Path) -> dict:
+    """Advisory only. No schema setup, worker probes, result claims or updates."""
+    with ExitStack() as stack:
+        def reader(path):
+            db = checked_database(path)
+            # A WAL reader can create or modify shared sidecars even in mode=ro.
+            # These ledgers normally use the default rollback journal.
+            with db.open("rb") as stream:
+                if stream.read(20)[18:20] != bytes((1, 1)):
+                    raise sqlite3.DatabaseError("unsupported journal")
+            con = stack.enter_context(closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0)))
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA query_only=ON")
+            return con
+
+        requests = reader(data / "requests.sqlite3")
+        claude = reader(data / "claude-jobs" / "jobs.sqlite3")
+        grok = reader(data / "grok-jobs.sqlite3")
+
+        def versions():
+            return tuple(db.execute("PRAGMA data_version").fetchone()[0] for db in (requests, claude, grok))
+
+        before = versions()
+        counts = {
+            "pending_reads": requests.execute("SELECT count(*) FROM result_reads").fetchone()[0],
+            "claude_slots": claude.execute("SELECT count(*) FROM jobs WHERE " + claude_ledger._BLOCKING_WHERE,
+                                           claude_ledger._BLOCKING_PARAMS).fetchone()[0],
+            "grok_slots": len(grok_ledger._Ledger._active_rows(grok)),
+            "pending_dispatches": 0, "unresolved": 0,
+        }
+        # A coordinator receipt stays queued until somebody fetches the result.
+        # A finished worker can therefore coexist with an old pending receipt.
+        # Require a matching job before relying on the slot checks above.
+        # Keep terminal history in SQLite. A late receipt conflict is not
+        # resolved by a terminal status on the first recorded job.
+        placeholders = ",".join("?" for _ in REVIEWABLE)
+        rows = requests.execute(f"""SELECT provider,status,task_id,job_id,reason FROM requests
+            WHERE reason='receipt_conflict' OR provider IS NULL OR status IS NULL OR NOT (
+                (provider='pair' AND status IN ('pair_registered','completed'))
+                OR (provider IN ('claude','grok') AND status IN ({placeholders})))""",
+                                tuple(REVIEWABLE)).fetchall()
+        for provider, status, task, job, reason in rows:
+            if provider not in ("claude", "grok") or reason == "receipt_conflict":
+                counts["unresolved"] += 1
+            elif status == "dispatching":
+                counts["pending_dispatches"] += 1
+            else:
+                found = False
+                if status in ("queued", "running", "submission_uncertain") and task and job:
+                    if provider == "claude":
+                        found = job == task and claude.execute("SELECT 1 FROM jobs WHERE id=?", (job,)).fetchone()
+                    else:
+                        key = hashlib.sha256(task.encode("utf-8")).hexdigest()
+                        found = grok.execute("SELECT 1 FROM jobs WHERE job_id=? AND task_key=?", (job, key)).fetchone()
+                if not found:
+                    counts["unresolved"] += 1
+        if before != versions():
+            return {"status": "busy", "reason": "ledger_changed"}
+        busy = any(counts.values())
+        return {"status": "busy" if busy else "observed_idle",
+                "reason": "pending_or_unresolved" if busy else None, **counts}
+
+
+def _update_check(args: argparse.Namespace) -> int:
+    """Wait outside the read-only connections. Never authorize a code change."""
+    start = time.monotonic()
+    delay = 1
+    try:
+        data = Path(args.data_dir).expanduser().resolve(strict=True)
+        while True:
+            try:
+                report = _update_sample(data)
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+                    raise
+                report = {"status": "busy", "reason": "ledger_busy"}
+            remaining = start + args.wait_seconds - time.monotonic()
+            if report["status"] != "busy" or remaining <= 0:
+                break
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 5)
+    except Exception as exc:
+        reason = "unsafe_ledger_permissions" if ledger_permission_issue(exc) else "ledger_unavailable"
+        report = {"status": "unknown", "reason": reason}
+    report["waited_seconds"] = round(time.monotonic() - start, 3)
+    print(json.dumps(report, sort_keys=True))
+    return int(report["status"] != "observed_idle")
+
+
 class _ExplicitGrokModel(argparse.Action):
     def __call__(self, parser, namespace, value, option_string=None):
         setattr(namespace, self.dest, value)
@@ -380,6 +473,10 @@ def parser() -> argparse.ArgumentParser:
     modes.add_parser("check-claude", parents=[common], help="Check Claude Code version and print options without login or a model request")
     login = modes.add_parser("login", parents=[common], help="Run a provider's official login")
     login.add_argument("provider", choices=("claude", "grok"))
+    update = modes.add_parser("update-check", allow_abbrev=False,
+                              help="Observe local slots and pending receipts without changing the service")
+    update.add_argument("--data-dir", default="~/.local-ai-team", help="Existing service state directory")
+    update.add_argument("--wait-seconds", type=int, default=0, help="Observe for up to 0 to 3600 seconds")
     recon = modes.add_parser("reconcile", parents=[common], allow_abbrev=False, help="List or carefully release stuck jobs")
     recon.add_argument("provider", choices=("claude", "grok"))
     recon.add_argument("--release", metavar="JOB_ID", help="Request release of one local slot")
@@ -411,6 +508,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
+    if args.mode == "update-check":
+        if not 0 <= args.wait_seconds <= 3600:
+            parser().error("--wait-seconds must be between 0 and 3600 seconds")
+        return _update_check(args)
     if args.mode == "plan":
         try:
             print(json.dumps(plan_work(args.objective, resources=args.resources), indent=2))

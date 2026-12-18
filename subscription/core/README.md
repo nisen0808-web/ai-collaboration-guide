@@ -55,7 +55,17 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.8.5
+## Tool behavior in MCP 0.8.6
+
+On a fresh independent pair, optional `collect_seconds` waits up to 30 seconds
+for the first completion signal. Reading a result still uses the original member key
+and normal receipt checks. Replay never collects again. The response keeps the
+dispatch snapshot separate from `early_results`. A stopped discussion alone grants
+no review decision. See [discussion](../DISCUSSION.md) for the explicit two-round option.
+
+Use `collab_status` with only `performance_only=true` for per-process aggregate
+method durations and task byte counts. These counters exclude host approval time
+and do not estimate billing. No prompts or request IDs are retained in counters.
 
 A pair member can be accepted only with a current review reference. If a
 successful receipt includes an exit code, it must be the integer zero. A
