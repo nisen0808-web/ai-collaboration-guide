@@ -505,6 +505,28 @@ def _mail_eligible(provider, adapter, response):
         quality, complete_success=response.get("truncated") is False)["client_record_verified"]
 
 
+def _expiry_item(conn, provider, key):
+    """One local observation in the caller's read transaction. No adapter or ticket."""
+    row = conn.execute("""SELECT task_id,job_id,status,reason,
+            EXISTS(SELECT 1 FROM result_reads WHERE request_key=r.request_key) AS pending
+        FROM requests r WHERE request_key=? AND provider=?""", (key, provider)).fetchone()
+    if not row:
+        return None
+    status, reason = row["status"], row["reason"]
+    # A confirmed prelaunch abort keeps the original local job ID. The
+    # coordinator already verified this before storing not_submitted.
+    prelaunch = reason == "worker_unavailable" or (provider == "grok" and reason == "state_write_failed")
+    handle_required = status != "not_submitted" or row["job_id"] is not None
+    if (status not in REVIEWABLE | {"queued", "running", "submission_uncertain"}
+            or reason in (_RECEIPT_CONFLICT, "already_submitted")
+            or (status == "not_submitted" and handle_required and not prelaunch)
+            or (handle_required and not _owns_job(conn, key, provider))):
+        status = "submission_uncertain"
+    return dict(provider=provider, request_key=key, task_id=row["task_id"], job_id=row["job_id"],
+                status=status, read_pending=bool(row["pending"]),
+                reason=reason if reason in SUBMIT_REASONS | POLL_ERRORS | {"truncated_output"} else None)
+
+
 class _MailPort:
     """Bridge host-reviewed turns to the existing single-job ledger."""
 
@@ -512,7 +534,12 @@ class _MailPort:
         self.core = core
         self.slots = slots
         self.db = core._db
+        self.read_db = core._read_db
         self.latest = None
+
+    @staticmethod
+    def snapshot(provider, key, conn):
+        return _expiry_item(conn, provider, key)
 
     @staticmethod
     def validate(text, recipients):
@@ -983,6 +1010,8 @@ class Coordinator:
         """Recover a single ordered workflow. Inspection never dispatches or accepts."""
         validate_request_key(request_key)
         inspect = stage == "inspect"
+        if inspect and extra.keys() == {"after_expiry"} and extra["after_expiry"] is True:
+            return self._expiry_snapshot(request_key, ordered=True)
         required = {"approved", "first_ref", "next_task"}
         if not (inspect and not extra):
             if (stage != "continue" or not required <= extra.keys() <= required | {"original_task"}
@@ -1362,8 +1391,101 @@ class Coordinator:
             raise InputError("invalid pair")
         return parent["status"], members
 
-    def snapshot(self, request_key: str) -> dict:
+    @staticmethod
+    def _expiry_stage(conn, row):
+        """Expose only original request keys and receipt state, never bodies or review references."""
+        key, provider = row["request_key"], row["provider"]
+
+        def member(name, original):
+            item = _expiry_item(conn, name, original)
+            if not item:
+                return dict(provider=name, status="submission_uncertain")
+            return {k: v for k, v in item.items() if k not in ("task_id", "job_id")}
+
+        if provider in PAIR_PROVIDERS:
+            reply = member(provider, key)
+        elif provider == "pair" and row["status"] in ("pair_registered", "completed"):
+            batch = row["task_id"]
+            members = {}
+            for name in PAIR_PROVIDERS:
+                link = conn.execute("""SELECT request_key,decision FROM pair_members
+                    WHERE batch_id=? AND provider=?""", (batch, name)).fetchone()
+                if not link or link["request_key"] != f"pair-{batch}-{name}":
+                    members[name] = dict(provider=name, status="submission_uncertain")
+                    continue
+                item = member(name, link["request_key"])
+                # Historical decisions still bind an existing exchange. A later
+                # receipt conflict blocks reuse, not recovery of that exchange.
+                if row["status"] == "completed" and link["decision"] in ("accepted", "rejected"):
+                    item["decision"] = link["decision"]
+                members[name] = item
+            reply = dict(status=row["status"], request_key=key, members=members)
+        else:
+            raise InputError("unknown receipt", code="request_key_conflict")
+        return {**reply, **continuation.guidance(reply, after_expiry=True)}
+
+    def _expiry_snapshot(self, key, *, ordered=False):
+        """Follow at most one registered successor, within a single read-only snapshot."""
+        validate_request_key(key)
+        with self._read_db(timeout=2) as conn:
+            def record(original):
+                return conn.execute("""SELECT r.request_key,r.provider,r.task_id,r.status,
+                        w.assignment,w.after_key,t.chain_plan
+                    FROM requests r LEFT JOIN work_assignments w USING(request_key)
+                    LEFT JOIN relay_receipts t USING(request_key)
+                    WHERE r.request_key=?""", (original,)).fetchone()
+
+            root = record(key)
+            if not root:
+                reply = {"status": "not_found"}
+                return {**reply, **continuation.guidance(reply, after_expiry=True)}
+            # Mail has its own binding and redaction rules. A pair member is
+            # never treated as an independent workflow.
+            if (conn.execute("SELECT 1 FROM pair_members WHERE request_key=?", (key,)).fetchone()
+                    or (conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mail_turns'").fetchone()
+                        and conn.execute("SELECT 1 FROM mail_turns WHERE client_key=?", (key,)).fetchone())):
+                raise InputError("use original workflow", code="invalid_assignment")
+            assignment = json.loads(root["assignment"]) if root["assignment"] else None
+            if assignment is not None:
+                _roles(assignment)
+            if ordered and (not assignment or assignment["sequence"] != "grok_first"
+                            or root["provider"] != "grok" or root["after_key"] is not None
+                            or root["chain_plan"] is not None):
+                raise InputError("not an ordinary ordered root", code="invalid_assignment")
+            reply = self._expiry_stage(conn, root)
+            link = conn.execute("SELECT request_key FROM work_assignments WHERE after_key=?", (key,)).fetchone()
+            if not link:
+                return reply
+            # A later stage exists only by a durable link. Do not guess its
+            # key or look for a recent task with similar text.
+            child = record(link["request_key"])
+            valid = (root["after_key"] is None and child and assignment
+                     and root["assignment"] == child["assignment"] and child["after_key"] == key)
+            if valid and root["provider"] == "pair":
+                valid = (root["status"] == "completed" and child["provider"] == "pair"
+                         and child["request_key"] == discussion.exchange_key(key)
+                         and all(m.get("decision") == "accepted" and m.get("request_key") and conn.execute(
+                             "SELECT 1 FROM discussion_points WHERE request_key=?", (m["request_key"],)
+                         ).fetchone() for m in reply["members"].values()))
+            elif valid:
+                valid = (assignment["providers"] == [root["provider"], child["provider"]]
+                         and (root["chain_plan"] is None or child["request_key"] ==
+                              "handoff-" + hashlib.sha256(key.encode()).hexdigest()[:40]))
+            if valid:
+                reply["successor"] = self._expiry_stage(conn, child)
+            else:
+                reply["successor"] = {"status": "submission_uncertain", "resubmit": False}
+            # This stage was already used. Do not suggest reviewing it for
+            # a second handoff, even if the successor record is damaged.
+            reply["continuation"]["review"] = []
+            return reply
+
+    def snapshot(self, request_key: str, *, after_expiry: bool = False) -> dict:
         """Read only the last saved receipts, without adapter calls or output."""
+        if type(after_expiry) is not bool:
+            raise InputError("invalid expiry mode")
+        if after_expiry:
+            return self._expiry_snapshot(request_key)
         with self._read_db(timeout=2) as conn:
             state, members = self._batch_rows(conn, request_key)
             assignment = self._assignment(conn, request_key)

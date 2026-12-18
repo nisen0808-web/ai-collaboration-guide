@@ -1,11 +1,15 @@
-# Codex + Claude + Grok 本机协作 · 0.8.2 测试版
+# Codex + Claude + Grok 本机协作 · 0.8.3 测试版
 
 [![客户端离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml)
 [![API 示例离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml)
 
-**[下载 0.8.2 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.8.2.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.8.2/subscription/CODEX_SETUP.md) · [版本源码](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.8.2) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.8.2/subscription/EVIDENCE.md)
+**[下载 0.8.3 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.8.3.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.8.3/subscription/CODEX_SETUP.md) · [版本源码](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.8.3) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.8.3/subscription/EVIDENCE.md)
 
-**0.8.2 的[三方信箱](subscription/MAILBOX.md)能自动选人、按授权接力并汇总回复。** 你可以直接在 Codex 里说
+**忘了点批准，回原聊天说“继续”。** 0.8.3 增加了[审批过期后的进度恢复](subscription/RESUME.md)。例如，Grok 已交回核对结果，转给 Claude 的批准过期了。Codex 会先按原编号查进度，保留已核实的结果，跳过受阻的转交，继续完成能独立做的部分。即使查不到记录，也不会自动重派。
+
+需要加载同版服务和协作规则。审批由聊天客户端控制。“继续”只恢复进度，不能代替批准、消除弹窗或唤醒已停止的聊天。
+
+**[三方信箱](subscription/MAILBOX.md)能自动选人、按授权接力并汇总回复。** 你可以直接在 Codex 里说
 
 > 用信箱核对 5 盒、每盒 12 支一共多少支。Claude 和 Grok 都能看这道题，谁先答由你选。如果需要另一家接着算，允许转交数量原句，问平分给 4 组每组几支。最多两封，最后给我每家结论和总结果。
 
@@ -15,7 +19,7 @@ Codex 先问一家，核对回信和执行记录。确有必要且原授权允�
 
 **[一家受限时继续工作](subscription/README.md#协作者受限时如何继续)。** Claude 或 Grok 忙碌、超时或回答不完整时，Codex 跳过受影响的步骤，继续核对另一家的结果。两家都不可用时，Codex 根据已有授权和能独立核实的资料完成可做的部分。无需仅因协作者缺席再次确认。
 
-**[断线自动续接](subscription/RESUME.md)**。 如果原任务安排 Grok 先读、Claude 后写，原聊天恢复执行后，Codex 会按原请求键找回结果。核验内容和授权后，缺少第二步才继续。Claude 已有回执就直接查原单，提交不明不重发。需要加载本版协作规则。离线期间不会自行启动聊天。
+**[普通断线续接](subscription/RESUME.md)**。如果原任务安排 Grok 先读、Claude 后写，连接恢复后先查原单。只有原授权仍有效、内容已核实且没有第二步记录时，才可继续交接。Claude 已有回执就只跟踪原单。审批过期时按上面的规则处理。
 
 **支持[自动接力和论据交换](subscription/DISCUSSION.md)。** 说“先核对这些数字，再让另一家检查结论”，Codex 可以把已核实的观点和最多三条获准的依据交给下一家，不用你复制回答。说“重大决策，要不要迁到云上，权衡利弊”，会建议第四级讨论，两家先独立判断，必要时再互相质疑一次。
 
@@ -29,9 +33,11 @@ Codex 先问一家，核对回信和执行记录。确有必要且原授权允�
 
 [三套可选资源的安装与实测](subscription/RESOURCES.md) · [5 秒动画示例](examples/media-demo/) · [并行开发、独立后台与通知](subscription/README.md#并行开发和完成通知)
 
-**验证范围**。Windows 离线测试共 896 项，870 项通过、26 项按环境跳过。用模拟客户端跨进程验证了选人、恢复和接力，12 轮并发测试没有重复投递。尚未在新聊天里跑完新版信箱的两家真实收发，也未验证实际弹窗次数。详见[本版记录](subscription/EVIDENCE.md)。自动分工预览不派单。真实发送会使用对应账号的额度。信箱默认最多发两次，完整两轮讨论最多四次。
+**验证范围**。Windows 离线测试共 915 项，889 项通过、26 项按环境跳过。使用模拟客户端连续做了 5 轮跨进程恢复测试。每轮恢复两次，均未重复派单或改写账本，随后能按原编号取回回答。未用真实账号测试审批过期，也未测量弹窗次数。详见[本版验证记录](subscription/EVIDENCE.md)。
 
-复现本版请使用上面的 ZIP 或检出 `v0.8.2`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
+自动分工预览不派单。真实发送会使用对应账号的额度。信箱默认最多发两次，完整两轮讨论最多四次。
+
+复现本版请使用上面的 ZIP 或检出 `v0.8.3`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
 
 把仓库链接和下面的[配置说明](#直接交给你的-codex)发给你电脑上的 Codex。配置完成后，你只需说明想拿到什么结果。**按任务选组长、自动分工。** 小事直接答，需要一项专长就找一家，复杂项目再让三家配合。
 
@@ -49,7 +55,7 @@ Codex 先问一家，核对回信和执行记录。确有必要且原授权允�
 请在这台电脑上帮我配置 Codex、Claude 和 Grok 协作。
 仓库 https://github.com/nisen0808-web/ai-collaboration-guide
 
-请使用固定标签 v0.8.2 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
+请使用固定标签 v0.8.3 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
 先检查已有协作服务、在途任务和规则。如已有服务，先核对版本，不要重复注册。
 将完整源码放在我同意长期保留的目录，不要覆盖正在使用的版本。
 缺少软件时，请从官方渠道指导我安装。
@@ -276,7 +282,7 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 | `collab_resume` | 在原聊天按原键恢复先读后写任务，核实前序结果和授权后才继续。 |
 | `collab_workspace` | 取回两份完整原结果后，校验文件并合并预览。 |
 | `collab_submit` | 单家工作或按顺序分步提交。带分工的第二步需要上一步核对后的回执。 |
-| `collab_snapshot`、`collab_check` | 前者只读批次快照，后者查看单个请求的已存状态。两者都可能滞后。 |
+| `collab_snapshot`、`collab_check` | 前者默认查看批次，审批过期时也可按原键找回单家或接力进度。后者查看单个请求的已存状态。两者都可能滞后。 |
 | `collab_result` | 按供应商和子请求标识取回原任务的最新结果，不重新派单。 |
 | `collab_review_and_finish` | 两项任务都有明确的最终状态，且核对后至少采纳一份回答时，凭最新回执合并记录两项决定。原失败状态仍保留。 |
 
@@ -289,6 +295,7 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 | 新聊天没调用两家 | 先看任务层级。一级直接答、二级只用一家。若三级或四级协作未生效，检查连接版本、已加载的规则、项目覆盖文件和可用状态。其他设备不会仅靠链接获得本机权限。 |
 | 终端能登录，Codex 中连不上 | 若网络依赖代理，按[代理设置](subscription/CODEX_SETUP.md#代理设置)检查服务的 `env_vars`。登录成功不能证明后台进程也收到了代理变量。 |
 | 查进度也弹审批 | 查已存状态用 `collab_check` 或 `collab_snapshot`。取最新回答用 `collab_result`，它会更新本机记录。宿主决定是否提示。 |
+| 提示 “That approval request is no longer active” | 回到原聊天说“继续”。让 Codex [只查原记录](subscription/RESUME.md)，不要把任务粘到新聊天重发。 |
 | 一家卡住、限流或登录失败 | 继续完成能做的部分，保留另一家的结果，标出缺席方。`submission_uncertain` 表示仍无法确认，不代表请求没发出去。 |
 | 客户端已退出，但回答为空、被截断或拒答 | 查看原请求的 `collab_result`。保留能读到的内容，`incomplete` 和 `refused` 都不能作为完整答案验收。不要自动重发。 |
 | 升级后出现 `unsafe_ledger_permissions` | 先等任务结束，备份并检查[旧账本及目录权限](subscription/README.md#结果与隐私)。保留原账本和辅助文件。 |
@@ -300,7 +307,7 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 
 - **从 0.4.x 或 0.5.x 升级**。等任务结束，保留原服务名和数据目录，把原启动命令指向新版 `subscription/ai_team.py`。如需新增资源，在原 `serve` 参数中增加 `--resources-dir` 和目录绝对路径，合并[通用规则](subscription/CODEX_GLOBAL_RULES.md)并重新加载。用 `collab_plan` 查看 `resource_plan`。不要重新派发旧任务，也不要为此再注册一套服务。
 
-- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.8.2`。本服务列出 15 个工具，包括 `collab_mailbox`、`collab_resume`、`collab_chain` 和 `collab_discuss`。在原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，保留自己的设置。旧请求继续按原标识查询，不必重新注册或重发。
+- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.8.3`。本服务列出 15 个工具，包括 `collab_mailbox`、`collab_resume`、`collab_chain` 和 `collab_discuss`。在原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，保留自己的设置。旧请求继续按原标识查询，不必重新注册或重发。
 - **升级前**，先在独立目录检查新版。等在途任务安全结束，备份现有配置，核对服务指向的代码、模型参数、数据目录与规则，再更新原连接并重载。保留原账本，避免两套服务同时派单。
 - **停用前**，等在途任务结束。只移除自己选择添加的协作规则，再在 Codex 中停用对应的 MCP 连接。保留其他服务和指令。注册仍指向源码目录时不要直接删除目录。[Codex MCP 管理](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 

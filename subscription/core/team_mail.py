@@ -13,8 +13,9 @@ import uuid
 import unicodedata
 
 if __package__:
-    from . import discussion, discussion_route, mail_progress, mail_routing
+    from . import continuation, discussion, discussion_route, mail_progress, mail_routing
 else:
+    import continuation
     import discussion
     import discussion_route
     import mail_progress
@@ -37,6 +38,9 @@ SCHEMA = {
     "properties": {
         "stage": {"type": "string", "enum": ["send", "read", "forward"]},
         "request_key": {"type": "string", "pattern": "^" + _KEY + "$"},
+        "after_expiry": {"type": "boolean", "enum": [True],
+                         "description": "read only, with the original key and no other options. "
+                                        "Return saved progress without polling, forwarding or renewing approval."},
         "message": {"type": "string", "minLength": 1, "maxLength": 4000},
         "recipients": {"type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": True,
                        "items": {"type": "string", "enum": list(PARTIES)},
@@ -59,6 +63,8 @@ DESCRIPTION = (
     "recipients and optional max_hops (default 2). Use auto_select=true if no first member is specified. "
     "For an authorized relay, precommit max_hops-1 follow-up questions in relay_messages. "
     "read: same key and optional turn. Check progress and summary inline. "
+    "After approval expires, use read with only the original key and after_expiry=true. "
+    "Do not retry the expired action. Continue independent work. "
     "On handoff, verify scope, execution and reply, then automatically use forward with the original "
     "relay_messages[turn-1] as message and a necessary exact excerpt. No user re-question within scope. "
     "After checking the original result, scope and recipient, forward: key, source turn, "
@@ -345,8 +351,66 @@ def _collect(port, row, wait, replayed):
     return reply
 
 
-def run(port, *, stage=None, request_key=None, wait_seconds=0, **data):
+def _saved_turn(port, con, row):
+    """Expose only ledger state. Never turn an unanswered reservation into a fresh send."""
+    item = dict(request_key=row["thread"], turn=row["turn"], provider=row["provider"],
+                status="submission_uncertain", mailbox_verified=False)
+    saved = port.snapshot(row["provider"], row["client_key"], con)
+    if row["busy"]:
+        if saved or row["binding"] is not None:
+            return item
+        return dict(item, status="not_submitted", reason="provider_busy")
+    if (not saved or saved.get("provider") != row["provider"]
+            or saved.get("request_key") != row["client_key"]
+            or row["binding"] is not None and row["binding"] != _binding(saved)):
+        return item
+    if saved.get("read_pending"):
+        return dict(item, read_pending=True)
+    item["status"] = saved["status"]
+    if saved.get("reason"):
+        item["reason"] = saved["reason"]
+    return item
+
+
+def _after_expiry(port, thread):
+    # _tx creates tables and _receive refreshes jobs and issues tickets. Neither
+    # belongs in recovery after an approval expired, even on a brand new ledger.
+    with port.read_db(timeout=2) as con:
+        exists = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mail_turns'").fetchone()
+        rows = [] if not exists else [dict(row) for row in con.execute("""
+            SELECT thread, turn, provider, max_hops, client_key, busy, binding
+            FROM mail_turns WHERE thread=? ORDER BY turn LIMIT 9""", (thread,))]
+        if not rows:
+            reply = {"status": "not_found"}
+            return {**reply, **continuation.guidance(reply, after_expiry=True)}
+        observations = {}
+        for turn, row in enumerate(rows, 1):
+            if (type(row["turn"]) is not int or row["turn"] != turn or row["provider"] not in PARTIES
+                    or type(row["max_hops"]) is not int or not turn <= row["max_hops"] <= 8
+                    or row["busy"] not in (0, 1) or not isinstance(row["client_key"], str)
+                    or not re.fullmatch(r"mb-[a-f0-9]{32}", row["client_key"])):
+                raise Invalid("mail_stale")
+            observations[turn] = _saved_turn(port, con, row)
+
+    # Result bodies are stored by the original client, not by this ledger.
+    # A saved success alone cannot populate an excerpt or a verified final reply.
+    view = mail_progress.progress(rows, observations, latest_turn=len(rows))
+    for entry in view["progress"]["turns"]:
+        entry["status"] = observations[entry["turn"]]["status"]
+    latest = observations[len(rows)]
+    advice = continuation.guidance(latest, after_expiry=True)
+    advice["continuation"]["review"] = []  # No verified text or handoff in a passive read.
+    return {**latest, **view, **advice}
+
+
+def run(port, *, stage=None, request_key=None, **data):
     """One host call can submit and collect, but never start two provider tasks."""
+    if "after_expiry" in data:
+        if stage != "read" or data.pop("after_expiry") is not True or data:
+            raise Invalid()
+        _args(stage, request_key, 0, data)
+        return _after_expiry(port, request_key)
+    wait_seconds = data.pop("wait_seconds", 0)
     _args(stage, request_key, wait_seconds, data)
     if stage == "read":
         with _tx(port) as con:

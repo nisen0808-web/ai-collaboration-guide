@@ -76,7 +76,7 @@ def _limitation(item: dict) -> str | None:
     return None
 
 
-def guidance(reply: dict) -> dict:
+def guidance(reply: dict, *, after_expiry=False) -> dict:
     """Only provider labels and fixed codes. A skipped uncertain job still needs tracking."""
     skip, track, review = {}, [], []
     hint = {"host_action": "continue_independent", "skip": skip, "track_original": track,
@@ -86,12 +86,17 @@ def guidance(reply: dict) -> dict:
             if reason := unavailable(observation):
                 skip[name] = reason
         hint["remaining"] = [name for name in reply["providers"] if name not in skip]
-    elif reply.get("status") != "completed":
+    elif reply.get("status") != "completed" or after_expiry:
         for name, item in reply.get("members", {reply.get("provider"): reply}).items():
             if name not in ("claude", "grok"):
                 continue
             status = item.get("status")
-            if reason := _limitation(item):
+            if after_expiry and reply.get("status") == "completed" and not (
+                    item.get("read_pending") or item.get("status") == "submission_uncertain"):
+                continue
+            if after_expiry and item.get("read_pending"):
+                skip[name] = "read_pending"
+            elif reason := _limitation(item):
                 skip[name] = reason
             elif status == "succeeded" and not item.get("decision"):
                 review.append(name)
@@ -99,4 +104,9 @@ def guidance(reply: dict) -> dict:
                     or item.get("handoff_issue") == "evidence_pending"
                     or item.get("needs_fresh_read") or item.get("read_pending")):
                 track.append(name)
+    if after_expiry:
+        # A host approval is external to the ledger. Even an absent receipt
+        # is not evidence that a previous submission can safely be repeated.
+        return {"after_expiry": True, "source": "ledger_only", "refreshed": False, "resubmit": False,
+                "continue_independent": True, "continuation": hint}
     return {"continuation": hint} if skip else {}

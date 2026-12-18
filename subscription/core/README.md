@@ -55,7 +55,15 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.8.2
+## Tool behavior in MCP 0.8.3
+
+On explicit host approval expiry, use the original key and `after_expiry=true`
+with `collab_snapshot` (single, pair, chain or discussion), `collab_resume`
+(`inspect` only, ordinary Grok-first root), or `collab_mailbox` (`read` only,
+no other options). These queries never poll providers, write decisions, issue
+handoff references or submit jobs. Check individual receipts and any linked
+`successor`. An absent receipt does not prove the request was never sent.
+Continue independent work within scope. Never retry the expired action.
 
 For short, authorized exchanges, use [`collab_mailbox`](../MAILBOX.md).
 The current Codex chat hosts the conversation. `send` contacts the first

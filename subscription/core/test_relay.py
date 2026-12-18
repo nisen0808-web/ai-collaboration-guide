@@ -55,6 +55,46 @@ class RelayTests(unittest.TestCase):
             approval[p+"_evidence"] = [p+"-count", p+"-rate"]
         return dict(**args, **approval, approved=True, stage="exchange", codex_view="estimate")
 
+    def test_expiry_finds_chain_without_repeating_handoff(self):
+        approved = self.first()
+        key = self.open["request_key"]
+        before = self.call("snapshot", request_key=key, after_expiry=True)
+        self.assertNotIn("successor", before)
+        self.assertNotIn(approved["first_ref"], str(before))
+        accepted = self.call("chain", **approved)
+        for adapter in self.adapters.values():
+            adapter.reset_mock()
+        recovered = self.call("snapshot", request_key=key, after_expiry=True)
+        self.assertEqual(recovered["successor"]["request_key"], accepted["request_key"])
+        self.assertEqual(recovered["successor"]["provider"], "claude")
+        self.assertFalse(recovered["successor"]["resubmit"])
+        self.assertEqual(self.call("resume", request_key=key, stage="inspect", after_expiry=True),
+                         {"error": "invalid_assignment"})
+        for adapter in self.adapters.values():
+            self.assertFalse(adapter.mock_calls)
+
+    def test_expiry_after_exchange_recovers_both_rounds_by_opening_key(self):
+        approved = self.pair()
+        exchange = self.call("discuss", **approved)
+        queued_pair(self.core, exchange["request_key"])
+        for adapter in self.adapters.values():
+            adapter.reset_mock()
+        root = self.call("snapshot", request_key=approved["request_key"], after_expiry=True)
+        self.assertEqual(root["status"], "completed")
+        child = root["successor"]
+        self.assertEqual(child["request_key"], exchange["request_key"])
+        self.assertEqual(set(child["continuation"]["track_original"]), set(self.adapters))
+        self.assertNotIn("review_ref", str(root))
+        with self.core._db() as conn:
+            conn.execute("UPDATE requests SET reason='receipt_conflict' WHERE request_key=?",
+                         (root["members"]["grok"]["request_key"],))
+        late = self.call("snapshot", request_key=approved["request_key"], after_expiry=True)
+        self.assertEqual(late["members"]["grok"]["decision"], "accepted")
+        self.assertEqual(late["continuation"]["skip"], {"grok": "submission_uncertain"})
+        self.assertEqual(late["successor"], child)
+        for adapter in self.adapters.values():
+            self.assertFalse(adapter.mock_calls)
+
     def test_restrictions_checked_at_submission_without_trusting_a_plan(self):
         p = self.call("plan", objective="多轮讨论扩容")
         for text in ("只交给 Claude", "让 Grok 回避", "严禁发送给外部", "only send to Claude",

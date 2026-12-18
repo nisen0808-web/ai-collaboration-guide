@@ -50,6 +50,92 @@ class ContinuationTests(unittest.TestCase):
                 slot.release()
         return self.call("snapshot", request_key="batch")
 
+    def expired(self, key="batch"):
+        result = self.call("snapshot", request_key=key, after_expiry=True)
+        self.assertFalse(result["refreshed"])
+        self.assertFalse(result["resubmit"])
+        self.assertTrue(result["continue_independent"])
+        self.assertEqual(result["source"], "ledger_only")
+        for field in ("private", "job_id", "review_ref", "task_id", "digest", "output", "handoff"):
+            self.assertNotIn(field, str(result))
+        return result
+
+    def test_expiry_before_reservation_is_not_evidence_of_non_submission(self):
+        self.call("submit", provider="grok", task="not the same task", request_key="other")
+        self.grok.reset_mock()
+        with self.core._read_db(timeout=1) as conn:
+            self.assertEqual(self.expired()["status"], "not_found")
+            self.assertEqual(self.expired()["status"], "not_found")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 1)
+        for adapter in self.adapters.values():
+            self.assertFalse(adapter.mock_calls)
+
+    def test_expiry_single_after_lost_receipt_never_reopens_or_refreshes(self):
+        self.grok.submit.side_effect = RuntimeError("private error")
+        self.call("submit", provider="grok", task="private question", request_key="one")
+        self.core = Coordinator(self.db, self.adapters)
+        one = self.expired("one")
+        self.assertEqual(one, self.expired("one"))
+        self.assertEqual(one["status"], "submission_uncertain")
+        self.assertEqual(one["continuation"]["track_original"], ["grok"])
+        self.assertEqual(one["continuation"]["skip"], {"grok": "submission_uncertain"})
+        self.grok.submit.assert_called_once()
+        self.grok.find_job.assert_not_called()
+        self.grok.poll.assert_not_called()
+
+    def test_expiry_during_poll_does_not_offer_review(self):
+        self.call("submit", provider="claude", task="question", request_key="one")
+        self.call("result", provider="claude", request_key="one")
+        with self.core._db() as conn:
+            conn.execute("INSERT INTO result_reads VALUES ('one','private')")
+        hint = self.expired("one")["continuation"]
+        self.assertEqual(hint["skip"], {"claude": "read_pending"})
+        self.assertEqual(hint["review"], [])
+        self.assertEqual(hint["track_original"], ["claude"])
+        self.claude.poll.assert_called_once()
+
+    def test_expiry_after_pair_review_preserves_decisions(self):
+        pair = self.settled_pair()
+        ids = {p: m["request_key"] for p, m in pair["members"].items()}
+        answers = {p: self.call("result", provider=p, request_key=k) for p, k in ids.items()}
+        self.assertEqual(set(self.expired()["continuation"]["review"]), set(ids))
+        self.call("review_and_finish", request_key="batch", claude_decision="accepted",
+                  claude_ref=answers["claude"]["review_ref"], grok_decision="rejected")
+        saved = self.expired()
+        self.assertEqual(saved["status"], "completed")
+        self.assertEqual(saved["members"]["claude"]["decision"], "accepted")
+        self.assertEqual(saved["members"]["grok"]["decision"], "rejected")
+        self.assertEqual(saved["continuation"]["review"], [])
+        self.assertEqual(saved, self.expired())
+        for adapter in self.adapters.values():
+            adapter.submit.assert_called_once()
+            adapter.poll.assert_called_once()
+
+    def test_expiry_damaged_peer_or_partial_reservation_keeps_the_other_receipt(self):
+        pair = self.settled_pair()
+        ids = {p: m["request_key"] for p, m in pair["members"].items()}
+        self.call("result", provider="grok", request_key=ids["grok"])
+        for query in ("UPDATE requests SET status='dispatching', job_id=NULL",
+                      "UPDATE requests SET status='succeeded', reason='private'",
+                      "DELETE FROM requests", "DELETE FROM pair_members"):
+            with self.core._db() as conn:
+                conn.execute(query + " WHERE request_key=?", (ids["claude"],))
+            saved = self.expired()
+            self.assertEqual(saved["members"]["claude"]["status"], "submission_uncertain")
+            self.assertEqual(saved["continuation"]["review"], ["grok"])
+            self.assertEqual(saved["members"]["grok"]["request_key"], ids["grok"])
+        self.claude.poll.assert_not_called()
+
+    def test_expiry_rejects_ambiguous_flags_or_member_as_root(self):
+        key = self.settled_pair()["members"]["grok"]["request_key"]
+        for flag in (False, 1, "true", None):
+            self.call("snapshot", request_key="batch", after_expiry=flag, rejected=True)
+        self.call("snapshot", request_key="batch", after_expiry=True, approved=True, rejected=True)
+        self.call("snapshot", request_key=key, after_expiry=True, rejected=True)
+        self.call("resume", request_key="batch", stage="inspect", after_expiry=True, rejected=True)
+        self.call("submit", provider="grok", task="task", request_key="new", after_expiry=True, rejected=True)
+        self.grok.submit.assert_called_once()
+
     def test_status_uses_actual_adapter_capacity_shapes_not_unknown_quota(self):
         self.claude.status.return_value = dict(local_active=0, local_limit=1, ready=None)
         self.grok.status.return_value = dict(local_available_slots=1, official_quota_verified=False)

@@ -162,6 +162,9 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(coordinator.get("request-key")["reason"], "state_write_failed")
             self.assertEqual(coordinator.wait("request-key").get("error"), "not_submitted")
             self.assertEqual(coordinator.get("request-key")["job_id"], result["job_id"])
+            saved = coordinator.snapshot("request-key", after_expiry=True)
+            self.assertEqual(saved["status"], "not_submitted")
+            self.assertEqual(saved["continuation"]["track_original"], [])
         finally:
             sys.path.remove(package_root)
 

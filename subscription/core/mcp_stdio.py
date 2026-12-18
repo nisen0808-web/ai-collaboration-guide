@@ -83,7 +83,10 @@ _CHAIN = {
     "point": _DISCUSS["claude_point"], "evidence": _EVIDENCE,
 }
 _CHAIN_REQUIRED = ["stage", "request_key", "topic", "first_provider", "next_task"]
+_EXPIRY = {"type": "boolean", "const": True,
+           "description": "Only after approval expired. Read saved progress by original key, never retry."}
 _RESUME = {
+    "after_expiry": _EXPIRY,
     "stage": {"type": "string", "enum": ["inspect", "continue"]},
     "request_key": {**_KEY, "description": "Original ordinary Grok-first request key from this chat."},
     "approved": {**_DISCUSS["approved"], "description": "Confirm review and permission for this Claude task."},
@@ -98,7 +101,9 @@ TOOLS = [
      "inputSchema": team_mail.SCHEMA},
     {"name": "collab_resume",
      "description": ("Recover only this chat's original Grok-first collab_submit. Inspect by request_key "
-                     "alone after interruption. If second_exists, read that Claude key. Otherwise check "
+                     "alone after interruption. On approval expiry use inspect with after_expiry=true "
+                     "for ledger-only progress and any existing successor. Do not continue that action. "
+                     "For ordinary recovery, if second_exists, read that Claude key. Otherwise check "
                      "Grok collab_result, complete sources, client model and effort, content and permission. "
                      "Continue only once with approved=true, first_ref, authorized full next_task and, "
                      "if needs_original_task, original_task. Never retry or use for chains or pairs."),
@@ -191,10 +196,11 @@ TOOLS = [
          "independent": {"type": "boolean", "const": True}},
          "required": ["claude_task", "grok_task", "request_key", "independent"], "additionalProperties": False}},
     {"name": "collab_snapshot",
-     "description": ("Read stored pair status without polling providers. It may be stale. Use each "
-                     "member's provider and request_key with collab_result for current output."),
+     "description": ("Read stored pair status without polling providers. After an expired approval use "
+                     "after_expiry=true with the original single, pair, chain or discussion key. "
+                     "Check successor if present. No output, dispatch or approval. Status may be stale."),
      "annotations": {"readOnlyHint": True, "openWorldHint": False},
-     "inputSchema": {"type": "object", "properties": {"request_key": _PAIR_KEY},
+     "inputSchema": {"type": "object", "properties": {"request_key": _KEY, "after_expiry": _EXPIRY},
                      "required": ["request_key"], "additionalProperties": False}},
     {"name": "collab_check",
      "description": ("Read a stored local receipt, including job identifiers, without polling adapters. "
@@ -304,6 +310,9 @@ def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=No
         return core.submit_pair(**arguments, slots=submit_slots)
     if name == "collab_snapshot" and set(arguments) == {"request_key"}:
         return core.snapshot(**arguments)
+    if (name == "collab_snapshot" and arguments.keys() == {"request_key", "after_expiry"}
+            and arguments["after_expiry"] is True):
+        return core.snapshot(**arguments)
     if name == "collab_review_and_finish":
         expected = {"request_key", "claude_decision", "grok_decision"}
         for provider in PAIR_PROVIDERS:
@@ -351,7 +360,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}, "logging": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.8.2"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.8.3"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Use resource_plan in addition to roles. Consult only relevant local references "
@@ -392,6 +401,11 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "Use collab_submit_pair only for independent tasks. Read collab_snapshot with the "
                           "pair key and collab_result with each member key. Review actual final output before "
                           "accepting it via collab_review_and_finish. "
+                          "If the host reports approval expiry, skip the blocked step. On resuming in the same chat "
+                          "look up only the original request_key with after_expiry=true via collab_snapshot, "
+                          "collab_resume inspect for ordered Grok-first work, or collab_mailbox read for mail. "
+                          "This overrides ordinary handoff and closure instructions. Follow any saved successor. "
+                          "Resuming is not approval. Never retry the expired action, even if no record exists. "
                           "On any limitation follow continuation: skip only the affected step. Continue independent "
                           "work from authorized, verified inputs without asking just because a member is unavailable. "
                           "Only before any submission, for ordinary independent parallel tasks, replan the remaining "
@@ -412,7 +426,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             result = {"tools": TOOLS}
         elif method == "tools/call":
             output = _tool_call(core, params.get("name"), params.get("arguments", {}), submit_slots=submit_slots)
-            if params.get("name") in ("collab_submit", "collab_check", "collab_result",
+            if not output.get("after_expiry") and params.get("name") in ("collab_submit", "collab_check", "collab_result",
                                       "collab_resume", "collab_chain"):
                 output = {**output, **continuation.guidance(output)}
             result = {"content": [{"type": "text", "text": json.dumps(output, ensure_ascii=True)}],
@@ -582,7 +596,11 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
                     arguments = params.get("arguments", {}) if isinstance(params, dict) else {}
                     provider = arguments.get("provider") if isinstance(arguments, dict) else None
                     tool_name = params.get("name") if isinstance(params, dict) else None
-                    if tool_name == "collab_wait":
+                    if (isinstance(arguments, dict) and arguments.keys() == {"stage", "request_key", "after_expiry"}
+                            and arguments["after_expiry"] is True and (tool_name, arguments["stage"]) in (
+                                ("collab_resume", "inspect"), ("collab_mailbox", "read"))):
+                        slots = control_slots
+                    elif tool_name == "collab_wait":
                         slots = wait_slots
                     elif tool_name == "collab_mailbox":
                         slots = mail_slots

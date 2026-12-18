@@ -65,6 +65,27 @@ class ResumeTests(unittest.TestCase):
             self.assertNotIn(private, str(reply))
         return reply["structuredContent"]["error"]
 
+    def test_expired_inspect_never_polls_or_issues_a_handoff(self):
+        self.start()
+        args = dict(stage="inspect", request_key="first", after_expiry=True)
+        first = self.core.resume(**args)
+        self.assertEqual(first["continuation"]["track_original"], ["grok"])
+        self.grok.poll.assert_not_called()
+        approved = self.approved()
+        saved = self.core.resume(**args)
+        self.assertNotIn(approved["first_ref"], str(saved))
+        self.assertNotIn("successor", saved)
+        self.assertFalse(saved["resubmit"])
+        self.assertEqual(self.rejected(**approved, after_expiry=True), "invalid_arguments")
+        self.claude.submit.assert_not_called()
+        child = self.core.resume(**approved)
+        self.restart()
+        restored = handle(self.core, self.request(**args))["result"]["structuredContent"]
+        self.assertEqual(restored["successor"]["request_key"], child["request_key"])
+        self.assertEqual(restored["successor"]["continuation"]["track_original"], ["claude"])
+        self.assertNotIn(ANSWER, str(restored))
+        self.claude.submit.assert_called_once()
+
     def test_inspect_read_and_resume_across_restarts_without_retaining_content(self):
         self.assertEqual(self.inspect()["state"], "not_found")
         self.start()
@@ -173,6 +194,10 @@ class ResumeTests(unittest.TestCase):
         child = self.inspect()
         self.assertEqual(child["request_key"], "custom-existing")
         self.assertEqual(child["status"], "submission_uncertain")
+        saved = self.core.resume(request_key="first", stage="inspect", after_expiry=True)
+        self.assertEqual(saved["continuation"]["review"], [])
+        self.assertEqual(saved["successor"]["request_key"], child["request_key"])
+        self.assertEqual(saved["successor"]["status"], child["status"])
         self.assertTrue(self.core.resume(**args)["replayed"])
         self.claude.submit.assert_not_called()
         self.grok.poll.assert_called_once()
