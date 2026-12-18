@@ -55,7 +55,14 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.9.0
+## Tool behavior in MCP 0.9.1
+
+For a new self-contained offline check, `provider="auto"` requires explicit eligibility of both members.
+No automatic fallback, attached materials, named roles or existing handoff may be supplied.
+An original request key keeps its recipient. When both members have signalled completion, bounded
+concurrent result reads return any matching original replies. A slow read may still complete later.
+Use only the original key. See [usage](../README.md) for digest references, missing originals,
+current timeline previews, per-phase observations and coverage of provider counters.
 
 On a fresh independent pair, optional `collect_seconds` waits up to 30 seconds
 for the first completion signal. Reading a result still uses the original member key

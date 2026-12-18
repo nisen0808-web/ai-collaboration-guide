@@ -978,7 +978,7 @@ class Coordinator:
                              (request_key, _canonical(assignment), after_key))
             conn.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'dispatching', NULL, NULL)",
                          (request_key, digest, task_id, provider))
-            collab_perf.mark(conn, provider, task_id, "start", task=task)
+            collab_perf.mark(conn, provider, task_id, "start", task=task, context="")
         receipt = self._dispatch(provider, task, request_key, task_id)
         if assignment is not None:
             receipt["assignment"] = assignment
@@ -1026,6 +1026,9 @@ class Coordinator:
             written = conn.execute("UPDATE requests SET status = ?, job_id = ?, reason = ? WHERE request_key = ? "
                                    "AND task_id = ? AND provider = ? AND status = 'dispatching'",
                                    (status, job_id, reason, request_key, task_id, provider)).rowcount
+            if written and job_id and status in ("queued", "running"):
+                collab_perf.mark(conn, provider, task_id, "dispatched")
+                collab_perf.mark(conn, provider, task_id, status)
             if written and status == "not_submitted":
                 collab_perf.mark(conn, provider, task_id, "finish", outcome=collab_perf.outcome(status, reason))
             if not written:
@@ -1449,7 +1452,7 @@ class Coordinator:
                     if paths:
                         conn.execute("INSERT INTO development_files(task_id,relative_path) VALUES (?,?)",
                                      (ident, paths[p]))
-                    collab_perf.mark(conn, p, ident, "start", task=tasks[p])
+                    collab_perf.mark(conn, p, ident, "start", task=tasks[p], context="")
                     jobs[p] = (key, ident)
         if jobs:
             self._start_pair(tasks, jobs, self._pair_slots if slots is None else slots)
@@ -1798,7 +1801,9 @@ class Coordinator:
             return unavailable("adapter_unavailable")
         reason = "adapter_error"
         try:
+            read_start = time.perf_counter_ns()
             response = poll(current["job_id"])
+            read_ms = (time.perf_counter_ns() - read_start) // 1_000_000
             valid = REVIEWABLE | {"queued", "running", "submission_uncertain"}
             if not isinstance(response, dict) or response.get("status") not in valid:
                 raise ValueError("invalid response")
@@ -1872,6 +1877,8 @@ class Coordinator:
                           observed == "succeeded", request_key, provider, current["task_id"], current["job_id"]))
             persisted = conn.execute("SELECT status, reason FROM requests WHERE request_key = ?", (request_key,)).fetchone()
             actual = persisted["status"]
+            if actual == observed and actual in ("queued", "running"):
+                collab_perf.mark(conn, provider, current["task_id"], actual)
             usage = {}
             if actual == observed and actual in terminals:
                 if (actual == "succeeded" and response.get("job_id") == current["job_id"]
@@ -1881,7 +1888,9 @@ class Coordinator:
                     usage = collab_perf.clean_usage(response.get("token_usage"))
                 if current.get("status") != actual or usage:
                     collab_perf.mark(conn, provider, current["task_id"], "finish",
-                                     outcome=collab_perf.outcome(observed, response.get("error")), usage=usage)
+                                     outcome=collab_perf.outcome(observed, response.get("error")), usage=usage,
+                                     output=response.get("output") if actual == "succeeded" else None,
+                                     fetch_ms=read_ms if actual == "succeeded" else None)
             current["reason"] = persisted["reason"]
             was_truncated = actual == "incomplete" and persisted["reason"] == "truncated_output"
             # Only a fresh complete result can mint a content-review reference.
@@ -2143,7 +2152,27 @@ class Coordinator:
             return unresolved if pending else {**empty, "error": "not_submitted"}
         jobs = {p: job for p, (_, _, job) in bindings.items()}
         try:
-            response = completion.events(Path(self.path).parent, jobs, after, 0 if pending else seconds)
+            hints = {}
+            if seconds and not pending:
+                try:
+                    with self._read_db(timeout=0.05) as db:
+                        estimates = []
+                        for p, (_, ident, _) in bindings.items():
+                            row = db.execute("SELECT kind, started FROM collab_timing_v1 WHERE stamp=?",
+                                             (collab_perf._stamp(p, ident),)).fetchone()
+                            if not row:
+                                break
+                            age = (collab_perf._ms() - row[1]) / 1000
+                            estimate = collab_perf.timings(db, row[0]).get(p)
+                            if not estimate or age < 0:
+                                break
+                            estimates.append(estimate / 1000 - age)
+                        else:
+                            target = min(estimates)
+                            hints["cadence"] = lambda elapsed: collab_perf.cadence(target - elapsed, 0.5)
+                except (OSError, sqlite3.Error, TypeError, ValueError):
+                    pass
+            response = completion.events(Path(self.path).parent, jobs, after, 0 if pending else seconds, **hints)
         except Exception:
             return unresolved if pending else {**empty, "error": "notification_unavailable"}
         if self._event_jobs(request_key) != (bindings, pending):

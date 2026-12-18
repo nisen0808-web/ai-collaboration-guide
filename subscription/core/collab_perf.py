@@ -53,8 +53,42 @@ def kind(text):
     return "general"
 
 
-def mark(db, provider, task_id, stage, *, task=None, outcome=None, usage=None):
-    """Best effort and in the owning transaction only. Never open or retry a job."""
+# Additive side table. Keep old counters readable without migrating rows or
+# reconstructing timestamps and byte counts for previous jobs.
+_OBSERVATIONS = """CREATE TABLE IF NOT EXISTS collab_observed_v1(
+    stamp TEXT PRIMARY KEY, dispatched INTEGER, queued INTEGER, running INTEGER,
+    context_bytes INTEGER, material_bytes INTEGER, output_bytes INTEGER, fetch_ms INTEGER)"""
+_PHASES = ("dispatch", "queue", "to_running", "after_running", "to_result", "review")
+_BYTES = ("task", "context", "material", "task_with_context", "output")
+
+
+def _byte_size(text):
+    if isinstance(text, str):
+        try:
+            return len(text.encode("utf-8"))
+        except UnicodeError:
+            pass
+    return None
+
+
+def _observe(db, stamp, stage, now):
+    # An observation is recorded only once, never after completion. Skip
+    # stale/out-of-order reads without inferring an unseen earlier event.
+    guard = {
+        "dispatched": "dispatched IS NULL AND queued IS NULL AND running IS NULL",
+        "queued": "queued IS NULL AND running IS NULL AND coalesce(dispatched,:now)<=:now",
+        "running": "running IS NULL AND coalesce(queued,dispatched,:now)<=:now",
+    }[stage]
+    db.execute(f"""UPDATE collab_observed_v1 SET {stage}=:now
+                   WHERE stamp=:stamp AND {guard} AND EXISTS (
+                       SELECT 1 FROM collab_timing_v1
+                       WHERE stamp=:stamp AND started<=:now AND finished IS NULL)""",
+               {"stamp": stamp, "now": now})
+
+
+def mark(db, provider, task_id, stage, *, task=None, outcome=None, usage=None,
+         context=None, material_bytes=None, output=None, fetch_ms=None):
+    """One transaction with the host. Materials are a subset of input, not extra tokens."""
     if provider not in PROVIDERS or not getattr(db, "in_transaction", False):
         return
     try:
@@ -62,16 +96,30 @@ def mark(db, provider, task_id, stage, *, task=None, outcome=None, usage=None):
         if stage == "start":
             db.execute(_SCHEMA)
             db.execute("CREATE INDEX IF NOT EXISTS collab_started_v1 ON collab_timing_v1(started)")
-            db.execute("DELETE FROM collab_timing_v1 WHERE started<?", (now - 30*DAY,))
-            db.execute("""INSERT OR IGNORE INTO collab_timing_v1(stamp,provider,kind,started,task_bytes)
-                          VALUES(?,?,?,?,?)""", (stamp, provider, kind(task), now, len(task.encode())))
+            db.execute(_OBSERVATIONS)
+            cutoff = now - 30*DAY
+            db.execute("""DELETE FROM collab_observed_v1 WHERE stamp IN
+                          (SELECT stamp FROM collab_timing_v1 WHERE started<?)""", (cutoff,))
+            db.execute("DELETE FROM collab_timing_v1 WHERE started<?", (cutoff,))
+            size = len(task.encode("utf-8"))
+            created = db.execute("""INSERT OR IGNORE INTO collab_timing_v1(stamp,provider,kind,started,task_bytes)
+                                    VALUES(?,?,?,?,?)""", (stamp, provider, kind(task), now, size)).rowcount
+            if created:
+                context_size = _byte_size(context)
+                if type(material_bytes) is not int or not 0 <= material_bytes <= size + (context_size or 0):
+                    material_bytes = None
+                db.execute("""INSERT OR IGNORE INTO collab_observed_v1(stamp,context_bytes,material_bytes)
+                              VALUES(?,?,?)""", (stamp, context_size, material_bytes))
+        elif stage in ("dispatched", "queued", "running"):
+            _observe(db, stamp, stage, now)
         elif stage == "review":
             db.execute("""UPDATE collab_timing_v1 SET reviewed=?
                           WHERE stamp=? AND reviewed IS NULL AND finished<=?""", (now, stamp, now))
         elif stage == "finish" and outcome in ("returned", "limited", "failed", "not_submitted"):
             # Recovery and multiple readers cannot increment a count twice.
-            db.execute("""UPDATE collab_timing_v1 SET finished=?, outcome=?
-                          WHERE stamp=? AND finished IS NULL AND started<=?""", (now, outcome, stamp, now))
+            first = db.execute("""UPDATE collab_timing_v1 SET finished=?, outcome=?
+                                  WHERE stamp=? AND finished IS NULL AND started<=?""",
+                               (now, outcome, stamp, now)).rowcount
             values = clean_usage(usage)
             if outcome == "returned" and values:
                 # A later verified job read may supply previously absent usage.
@@ -79,6 +127,10 @@ def mark(db, provider, task_id, stage, *, task=None, outcome=None, usage=None):
                 checks = " AND ".join(k + " IS NULL" for k in FIELDS)
                 db.execute(f"UPDATE collab_timing_v1 SET {clauses} WHERE stamp=? AND outcome='returned' AND {checks}",
                            [values.get(k) for k in FIELDS] + [stamp])
+            if first and outcome == "returned" and output is not None:
+                elapsed = fetch_ms if type(fetch_ms) is int and 0 <= fetch_ms <= _LIMIT else None
+                db.execute("UPDATE collab_observed_v1 SET output_bytes=?,fetch_ms=? WHERE stamp=?",
+                           (_byte_size(output), elapsed, stamp))
     except (sqlite3.Error, ValueError, TypeError, AttributeError):
         # Legacy ledger or unsupported statistics table. Never change receipt semantics.
         return
@@ -94,6 +146,63 @@ def outcome(status, code=None):
     return "returned" if status in ("succeeded", "awaiting_review") else "failed"
 
 
+def _summary(samples):
+    if not samples:
+        return {"samples": 0, "median_ms": None, "p95_ms": None}
+    samples.sort()
+    # Nearest rank. For small sets p95 may just be the maximum.
+    return {"samples": len(samples), "median_ms": statistics.median(samples),
+            "p95_ms": samples[(95 * len(samples) - 1) // 100]}
+
+
+def _details(rows, now):
+    phases = {k: [] for k in _PHASES}
+    reads = []
+    totals = dict.fromkeys(_BYTES, 0)
+    coverage = dict.fromkeys(_BYTES, 0)
+
+    def count(field, size):
+        if type(size) is int and 0 <= size <= _LIMIT:
+            totals[field] += size
+            coverage[field] += 1
+
+    def duration(field, a, b):
+        if type(a) is int and type(b) is int and started <= a <= b <= now:
+            phases[field].append(b - a)
+
+    for row in rows:
+        outcome, started, finished, reviewed, size = row[2:7]
+        dispatched, queued, running, context, materials, output, fetch = row[-7:]
+        count("task", size)
+        count("context", context)
+        count("material", materials)
+        if type(context) is int and context >= 0:
+            count("task_with_context", size + context)
+        if outcome == "returned":
+            count("output", output)
+            if type(fetch) is int and 0 <= fetch <= _LIMIT:
+                reads.append(fetch)
+            duration("to_result", started, finished)
+            duration("after_running", running, finished)
+        duration("dispatch", started, dispatched)
+        duration("queue", queued, running)
+        duration("to_running", started, running)
+        duration("review", finished, reviewed)
+
+    summaries = {k: _summary(v) for k, v in phases.items()}
+    # Compare observed stages only. Never report overlapping end-to-end
+    # totals or classify an unobserved stage as zero latency.
+    comparable = {k: summaries[k]["median_ms"] for k in ("dispatch", "queue", "after_running", "review")
+                  if summaries[k]["samples"] >= 3}
+    slowest = None
+    if len(comparable) >= 2:
+        top = max(comparable.values())
+        if list(comparable.values()).count(top) == 1:
+            slowest = max(comparable, key=comparable.get)
+    return {"byte_totals": {k: n if coverage[k] else None for k, n in totals.items()},
+            "byte_samples": coverage, "fetch": _summary(reads), "phases": summaries, "slowest_observed_phase": slowest}
+
+
 def history(db, days):
     if type(days) is not int or not 1 <= days <= 30:
         raise ValueError("invalid history window")
@@ -101,8 +210,12 @@ def history(db, days):
     report = {"days": days, "providers": {}}
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collab_timing_v1'").fetchone():
         return report
-    data = db.execute(f"""SELECT provider,kind,outcome,started,finished,reviewed,task_bytes,{_FIELDS}
-                          FROM collab_timing_v1 WHERE started BETWEEN ? AND ? ORDER BY started""",
+    observed = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collab_observed_v1'").fetchone()
+    fields = ("dispatched,queued,running,context_bytes,material_bytes,output_bytes,fetch_ms" if observed
+              else "NULL,NULL,NULL,NULL,NULL,NULL,NULL")
+    join = "LEFT JOIN collab_observed_v1 USING(stamp)" if observed else ""
+    data = db.execute(f"""SELECT provider,kind,outcome,started,finished,reviewed,task_bytes,{_FIELDS},{fields}
+                          FROM collab_timing_v1 {join} WHERE started BETWEEN ? AND ? ORDER BY started""",
                       (now-days*DAY, now)).fetchall()
     for p in PROVIDERS:
         rows = [r for r in data if r[0] == p]
@@ -123,9 +236,22 @@ def history(db, days):
             "median_observed_ms": statistics.median(times) if times else None,
             "mean_observed_ms": round(sum(times)/len(times), 2) if times else None,
             "median_to_review_ms": statistics.median(reviews) if reviews else None,
+            **_details(rows, now),
             "reported_tokens": totals, "reported_samples": coverage,
         }
     return report
+
+
+def _recent(db, provider, category, now):
+    condition = "AND kind=?" if category else ""
+    args = (provider, category) if category else (provider,)
+    rows = db.execute(f"""SELECT finished-started FROM collab_timing_v1
+        WHERE provider=? {condition} AND started BETWEEN ? AND ? AND outcome='returned'
+        AND finished BETWEEN started AND ? ORDER BY started DESC LIMIT 20""",
+                      (*args, now-7*DAY, now, now)).fetchall()
+    if len(rows) >= 3:
+        return statistics.median([r[0] for r in rows])
+    return None
 
 
 def timings(db, category):
@@ -135,15 +261,38 @@ def timings(db, category):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collab_timing_v1'").fetchone():
         return {}
     now = _ms()
-    recent = {}
-    for p in PROVIDERS:
-        rows = db.execute("""SELECT finished-started FROM collab_timing_v1
-            WHERE provider=? AND kind=? AND started BETWEEN ? AND ? AND outcome='returned'
-            AND finished BETWEEN started AND ? ORDER BY started DESC LIMIT 20""",
-                          (p, category, now-7*DAY, now, now)).fetchall()
-        if len(rows) >= 3:
-            recent[p] = statistics.median([r[0] for r in rows])
-    return recent
+    return {p: median for p in PROVIDERS if (median := _recent(db, p, category, now)) is not None}
+
+
+def poll_delay(db, provider, category, elapsed_seconds, default_seconds):
+    """Cadence hint only. The caller must still cap the wait at the original deadline."""
+    if ((provider is not None and provider not in PROVIDERS)
+            or (category is not None and category not in KINDS)
+            or type(default_seconds) not in (int, float) or not 0 < default_seconds < float("inf")
+            or type(elapsed_seconds) not in (int, float) or not 0 <= elapsed_seconds < float("inf")):
+        return default_seconds
+    try:
+        now = _ms()
+        # A pair needs comparable samples for both legs. Otherwise a slow
+        # member's history could hide an early reply from the unknown peer.
+        estimates = [_recent(db, p, category, now) for p in ((provider,) if provider else PROVIDERS)]
+        if any(m is None or m <= 0 for m in estimates):
+            return default_seconds
+        expected = min(estimates) / 1000
+    except (sqlite3.Error, AttributeError, TypeError, ValueError, OverflowError):
+        return default_seconds
+    remaining = expected - elapsed_seconds
+    return cadence(remaining, default_seconds)
+
+
+def cadence(remaining, default_seconds):
+    """Bounded polling interval in seconds, also usable with a cached estimate."""
+    if (type(remaining) not in (int, float) or not -0.5 <= remaining < float("inf")
+            or type(default_seconds) not in (int, float) or not 0.1 <= default_seconds < float("inf")):
+        return default_seconds
+    # Approach the median 200 ms early, briefly sample at 100 ms,
+    # then increase spacing as the estimate becomes less useful.
+    return min(2.0, max(0.1, remaining - 0.2, 0.1 - remaining))
 
 
 def schedule(providers, category, recent):
@@ -174,15 +323,19 @@ REVIEW_SCHEMA = {
     "properties": {
         "scope": {"type": "string", "maxLength": 256},
         "units": {"type": "array", "minItems": 1, "maxItems": 100,
-                  "items": {"type": "object", "required": ["id", "text"], "additionalProperties": False,
+                  "items": {"type": "object", "required": ["id"], "additionalProperties": False,
+                            "oneOf": [{"required": ["text"]}, {"required": ["sha256"]}],
                             "properties": {"id": {"type": "string"}, "text": {"type": "string"},
+                                           "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$",
+                                                      "description": "Exact accepted manifest.units[id], unchanged only."},
                                            "requires": {"type": "array", "items": {"type": "string"}},
                                            "mandatory": {"type": "boolean"}}}},
         "baseline": {"type": "object"},
         "accepted_same_scope": {"type": "boolean"},
         "self_contained": {"type": "boolean"},
     }, "required": ["scope", "units"],
-    "description": "Local review preview. Only use deltas after verifying an accepted baseline, dependencies and scope.",
+    "description": "Local preview. Keep all unit IDs and dependencies. Supply text or its verified baseline sha256. "
+                   "For needs_originals, provide missing_ids as text before any review.",
 }
 
 
@@ -200,30 +353,38 @@ def review_pack(data):
             or not scope.strip() or len(scope) > 256
             or any(type(data.get(k, False)) is not bool for k in ("accepted_same_scope", "self_contained"))):
         raise ValueError
-    bodies, graph, required = {}, {}, set()
+    bodies, graph, required, references = {}, {}, set(), {}
     for unit in units:
-        if not isinstance(unit, dict) or unit.keys() - {"id", "text", "requires", "mandatory"}:
+        if not isinstance(unit, dict) or unit.keys() - {"id", "text", "sha256", "requires", "mandatory"}:
             raise ValueError
         key, text, deps = unit.get("id"), unit.get("text"), unit.get("requires", [])
         if (not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", key) or key in bodies
-                or not isinstance(text, str) or not text.strip()
+                or ("text" in unit) == ("sha256" in unit)
                 or not isinstance(deps, list) or len(deps) > 100 or not all(isinstance(d, str) for d in deps)
                 or len(set(deps)) != len(deps) or type(unit.get("mandatory", False)) is not bool):
+            raise ValueError
+        if "sha256" in unit:
+            digest = unit["sha256"]
+            if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+                raise ValueError
+            references[key] = digest
+        elif not isinstance(text, str) or not text.strip():
             raise ValueError
         graph[key], bodies[key] = deps, text
         if unit.get("mandatory"):
             required.add(key)
-    if sum(len(v.encode()) for v in bodies.values()) > 100000 or any(
+    if sum(len(v.encode()) for v in bodies.values() if v is not None) > 100000 or any(
             d not in bodies for deps in graph.values() for d in deps):
         raise ValueError
     manifest = {"layout": _digest([scope, list(graph.items()), sorted(required)]),
-                "units": {k: _digest(v) for k, v in bodies.items()}}
+                "units": {k: _digest(v) if v is not None else references[k] for k, v in bodies.items()}}
     old = data.get("baseline")
     full = set(bodies)
     delta = (data.get("accepted_same_scope") is True and data.get("self_contained") is True
              and isinstance(old, dict) and old.get("layout") == manifest["layout"]
              and isinstance(old.get("units"), dict) and old["units"].keys() == full
-             and all(isinstance(v, str) and re.fullmatch("[a-f0-9]{64}", v) for v in old["units"].values()))
+             and all(isinstance(v, str) and re.fullmatch("[a-f0-9]{64}", v) for v in old["units"].values())
+             and all(old["units"][k] == digest for k, digest in references.items()))
     selected = full.copy()
     if delta:
         selected = {k for k in bodies if manifest["units"][k] != old["units"][k]}
@@ -241,6 +402,12 @@ def review_pack(data):
             if not more - selected:
                 break
             selected.update(more)
+    # The host verifies acceptance and current source identity. A digest
+    # cannot replace the original inside a review or create a new baseline.
+    missing = [k for k in references if k in selected]
+    if missing:
+        return {"mode": "needs_originals", "missing_ids": missing, "units": [],
+                "dispatched": False, "host_review_required": True}
     packed, seen = [], {}
     for key, body in bodies.items():
         if key not in selected:

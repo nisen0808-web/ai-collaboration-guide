@@ -15,6 +15,9 @@ import sys
 import threading
 import time
 import collab_perf
+import work_options
+import post_diff
+import queue
 import continuation
 import resource_roles
 import team_mail
@@ -177,6 +180,7 @@ TOOLS = [
      "annotations": {"readOnlyHint": False, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": {
          "history_days": {"type":"integer", "minimum":1, "maximum":30},
+         "post_diff": post_diff.POST_DIFF_SCHEMA,
          "review_pack": collab_perf.REVIEW_SCHEMA,
          "work_kind": {"type":"string", "enum":list(collab_perf.KINDS)},
          "performance_only": {"type": "boolean", "const": True,
@@ -190,7 +194,8 @@ TOOLS = [
                      "and after_ref from the reviewed first result. No automatic forwarding or resubmission."),
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": {
-         "provider": {"type": "string", "enum": ["claude", "grok"]},
+         "provider": {"type": "string", "enum": ["claude", "grok", "auto"]},
+         "eligible_providers": work_options.ELIGIBLE,
          "task": {"type": "string", "minLength": 1, "maxLength": MAX_TASK_UTF8_BYTES,
                   "description": "New tasks for either provider must also fit 100000 UTF-8 bytes; an existing matching request key can still replay its prior receipt."},
          "request_key": _KEY, "assignment": _ASSIGNMENT,
@@ -278,6 +283,48 @@ _INPUT_MESSAGES = {
 }
 
 
+_READ_SLOTS = {name: threading.BoundedSemaphore(2) for name in PAIR_PROVIDERS}
+_READ_BUDGET = 0.5
+
+
+def _parallel_results(core, members, ready):
+    """Bound slow reads independently. No further dispatch or automatic review."""
+    received = queue.Queue()
+    deadline = time.monotonic() + _READ_BUDGET
+
+    def fetch(p, row):
+        valid = None
+        try:
+            reply = core.result(p, row["request_key"])
+            if (reply.get("job_id") and (not row.get("job_id") or reply["job_id"] == row["job_id"])
+                    and all(reply.get(k) == row.get(k) for k in ("task_id", "provider"))):
+                valid = reply
+        except Exception:
+            pass  # Caller keeps the original receipt, including any missing peer.
+        finally:
+            _READ_SLOTS[p].release()
+            received.put((p, valid))
+
+    count = 0
+    for p in PAIR_PROVIDERS:
+        if p not in ready or not members[p].get("task_id") or not _READ_SLOTS[p].acquire(False):
+            continue
+        try:
+            threading.Thread(target=fetch, args=(p, members[p]), daemon=True).start()
+            count += 1
+        except RuntimeError:
+            _READ_SLOTS[p].release()
+    found = {}
+    for _ in range(count):
+        try:
+            p, valid = received.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+        if valid is not None:
+            found[p] = valid
+    return {p: found[p] for p in PAIR_PROVIDERS if p in found}
+
+
 def _collect_first(core, key, receipt, seconds):
     """Return original results named by completion events. No polling loop or retry."""
     if not seconds or receipt.get("replayed") is not False:
@@ -293,18 +340,7 @@ def _collect_first(core, key, receipt, seconds):
         _PERF.waited(started)
     events = notice.get("events") or notice.get("partial_events", [])
     ready = {event["provider"] for event in events}
-    results = {}
-    for provider in PAIR_PROVIDERS:
-        member = receipt["members"][provider]
-        if provider not in ready or not member.get("task_id"):
-            continue
-        try:
-            reply = core.result(provider, member["request_key"])
-            if reply.get("job_id") and all(reply.get(k) == member.get(k) for k in ("task_id", "provider")):
-                results[provider] = reply
-        except Exception:
-            # Preserve the dispatch receipt and any completed peer.
-            continue
+    results = _parallel_results(core, receipt["members"], ready)
     state = "received" if results else ("timed_out" if notice.get("timed_out") else "unavailable")
     if blocked and not results:
         state = "peer_unavailable"
@@ -315,6 +351,10 @@ def _collect_first(core, key, receipt, seconds):
 
 
 def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=None) -> dict:
+    if name == "collab_status" and isinstance(arguments, dict) and "post_diff" in arguments:
+        if len(arguments) != 1:
+            raise InputError("supply post_diff alone")
+        return {"post_diff": post_diff.post_diff(arguments["post_diff"])}
     if name == "collab_status" and isinstance(arguments, dict) and "review_pack" in arguments:
         try:
             if len(arguments) != 1:
@@ -380,6 +420,24 @@ def _invoke(core: Coordinator, name: str, arguments: dict, *, submit_slots=None)
     if name in ("collab_submit", "collab_submit_pair", "collab_develop", "collab_discuss") and "assignment" in arguments:
         if not isinstance(arguments["assignment"], dict):
             raise InputError("invalid assignment", code="invalid_assignment")
+    if name == "collab_submit" and arguments.get("provider") == "auto":
+        if not work_options.eligible(arguments):
+            raise InputError("requires mutually authorized offline check")
+        prior = core.get(arguments["request_key"])
+        selected = prior.get("provider")
+        if prior.get("status") == "not_found":
+            status = _invoke(core, "collab_status", {"work_kind": collab_perf.kind(arguments["task"])})
+            selected = work_options.choose(status["providers"], status["schedule"])
+        if selected not in PAIR_PROVIDERS:
+            raise InputError("no eligible member or unconfirmed original binding")
+        slot = submit_slots[selected] if submit_slots is not None else None
+        if slot is not None and not slot.acquire(False):
+            raise InputError("selected member busy")
+        try:
+            return core.submit(provider=selected, request_key=arguments["request_key"], task=arguments["task"])
+        finally:
+            if slot is not None:
+                slot.release()
     if name == "collab_submit" and arguments.keys() - {"assignment", "after_key", "after_ref"} == {
             "provider", "task", "request_key"}:
         if {"after_key", "after_ref"} & arguments.keys() and not (
@@ -459,7 +517,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}, "logging": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.9.0"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.9.1"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Use resource_plan in addition to roles. Consult only relevant local references "
@@ -472,7 +530,12 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "For specialist work probe only its provider. For complex work use team (Claude and Grok). "
                           "Pass the scope to collab_status and the unchanged assignment to submissions. "
                           "Use work_kind to prioritize equivalent authorized checks. Never override a role or dependency. "
-                          "For self-contained edits with a verified accepted baseline, preview review_pack alone before sending. "
+                          "Only for a new offline check authorized equally for either member, use collab_submit with "
+                          "provider=auto, eligible_providers=[claude,grok], a check task and request_key only. "
+                          "Never for sensitive, named or dependent work. Never retry. Preview post_diff alone only with "
+                          "verified current timeline and held originals. Read all. For isolated edits with an accepted "
+                          "same-recipient baseline, preview review_pack alone. Unchanged units may cite their manifest "
+                          "sha256. Resolve needs_originals before use. "
                           "On peer_unavailable continue independent work, following original receipts only. "
                           "The lead proposes the approach. Codex owns execution, checks and final decisions. "
                           "Send a separate task per recipient. Use collab_submit for single or ordered work. "
@@ -742,6 +805,8 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
                         first = arguments.get("first_provider")
                         destination = ("claude" if first == "grok" else "grok") if arguments.get("stage") == "handoff" else first
                         slots = submit_slots[destination] if destination in ("claude", "grok") else control_slots
+                    elif tool_name == "collab_submit" and provider == "auto":
+                        slots = pair_slots
                     elif isinstance(provider, str) and provider in submit_slots and tool_name == "collab_submit":
                         slots = submit_slots[provider]
                     elif isinstance(provider, str) and provider in result_slots and tool_name == "collab_result":

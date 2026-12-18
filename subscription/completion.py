@@ -100,7 +100,7 @@ def _read(db: Path, keys: dict[str, str], after: int) -> list[dict]:
         return result
 
 
-def events(data_dir: Path, jobs: dict[str, str], after: int = 0, seconds: int = 0) -> dict:
+def events(data_dir: Path, jobs: dict[str, str], after: int = 0, seconds: int = 0, *, cadence=None) -> dict:
     """Read only the supplied provider/job bindings. No ledger is created.
 
     A cursor applies to an unchanged job set. An empty poll never advances it.
@@ -134,4 +134,5 @@ def events(data_dir: Path, jobs: dict[str, str], after: int = 0, seconds: int = 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return {"events": [], "cursor": after, "timed_out": True}
-        time.sleep(min(remaining, 0.5))
+        interval = cadence(seconds - remaining) if cadence else 0.5
+        time.sleep(min(remaining, interval))
