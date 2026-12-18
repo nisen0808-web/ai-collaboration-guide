@@ -55,11 +55,15 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.8.1
+## Tool behavior in MCP 0.8.2
 
 For short, authorized exchanges, use [`collab_mailbox`](../MAILBOX.md).
 The current Codex chat hosts the conversation. `send` contacts the first
-recipient only. Use `read` with the original key after an interruption.
+recipient only unless `auto_select` chooses another member of the same allowed list.
+For a planned relay the host binds the authorized follow-up questions in
+`relay_messages`, verifies each suggestion, then uses the returned `handoff`
+with an approved quote and the corresponding exact question. A read cannot send.
+The local `progress` and `summary` cover the requested prefix only. Use `read` with the original key after an interruption.
 The first line of a reply may suggest a recipient. Only the host can authorize
 `forward` after checking the previous turn, exit, execution evidence and
 permission to share an exact one-line excerpt and a new message.

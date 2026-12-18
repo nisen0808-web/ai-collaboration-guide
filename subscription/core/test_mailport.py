@@ -50,6 +50,134 @@ class MailPortTests(unittest.TestCase):
             self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
         return result["structuredContent"]
 
+    def planned(self, **extra):
+        return {**send(first="claude"), "auto_select": True,
+                "relay_messages": ["Check the estimate."], **extra}
+
+    def test_select_and_plan_are_opt_in_and_bound_to_the_first_key(self):
+        args = self.planned()
+        reply = self.invoke(args)
+        self.assertEqual(reply["provider"], "grok")
+        self.assertEqual(reply["progress"]["selection"], "check")
+        self.assertEqual(reply["progress"]["state"], "needs_host_review")
+        self.assertEqual(reply["handoff"], {k: approve(reply)[k] for k in
+                                           ("stage", "turn", "review_ref", "request_key")})
+        self.assertNotIn(args["relay_messages"][0], self.grok.submit.call_args.kwargs["task"])
+        self.assertNotIn("approved", reply["handoff"])
+        self.claude.submit.assert_not_called()
+        for changes in (dict(auto_select=False), dict(relay_messages=["Different?"]),
+                        dict(recipients=["grok", "claude"])):
+            self.assertEqual(self.invoke({**args, **changes}, error=True)["error"], "mail_conflict")
+        self.assertEqual(self.invoke({**approve(reply), "message": "Different?"}, error=True)["error"],
+                         "mail_blocked")
+        self.claude.submit.assert_not_called()
+        other = self.invoke({**send(key="ordered", first="claude")})
+        self.assertEqual(other["provider"], "claude")
+        self.assertNotIn("handoff", other)
+
+    def test_restart_complete_and_replay_summarize_only_this_thread(self):
+        args = self.planned()
+        self.invoke(args)
+        self.core = Coordinator(self.db, self.adapters)
+        reply = self.invoke(dict(stage="read", request_key="mail"))
+        self.assertEqual(reply["progress"]["verified_count"], 1)
+        self.assertIsNone(reply["summary"]["final_reply"])
+        self.claude.submit.assert_not_called()
+        self.claude.poll.return_value["output"] = "TO: user\nChecked 24."
+        forward = {**reply["handoff"], "approved": True, "excerpt": "Sample size 24",
+                   "message": args["relay_messages"][0]}
+        result = self.invoke(forward)
+        self.assertEqual(result["progress"]["state"], "returned")
+        self.assertEqual(result["progress"]["verified_count"], 2)
+        self.assertEqual(result["summary"]["final_reply"]["excerpt"], "Checked 24.")
+        self.assertEqual([r["provider"] for r in result["summary"]["results"]], ["grok","claude"])
+        self.assertNotIn("More details", self.claude.submit.call_args.kwargs["task"])
+        self.assertEqual(self.invoke(forward)["summary"], result["summary"])
+        history = self.invoke(dict(stage="read", request_key="mail", turn=1))
+        self.assertEqual(history["progress"]["state"], "historical")
+        self.assertNotIn("Checked 24.", str(history))
+        self.assertIsNone(history["summary"]["final_reply"])
+        self.assertNotIn("handoff", history)
+        for text in ("Sample size 24", "More details", "Checked 24.", "Check the estimate."):
+            self.assertNotIn(text.encode(), self.db.read_bytes())
+        for adapter in self.adapters.values():
+            adapter.submit.assert_called_once()
+
+    def test_no_automatic_extension_from_ambiguous_reply_or_incomplete_evidence(self):
+        for n, change in enumerate([dict(output="TO: claude\nTO: user\nNote"),
+                                    dict(output="TO: user\nHost only"),
+                                    dict(truncated=True), dict(local_exit_confirmed=False)]):
+            with patch.dict(self.grok.poll.return_value, change):
+                reply = self.invoke(self.planned(request_key="ambig"+str(n)))
+                self.assertNotIn("handoff", reply)
+        self.claude.submit.assert_not_called()
+
+    def test_preflight_entire_plan_before_first_call(self):
+        for changes in (dict(auto_select=1), dict(recipients=["grok"]), dict(max_hops=3),
+                        dict(relay_messages=[]), dict(relay_messages=[12]),
+                        dict(relay_messages=["api_key=synthetic-private"]),
+                        dict(relay_messages=["不要转交"]), dict(relay_messages=["原文阅读"])):
+            self.invoke(self.planned(**changes), error=True)
+        for adapter in self.adapters.values():
+            adapter.submit.assert_not_called()
+
+    def test_negative_salutation_cannot_select_or_relay_to_excluded_party(self):
+        for msg in ("claude请勿参与，请核对数字", "Grok, please do not participate",
+                    "Claude 不得接收此消息", "Grok，請勿參與",
+                    "**Claude**，请不要参与", "Grok, don’t join"):
+            for change in (dict(message=msg), dict(relay_messages=[msg])):
+                self.assertEqual(self.invoke(self.planned(**change), error=True)["error"], "mail_blocked")
+        for adapter in self.adapters.values():
+            adapter.submit.assert_not_called()
+
+    def test_summary_keeps_english_prose_containing_to_colon(self):
+        self.grok.poll.return_value["output"] = "TO: user\nAnswer to: Q1 is 42"
+        result = self.invoke(self.planned())
+        self.assertEqual(result["summary"]["final_reply"]["excerpt"], "Answer to: Q1 is 42")
+
+    def test_planned_third_turn_rechecks_prior_digest_and_never_sends_after_change(self):
+        args = self.planned(max_hops=3, relay_messages=["Check the estimate.", "Compute total."])
+        first = self.invoke(args)
+        second = self.invoke(approve(first))
+        self.assertEqual(second["handoff"]["turn"], 2)
+        later = {**second["handoff"], "approved": True,
+                 "message": "Compute total.", "excerpt": "Sample size 24"}
+        self.grok.poll.return_value["output"] = "TO: claude\nChanged answer."
+        read = self.invoke(dict(stage="read", request_key="mail"))
+        self.assertEqual(read["summary"]["missing_turns"], [1])
+        self.assertNotIn("Changed answer", str(read))
+        self.assertNotIn("handoff", read)
+        self.assertNotIn("review_ref", read)
+        self.assertEqual(self.invoke(later, error=True)["error"], "mail_stale")
+        self.grok.submit.assert_called_once()
+
+    def test_host_relay_uses_exact_question_sequence_and_stops_at_limit(self):
+        args = self.planned(max_hops=3, relay_messages=["Check the estimate.", "Compute total."])
+        answer = self.invoke(args)
+        for expected, source in enumerate(("grok", "claude"), 1):
+            self.assertEqual(answer["turn"], expected)
+            self.assertEqual(answer["provider"], source)
+            self.assertTrue(answer["mailbox_verified"])
+            self.assertEqual(answer["output"].splitlines()[1], "Sample size 24. More details for host.")
+            answer = self.invoke({**answer["handoff"], "approved": True, "excerpt": "Sample size 24",
+                                  "message": args["relay_messages"][expected - 1]})
+        self.assertNotIn("handoff", answer)
+        self.assertEqual(answer["progress"]["verified_count"], 3)
+        self.assertEqual(answer["summary"]["final_reply"]["turn"], 3)
+        self.assertEqual(self.grok.submit.call_count, 2)
+        self.assertEqual(self.claude.submit.call_count, 1)
+        self.assertNotIn("More details", self.grok.submit.call_args.kwargs["task"])
+
+    def test_old_thread_is_readable_without_upgrading_its_scope(self):
+        first = self.invoke(send())
+        with self.core._db() as con:
+            con.execute("DROP TABLE mail_plans")
+            con.execute("DROP TABLE mail_handoffs")
+        self.assertEqual(self.invoke(send())["review_ref"], first["review_ref"])
+        self.assertNotIn("handoff", self.invoke(send()))
+        self.assertEqual(self.invoke({**send(), "auto_select": True}, error=True)["error"], "mail_conflict")
+        self.grok.submit.assert_called_once()
+
     def test_durable_send_explicit_excerpt_and_replay(self):
         reply = self.invoke(send())
         self.assertEqual(reply["next_recipient"], "claude")

@@ -13,10 +13,12 @@ import uuid
 import unicodedata
 
 if __package__:
-    from . import discussion, discussion_route
+    from . import discussion, discussion_route, mail_progress, mail_routing
 else:
     import discussion
     import discussion_route
+    import mail_progress
+    import mail_routing
 
 
 class Invalid(ValueError):
@@ -38,7 +40,11 @@ SCHEMA = {
         "message": {"type": "string", "minLength": 1, "maxLength": 4000},
         "recipients": {"type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": True,
                        "items": {"type": "string", "enum": list(PARTIES)},
-                       "description": "Allowed recipients in order. Send to the first only."},
+                       "description": "Authorized recipients. First by default, also the tie-break for auto_select."},
+        "auto_select": {"type": "boolean", "description": "send only. Pick from recipients by task."},
+        "relay_messages": {"type": "array", "minItems": 1, "maxItems": 7,
+                           "items": {"type": "string", "minLength": 1, "maxLength": 4000},
+                           "description": "send only. One authorized follow-up question per remaining turn."},
         "max_hops": _TURN,
         "turn": {**_TURN, "description": "Read this turn or approve forwarding FROM it."},
         "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 30},
@@ -50,7 +56,11 @@ SCHEMA = {
 }
 DESCRIPTION = (
     "Short authorized mailbox exchanges in this chat. send: unique request_key, message, "
-    "recipients and optional max_hops (default 2). read: same key and optional turn. "
+    "recipients and optional max_hops (default 2). Use auto_select=true if no first member is specified. "
+    "For an authorized relay, precommit max_hops-1 follow-up questions in relay_messages. "
+    "read: same key and optional turn. Check progress and summary inline. "
+    "On handoff, verify scope, execution and reply, then automatically use forward with the original "
+    "relay_messages[turn-1] as message and a necessary exact excerpt. No user re-question within scope. "
     "After checking the original result, scope and recipient, forward: key, source turn, "
     "review_ref, approved=true, excerpt and new message. Each sends at most one job. "
     "Use wait_seconds up to 30 to receive the reply in-line. Never resend on failure. "
@@ -89,6 +99,8 @@ def _check_text(value, limit):
         raise Invalid()
     if _sensitive(value):
         raise Invalid("mail_secret")
+    if mail_routing.vetoed(value):
+        raise Invalid("mail_blocked")
 
 
 def _args(stage, key, wait, data):
@@ -107,11 +119,19 @@ def _args(stage, key, wait, data):
     if stage == "send":
         recipients = data.get("recipients")
         hops = data.setdefault("max_hops", 2)
-        if (data.keys() != {"recipients", "message", "max_hops"}
+        if (data.keys() - {"recipients", "message", "max_hops", "auto_select", "relay_messages"}
+                or type(data.get("auto_select", False)) is not bool
                 or type(hops) is not int or not 1 <= hops <= 8
                 or not isinstance(recipients, list) or not 1 <= len(recipients) <= 2
                 or any(p not in PARTIES for p in recipients) or len(set(recipients)) != len(recipients)):
             raise Invalid()
+        if "relay_messages" in data:
+            questions = data["relay_messages"]
+            if (not isinstance(questions, list) or len(recipients) != 2
+                    or not questions or len(questions) != hops - 1):
+                raise Invalid()
+            for question in questions:
+                _check_text(question, 4000)
     elif stage == "forward":
         if (data.keys() != {"turn", "approved", "review_ref", "message", "excerpt"}
                 or data["approved"] is not True or not isinstance(data["review_ref"], str)
@@ -136,6 +156,12 @@ def _tx(port):
             review TEXT, proof TEXT, busy INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(thread,turn))""")
         con.execute("CREATE INDEX IF NOT EXISTS mail_budget ON mail_turns(provider,reserved)")
+        # Keep old mail_turns and its replay fingerprints intact. No prompts,
+        # result bodies or approved quotations are copied to the mailbox.
+        con.execute("""CREATE TABLE IF NOT EXISTS mail_plans (
+            thread TEXT PRIMARY KEY, selection TEXT NOT NULL, questions TEXT NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS mail_handoffs (
+            client_key TEXT PRIMARY KEY, accepted_digest TEXT NOT NULL)""")
         yield con
 
 
@@ -197,20 +223,79 @@ def _binding(item):
 
 def _proof(row, item):
     output = item.get("output")
-    if (not _binding(item) or item.get("mailbox_verified") is not True
-            or item.get("status") not in ("succeeded", "accepted", "awaiting_review")
-            or item.get("local_exit_confirmed") is not True or item.get("truncated") is not False
-            or item.get("error") or not isinstance(output, str) or not output.strip()
-            or not _route(row, output)):
+    if not mail_progress.verified(item) or not _route(row, output):
         return None
     return _digest(row["client_key"], _binding(item), output, item.get("quality_verification"))
+
+
+def _plan(con, thread):
+    plan = con.execute("SELECT selection, questions FROM mail_plans WHERE thread=?", (thread,)).fetchone()
+    return (plan["selection"], json.loads(plan["questions"])) if plan else ("order", [])
+
+
+def _prefix(con, thread, turn):
+    return [dict(r) for r in con.execute("""SELECT t.*, h.accepted_digest FROM mail_turns t
+                LEFT JOIN mail_handoffs h USING(client_key)
+                WHERE thread=? AND turn<=? ORDER BY turn""", (thread, turn))]
+
+
+def _history(port, rows):
+    # Pre-upgrade transfers have no archived proof. Leave them unverified
+    # in the digest. Their original replies remain accessible by turn.
+    observations = {}
+    for prior in rows:
+        if not prior["accepted_digest"]:
+            continue
+        item = _poll(port, prior, 0)
+        if (prior["binding"] == _binding(item)
+                and prior["accepted_digest"] == _proof(prior, item)):
+            observations[prior["turn"]] = dict(item, request_key=prior["thread"], turn=prior["turn"])
+    return observations
+
+
+def _report(port, row, reply):
+    """Rebuild the selected prefix from the original jobs only. Never mint old tickets."""
+    turn, thread = row["turn"], row["thread"]
+    with _tx(port) as con:
+        rows = _prefix(con, thread, turn)
+        selection, questions = _plan(con, thread)
+        head = _get(con, thread, None)
+    if not rows or rows[-1]["client_key"] != row["client_key"]:
+        raise Invalid("mail_stale")
+    # A concurrent host may already have consumed this ticket.
+    historical = head["turn"] != turn
+    observations = _history(port, rows[:-1])
+    gap = len(observations) != turn - 1
+    if not historical and rows[-1]["review"] != reply.get("review_ref"):
+        reply = dict(request_key=thread, turn=turn, provider=row["provider"],
+                     replayed=reply["replayed"], status="submission_uncertain", mailbox_verified=False)
+    if historical:
+        reply.pop("review_ref", None)
+        reply.pop("next_recipient", None)
+    observations[turn] = reply
+    reply.update(mail_progress.progress(rows, observations, latest_turn=turn))
+    reply["progress"].update(selection=selection, thread_turn=head["turn"], planned_followups=len(questions))
+    if historical or gap:
+        reply["summary"]["final_reply"] = None
+        reply["progress"]["state"] = "historical" if historical else "incomplete"
+    if questions and gap:
+        reply.pop("review_ref", None)
+        reply.pop("next_recipient", None)
+    if (turn <= len(questions) and reply.get("review_ref") and reply.get("next_recipient")
+            and not reply["summary"]["missing_turns"]):
+        # The host controls the necessary excerpt and approval. A provider
+        # cannot choose a question, approve itself, or trigger a second send.
+        reply["handoff"] = dict(stage="forward", request_key=thread, turn=turn,
+                                review_ref=reply["review_ref"])
+    return reply
 
 
 def _receive(port, row, wait, replayed):
     # The dispatch decision was already committed. Even if a subsequent
     # database read fails, keep the original lookup coordinates available.
     try:
-        return _collect(port, row, wait, replayed)
+        reply = _collect(port, row, wait, replayed)
+        return _report(port, row, reply)
     except Invalid:
         raise
     except Exception:
@@ -275,24 +360,39 @@ def run(port, *, stage=None, request_key=None, wait_seconds=0, **data):
     with _tx(port) as con:
         previous = _get(con, request_key, turn - 1) if turn > 1 else None
         existing = _get(con, request_key, turn)
+        _, questions = _plan(con, request_key)
+        history = _prefix(con, request_key, turn - 2) if questions and turn > 2 else []
     if existing:
         if existing["fingerprint"] != fingerprint:
             raise Invalid("mail_conflict")
         return _receive(port, existing, wait_seconds, True)
 
     if stage == "send":
-        provider, *rest = data["recipients"]
-        peer, hops = (rest[0] if rest else None), data["max_hops"]
+        allowed = data["recipients"]
+        provider, selection = (mail_routing.choose(data["message"], allowed)
+                               if data.get("auto_select") else (allowed[0], "order"))
+        if provider not in allowed:
+            raise Invalid("mail_blocked")
+        peer = next((p for p in allowed if p != provider), None)
+        hops = data["max_hops"]
+        questions = []
+        for question in data.get("relay_messages", []):
+            port.validate(question, allowed)
+            questions.append(_digest(question))
     else:
         if not previous or not previous["peer"] or turn > previous["max_hops"]:
             raise Invalid("mail_blocked")
         if previous["review"] != data["review_ref"]:
             raise Invalid("mail_stale")
+        if questions and (turn - 2 >= len(questions) or questions[turn - 2] != _digest(data["message"])):
+            raise Invalid("mail_blocked")
         provider, peer, hops = previous["peer"], previous["provider"], previous["max_hops"]
     authorized = [provider, peer] if peer else [provider]
     port.validate(data["message"], authorized)
     if previous:
         port.validate(data["excerpt"], authorized)
+        if questions and len(_history(port, history)) != turn - 2:
+            raise Invalid("mail_stale")
         original = _poll(port, previous, 0)
         proof = _proof(previous, original)
         if not proof or previous["proof"] != proof or previous["binding"] != _binding(original):
@@ -324,6 +424,10 @@ def run(port, *, stage=None, request_key=None, wait_seconds=0, **data):
                     raise Invalid("mail_stale")
                 con.execute("UPDATE mail_turns SET review=NULL,proof=NULL WHERE client_key=?",
                             (previous["client_key"],))
+                con.execute("INSERT INTO mail_handoffs VALUES (?,?)", (previous["client_key"], proof))
+            else:
+                con.execute("INSERT INTO mail_plans VALUES (?,?,?)",
+                            (request_key, selection, json.dumps(questions)))
             key = "mb-" + uuid.uuid4().hex
             con.execute("""INSERT INTO mail_turns(thread,turn,provider,peer,max_hops,fingerprint,
                            client_key,reserved) VALUES (?,?,?,?,?,?,?,?)""",

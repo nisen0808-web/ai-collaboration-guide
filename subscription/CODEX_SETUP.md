@@ -2,7 +2,7 @@
 
 **升级提示**。保留原服务名、原数据目录和本机授权设置。等已有任务结束再更新。在使用者批准的范围内合并[协作规则](CODEX_GLOBAL_RULES.md)，包括[协作者受限时如何继续](README.md#协作者受限时如何继续)和[断线续接](RESUME.md)。升级后用从未使用过的示例键调用 `collab_resume(stage="inspect", request_key="unused-example-01")`，空白测试账本应返回 `not_found`，不调用模型。不要为恢复旧任务注册第二套服务。
 
-本指南供使用者交给自己的 Codex，让它协助配置本机 Claude 与 Grok 协作。本指南对应固定标签 [v0.8.1 测试版](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.8.1)，连接成功与否取决于本机环境、账号权限和官方客户端版本。仓库链接本身不会安装软件、完成登录，或保证每个新聊天都会调用两家。
+本指南供使用者交给自己的 Codex，让它协助配置本机 Claude 与 Grok 协作。本指南对应固定标签 [v0.8.2 测试版](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.8.2)，连接成功与否取决于本机环境、账号权限和官方客户端版本。仓库链接本身不会安装软件、完成登录，或保证每个新聊天都会调用两家。
 
 [协作信箱](MAILBOX.md)随本版连接提供。由当前聊天的 Codex 收信和核对转发，沿用原账号、模型和思考强度。无需额外的服务、常驻进程或启动参数。保留现有审批设置。
 
@@ -15,7 +15,7 @@
 ### 1. 准备稳定的源码目录
 
 1. 先只读检查 Codex 已注册的全部 MCP 服务及其启动命令，确认是否已有本工具、其他协作服务或相关工作正在运行。安装预检只识别名称为 `ai_team` 或以 `ai_team_` 开头的条目；名称不同的旧协作服务（例如名为 `ai_collaboration`、启动 `hub.py` 的服务）不会被自动识别。还须检查实际生效的全局 `AGENTS.md` / `AGENTS.override.md` 中是否有指名调用旧服务或旧工具的规则，不能只看新服务是否已安装。保留现有服务、账本、任务和用户配置；不要因为一次安装而重启、停止、覆盖或清理它们。
-2. 使用 [v0.8.1 源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.8.1.zip) 或从指定仓库检出 `v0.8.1`，核对地址和标签。不要混用旧候选或其他分支的安装器和指南。选择用户同意的、可长期保留的目录。服务注册会引用该目录下的文件，删除或移动目录后连接可能失效。
+2. 使用 [v0.8.2 源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.8.2.zip) 或从指定仓库检出 `v0.8.2`，核对地址和标签。不要混用旧候选或其他分支的安装器和指南。选择用户同意的、可长期保留的目录。服务注册会引用该目录下的文件，删除或移动目录后连接可能失效。
 3. 如果已有的检出目录可能正被服务使用，不要原地更新它；选择独立目录，并先核对是否已有服务指向其他版本。不要盲目重复注册。
 4. 本指南及以下命令位于仓库的 `subscription` 目录。检查 Python 3.11 或更新版本、Codex 命令行以及官方 Claude Code 和 Grok Build 客户端是否可用；缺少时按官方文档协助使用者准备，不要下载不明来源的程序。用 `claude --version` 确认 Claude Code 至少为 2.1.285。现有客户端不在系统路径时，可按客户端说明显式指定路径。
 
@@ -119,7 +119,9 @@ Windows 默认保持 Codex 运行直到取回所有结果。只在已启用独�
 
 需要参考近期公开帖时，按[最近 30 条的核对方法](RECENT_POSTS.md)预览 `recent_posts=true`。此选项不启用网络访问，无须额外登录或修改本机权限。先确认来源和分享范围，已有账号信息和清单留在仓库外。
 
-确认初始化回执里的 `serverInfo.version` 是 `0.8.1`，本服务的工具列表共 15 项，包括 `collab_mailbox`、`collab_resume`、`collab_plan`、`collab_chain`、`collab_discuss`、`collab_develop`、`collab_wait` 和 `collab_workspace`。只检查信箱是否可用时，查看工具列表和参数即可。缺少该工具时先核对原连接加载的版本，不发测试信、不重复注册。
+升级后先查看原连接的工具列表。`collab_mailbox` 的参数应包含 `auto_select` 和 `relay_messages`。旧聊天可能保留之前的工具列表，先让它处理完在途任务。只在原服务空闲时重载，保留原服务名、账本、模型、强度和登录设置。若启用了分工规则，仅按已有授权更新其中的[信箱用法](CODEX_GLOBAL_RULES.md)。不要重装第二个服务或为测试放宽全局权限。
+
+确认初始化回执里的 `serverInfo.version` 是 `0.8.2`，本服务的工具列表共 15 项，包括 `collab_mailbox`、`collab_resume`、`collab_plan`、`collab_chain`、`collab_discuss`、`collab_develop`、`collab_wait` 和 `collab_workspace`。只检查信箱是否可用时，查看工具列表和参数即可。缺少该工具时先核对原连接加载的版本，不发测试信、不重复注册。
 
 仅预览“算一下 12 × 8”“翻译安装说明”“查找官网版本号”“开发翻译软件”“先查证再写报告”，依次核对直接答、Claude 单家、Grok 单家、Codex 领队并行、Claude 领队且 Grok 先做。再试“写一篇关于开源软件的长推”“帮我写这周的周报”，应建议 Claude 领队。“review this PR”“这个 PR 帮我审查一下”“看看仓库有什么要更新”，应建议 Codex 领队。以上五条均为三级。“未说明”应显示 `rule_matched: false`，由 Codex 结合上下文判断。不要在这一步调用提交工具。预览细节见[自动分工](README.md#自动分工)。
 
