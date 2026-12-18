@@ -1,5 +1,13 @@
 <!-- BEGIN AI-COLLABORATION-GUIDE MANAGED BLOCK -->
+
 ## Codex、Claude 与 Grok 协作
+
+### 0.9.0 的等待与复核
+
+- 状态检查可附 `work_kind`。仅在任务独立、成员均已获准且可以互换时，优先参考 `schedule.check_order`。指定角色、必要顺序、证据与独立审查要求优先。不能根据速度扩大分享范围。
+- 同一目标的已验收基线有效、范围不变、各段可单独复核时，可用 `collab_status(review_pack=...)` 预览改动及相关依赖。仅在本次资料内引用相同正文。先核对所有必需原文和上下文，不能拿清单代替验收或传递授权。
+- 双家等待返回 `peer_unavailable` 时先核对已到结果、处理独立部分。只跟踪原编号，不补发、不取消。需要两份结果的结论仍须保留缺项。
+- 仅当主控逐项核实三方观点、条件、限制均等价，且两份论据完整、非空、同序逐字一致时，获准的交流可以附 `equivalent_after_review=true`。用户要求完整两轮时用 `require_exchange=true`。不因节省用量放宽核验。
 
 ### 审批过期时优先执行
 

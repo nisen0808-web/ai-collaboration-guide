@@ -82,6 +82,26 @@ def _decode_output(data: bytes, truncated: bool) -> tuple[str, bool]:
         return "\ufffd".join(part for part in parts if part), True
 
 
+def _poll_projection(result: dict) -> dict:
+    """Keep the one-time ledger enrichment inside its existing evidence field."""
+    result.pop("token_usage", None)
+    quality = result.get("quality_verification")
+    if isinstance(quality, dict) and "token_usage" in quality:
+        quality = result["quality_verification"] = dict(quality)
+        counts = session_evidence._token_usage(quality.pop("token_usage"))
+        if (counts and result.get("status") == "succeeded" and result.get("local_exit_confirmed") is True
+                and type(result.get("exit_code")) is int and result["exit_code"] == 0
+                and result.get("truncated") is False and result.get("output_kind") == "final"
+                and isinstance(result.get("output"), str) and result["output"].strip()
+                and result.get("error") in (None, "") and result.get("content_status") is None
+                and quality.get("client_evidence_status") == "matched"
+                and quality.get("evidence_source") == "official_grok_client_session"
+                and quality.get("client_model_matches_requested") is True
+                and quality.get("client_effort_matches_requested") is True):
+            result["token_usage"] = counts
+    return result
+
+
 class GrokAdapter:
     """In-process worker; job recovery after parent restart is unavailable."""
 
@@ -207,6 +227,9 @@ class GrokAdapter:
         return {"status": "queued", "job_id": job_id}
 
     def poll(self, job_id: str) -> dict:
+        return _poll_projection(self._snapshot(job_id))
+
+    def _snapshot(self, job_id: str) -> dict:
         with self._lock:
             value = self._jobs.get(job_id)
             # A missing in-memory job (including after restart) is not proof

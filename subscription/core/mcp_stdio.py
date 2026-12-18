@@ -14,6 +14,7 @@ import sqlite3
 import sys
 import threading
 import time
+import collab_perf
 import continuation
 import resource_roles
 import team_mail
@@ -65,6 +66,8 @@ _PATH = {"type": "string", "minLength": 1, "maxLength": 240,
 _EVIDENCE = {"type": "array", "maxItems": 3, "uniqueItems": True,
              "items": {"type": "string", "minLength": 1, "maxLength": 1000}}
 _DISCUSS = {
+    "equivalent_after_review": {"type": "boolean", "const": True,
+        "description": "Host has checked all three conclusions and conditions for equivalence. Requires identical evidence."},
     "require_exchange": {"type": "boolean", "const": True,
                          "description": "Only on exchange when the user requires both rounds."},
     "stage": {"type": "string", "enum": ["open", "exchange"]},
@@ -173,8 +176,11 @@ TOOLS = [
                      "limited. This does not verify login, quota or billing."),
      "annotations": {"readOnlyHint": False, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": {
+         "history_days": {"type":"integer", "minimum":1, "maximum":30},
+         "review_pack": collab_perf.REVIEW_SCHEMA,
+         "work_kind": {"type":"string", "enum":list(collab_perf.KINDS)},
          "performance_only": {"type": "boolean", "const": True,
-                              "description": "Use alone for anonymous process counters without probing clients."},
+                              "description": "Use alone for process counters, or with history_days for stored aggregates. Neither probes clients."},
          "scope": {"type": "string", "enum": ["claude", "grok", "team"],
                    "description": "Probe only the selected provider, or both for team (default)."}},
          "additionalProperties": False}},
@@ -278,7 +284,9 @@ def _collect_first(core, key, receipt, seconds):
         return receipt
     started = time.monotonic_ns()
     try:
-        notice = core.wait(key, seconds=seconds)
+        blocked = any(item.get("status") in ("not_submitted", "submission_uncertain")
+                      for item in receipt["members"].values())
+        notice = core.wait(key, seconds=0 if blocked else seconds)
     except Exception:
         return {**receipt, "collection": "unavailable"}
     finally:
@@ -298,14 +306,38 @@ def _collect_first(core, key, receipt, seconds):
             # Preserve the dispatch receipt and any completed peer.
             continue
     state = "received" if results else ("timed_out" if notice.get("timed_out") else "unavailable")
-    return {**receipt, "collection": state, "early_results": results}
+    if blocked and not results:
+        state = "peer_unavailable"
+    return {**receipt, "collection": state, "early_results": results,
+            "ready_for_review": [p for p, r in results.items() if r.get("review_ref")],
+            "follow_original_only": [p for p, item in receipt["members"].items()
+                                     if p not in results and item.get("status") != "not_submitted"]}
 
 
 def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=None) -> dict:
+    if name == "collab_status" and isinstance(arguments, dict) and "review_pack" in arguments:
+        try:
+            if len(arguments) != 1:
+                raise ValueError
+            return {"review": collab_perf.review_pack(arguments["review_pack"])}
+        except (ValueError, TypeError):
+            raise InputError("invalid review preview") from None
     if name == "collab_status" and isinstance(arguments, dict) and "performance_only" in arguments:
-        if set(arguments) != {"performance_only"} or arguments["performance_only"] is not True:
+        if arguments.keys() - {"performance_only", "history_days"} or arguments["performance_only"] is not True:
             raise InputError("invalid performance query")
-        return {"performance": _PERF.snapshot()}
+        reply = {"performance": _PERF.snapshot()}
+        if "history_days" in arguments:
+            days = arguments["history_days"]
+            if type(days) is not int or not 1 <= days <= 30:
+                raise InputError("invalid history window")
+            try:
+                with core._read_db(timeout=1) as db:
+                    reply["history"] = collab_perf.history(db, arguments["history_days"])
+            except ValueError:
+                raise InputError("invalid history window") from None
+            except (OSError, sqlite3.Error):
+                reply["history"] = {"unavailable": True}
+        return reply
     started = time.monotonic_ns()
     reply = None
     try:
@@ -331,8 +363,20 @@ def _invoke(core: Coordinator, name: str, arguments: dict, *, submit_slots=None)
         return core.chain(**arguments)
     if name == "collab_resume" and set(_RESUME_REQUIRED) <= arguments.keys() <= _RESUME.keys():
         return core.resume(**arguments)
-    if name == "collab_status" and arguments.keys() <= {"scope"}:
-        return core.status(**arguments)
+    if name == "collab_status" and arguments.keys() <= {"scope", "work_kind"}:
+        if "work_kind" not in arguments:
+            return core.status(**arguments)
+        category = arguments["work_kind"]
+        if category not in collab_perf.KINDS:
+            raise InputError("invalid work kind")
+        reply = core.status(scope=arguments.get("scope", "team"))
+        try:
+            with core._read_db(timeout=0.1) as db:
+                recent = collab_perf.timings(db, category)
+        except (OSError, sqlite3.Error):
+            recent = {}
+        reply["schedule"] = collab_perf.schedule(reply["providers"], category, recent)
+        return reply
     if name in ("collab_submit", "collab_submit_pair", "collab_develop", "collab_discuss") and "assignment" in arguments:
         if not isinstance(arguments["assignment"], dict):
             raise InputError("invalid assignment", code="invalid_assignment")
@@ -415,7 +459,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}, "logging": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.8.6"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.9.0"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Use resource_plan in addition to roles. Consult only relevant local references "
@@ -427,6 +471,9 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "decide locally and replan with explicit choices as needed. Direct means no dispatch. "
                           "For specialist work probe only its provider. For complex work use team (Claude and Grok). "
                           "Pass the scope to collab_status and the unchanged assignment to submissions. "
+                          "Use work_kind to prioritize equivalent authorized checks. Never override a role or dependency. "
+                          "For self-contained edits with a verified accepted baseline, preview review_pack alone before sending. "
+                          "On peer_unavailable continue independent work, following original receipts only. "
                           "The lead proposes the approach. Codex owns execution, checks and final decisions. "
                           "Send a separate task per recipient. Use collab_submit for single or ordered work. "
                           "On reconnect inspect an interrupted ordinary Grok-first request from this chat "
@@ -438,6 +485,8 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "original receipts. Use verified parts now and retain pending jobs without resubmission. "
                           "On stage=stopped review the opening; no exchange was sent. When both rounds are "
                           "required set require_exchange=true on the approved exchange. "
+                          "Only after checking that conclusions, conditions and limitations agree, and both evidence lists "
+                          "are identical, set equivalent_after_review=true for different wording. "
                           "For a tier 4 plan, use collab_discuss open instead of a regular pair. Independently "
                           "assess the question. Review both results and permissions before one exchange of the "
                           "authorized POINT lines and optional EVIDENCE. Stop the exchange on gaps. Review the final pair. "

@@ -87,6 +87,47 @@ def _usage_models(usage):
     return models
 
 
+_TOKEN_NAMES = {
+    "inputTokens": "input_tokens", "outputTokens": "output_tokens",
+    "reasoningTokens": "reasoning_tokens", "totalTokens": "total_tokens",
+    "cacheReadInputTokens": "cache_read_input_tokens",
+    "cacheCreationInputTokens": "cache_creation_input_tokens",
+}
+
+
+def _token_usage(*sources):
+    """Project explicit counters once. Never sum mirrors or infer missing totals."""
+    counts = {}
+    for source in sources:
+        if not isinstance(source, dict):
+            return {}
+        for field, key in _TOKEN_NAMES.items():
+            for name in (field, key):
+                if name in source:
+                    number = source[name]
+                    if (type(number) is not int or not 0 <= number < 2**53
+                            or counts.get(key, number) != number):
+                        return {}
+                    counts[key] = number
+    if ("total_tokens" in counts and
+            counts["total_tokens"] < counts.get("input_tokens", 0) + counts.get("output_tokens", 0)):
+        return {}
+    return counts if any(counts.values()) else {}
+
+
+def _grok_token_usage(usage):
+    """Use only this session and its single-model breakdown, never profile totals."""
+    session = usage.get("session", {})
+    sources = [session]
+    for section in (usage, session):
+        if "modelUsage" in section:
+            models = section["modelUsage"]
+            if len(models) != 1:
+                return {}
+            sources.append(next(iter(models.values())))
+    return _token_usage(*sources)
+
+
 def _projection(summary_raw, usage_raw, session_id, work, expected_model, expected_effort):
     summary, usage = _unique_json(summary_raw), _unique_json(usage_raw)
     info = summary.get("info")
@@ -111,6 +152,10 @@ def _projection(summary_raw, usage_raw, session_id, work, expected_model, expect
                client_effort_matches_requested=effort_matches,
                observed_model=observed if observed in allowed else None,
                observed_effort=effort)
+    if model_matches and effort_matches:
+        counts = _grok_token_usage(usage)
+        if counts:
+            out["token_usage"] = counts
     return out
 
 

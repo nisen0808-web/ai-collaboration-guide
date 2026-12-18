@@ -98,6 +98,22 @@ class DiscussionStopLedger(unittest.TestCase):
             adapter.submit.assert_called_once()
             self.assertIn(d.compact_prompt(d.opening(TOPIC)), adapter.submit.call_args.kwargs["task"])
 
+    def test_different_wording_requires_verified_host_attestation(self):
+        args = self.matching_opening()
+        args["codex_view"] = "Buffer bursts with a queue."
+        stop = self.send(**args, equivalent_after_review=True)
+        self.assertEqual(stop["stop_reason"], "reviewed_equivalence")
+        self.assertTrue(stop["review_required"])
+        self.assertEqual(self.core.get(NEXT)["status"], "not_found")
+        self.assertEqual(self.send(**args, require_exchange=True, equivalent_after_review=True)["stage"], "exchange")
+        self.wait_receipts()
+
+    def test_contrary_evidence_or_empty_evidence_never_auto_stops(self):
+        for left, right in (([], []), (["one"], ["two"]), (["one"], [])):
+            self.assertIsNone(d.reviewed_agreement("host", "a", "b", left, right))
+        self.blocked({**self.matching_opening(), "equivalent_after_review": True,
+                      "grok_evidence": ["wrong"]})
+
     def test_explicit_second_round_honored(self):
         args = self.matching_opening()
         sent = self.send(**args, require_exchange=True)

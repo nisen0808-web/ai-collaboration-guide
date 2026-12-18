@@ -213,6 +213,47 @@ def _model_quality(payload: object, requested_model: str) -> dict:
     return quality
 
 
+_TOKEN_NAMES = {
+    "inputTokens": "input_tokens", "outputTokens": "output_tokens",
+    "reasoningTokens": "reasoning_tokens", "totalTokens": "total_tokens",
+    "cacheReadInputTokens": "cache_read_input_tokens",
+    "cacheCreationInputTokens": "cache_creation_input_tokens",
+}
+
+
+def _token_usage(*sources):
+    """Project explicit counters once. Never sum mirrors or infer missing totals."""
+    counts = {}
+    for source in sources:
+        if not isinstance(source, dict):
+            return {}
+        for field, key in _TOKEN_NAMES.items():
+            for name in (field, key):
+                if name in source:
+                    number = source[name]
+                    if (type(number) is not int or not 0 <= number < 2**53
+                            or counts.get(key, number) != number):
+                        return {}
+                    counts[key] = number
+    if ("total_tokens" in counts and
+            counts["total_tokens"] < counts.get("input_tokens", 0) + counts.get("output_tokens", 0)):
+        return {}
+    return counts if any(counts.values()) else {}
+
+
+def _usage_fields(job_id, result, quality):
+    """Only expose the counters from a confirmed complete result for this job."""
+    if (job_id and result.get("job_id") == job_id and result.get("status") == "succeeded"
+            and result.get("local_exit_confirmed") is True and result.get("release_basis") is None
+            and result.get("truncated", False) is False and result.get("error") in (None, "")
+            and result.get("content_status") is None and result.get("output_kind", "final") == "final"
+            and result["output"].strip() and quality.get("model_usage_matches_requested") is True):
+        usage = _token_usage(result.get("token_usage"))
+        if usage:
+            return {"job_id": job_id, "token_usage": usage}
+    return {}
+
+
 def _unambiguous_json(text: str) -> object:
     """Reject duplicate members and non-standard constants in CLI JSON."""
     def unique_pairs(pairs):
@@ -324,7 +365,7 @@ def _stored_session_quality(value: object) -> dict:
             "client_evidence_status": status, "session_cleanup": cleanup}
 
 
-def _stored_answer(status: str, result: object, session_quality: dict | None) -> dict:
+def _stored_answer(status: str, result: object, session_quality: dict | None, *, usage_job_id=None) -> dict:
     """Project the same answer and metadata from both ledger readers."""
     if not isinstance(result, dict) or not isinstance(result.get("output"), str):
         raise ValueError("invalid result")
@@ -339,6 +380,7 @@ def _stored_answer(status: str, result: object, session_quality: dict | None) ->
                       quality_verification=quality)
         if result.get("content_status") in ("incomplete", "refused"):
             answer["status"] = result["content_status"]
+        answer.update(_usage_fields(usage_job_id, result, quality))
     if result.get("truncated") is True:
         answer["truncated"] = True
     return answer
@@ -452,7 +494,10 @@ class ClaudeAdapter:
             entry = self._jobs.get(job_id)
             if entry is None:
                 return {"status": "submission_uncertain", "error": "unknown_job"}
-            return {key: value for key, value in entry.items() if key not in ("digest", "_session_id")}
+            result = {key: value for key, value in entry.items() if key not in ("digest", "_session_id")}
+            if "token_usage" in result:
+                result.update(job_id=job_id, token_usage=dict(result["token_usage"]))
+            return result
 
     def status(self) -> dict:
         """Configuration only; this is not evidence of current login or quota."""
@@ -621,6 +666,10 @@ class ClaudeAdapter:
             elif stop not in (None, "end_turn") or not payload["result"].strip():
                 completion["content_status"] = "incomplete"
             quality = _model_quality(payload, self.model)
+            if not completion and quality["model_usage_matches_requested"] is True:
+                counts = _token_usage(payload.get("usage", {}), payload["modelUsage"][self.model])
+                if counts:
+                    completion["token_usage"] = counts
             if session_quality is not None:
                 quality.update(session_quality)
             self._update(job_id, status="succeeded", output=payload["result"],

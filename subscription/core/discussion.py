@@ -172,6 +172,17 @@ def stop_reason(codex_view, claude_point, grok_point, claude_evidence=None, grok
     return "identical_arguments"
 
 
+def reviewed_agreement(codex_view, claude_point, grok_point, claude_evidence, grok_evidence):
+    """A host attestation can cover different wording, never absent or conflicting evidence."""
+    if not claude_evidence or claude_evidence != grok_evidence:
+        return None
+    # Require each point to pass the exact-match format and evidence checks.
+    if all(stop_reason(view, view, view, claude_evidence, grok_evidence)
+           for view in (codex_view, claude_point, grok_point)):
+        return "reviewed_equivalence"
+    return None
+
+
 def exchange_key(request_key):
     if not isinstance(request_key, str) or not request_key.strip() or re.search(r"[\ud800-\udfff]", request_key):
         raise Invalid("invalid discussion key")

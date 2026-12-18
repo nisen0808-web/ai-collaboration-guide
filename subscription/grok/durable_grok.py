@@ -29,11 +29,11 @@ else:
     from ledger_privacy import checked_database
 
 if __package__:
-    from .grok_adapter import GrokAdapter, _MAX_TASK_BYTES, _NETWORK_ENV_NAMES
+    from .grok_adapter import GrokAdapter, _MAX_TASK_BYTES, _NETWORK_ENV_NAMES, _poll_projection
     from .session_evidence import _unique_json
 else:
     # The detached worker executes this file directly.
-    from grok_adapter import GrokAdapter, _MAX_TASK_BYTES, _NETWORK_ENV_NAMES
+    from grok_adapter import GrokAdapter, _MAX_TASK_BYTES, _NETWORK_ENV_NAMES, _poll_projection
     from session_evidence import _unique_json
 
 
@@ -823,7 +823,7 @@ class DurableGrokAdapter:
             if result.get("error") == "operator_released":
                 result["local_exit_confirmed"] = False
                 result["error"] = "process_exit_unconfirmed"
-        return result
+        return _poll_projection(result)
 
     def status(self) -> dict:
         self._flush_known_unstarted()
@@ -907,7 +907,7 @@ def _run_claimed(ledger: _Ledger, job_id: str) -> int:
                 return False
             if original_update(current_id, **fields) is not True:
                 return False
-            return ledger.store(job_id, adapter.poll(job_id)) is True
+            return ledger.store(job_id, adapter._snapshot(job_id)) is True
         except Exception:
             # A metadata-write problem must not kill a live child. Polling
             # remains conservative until a later update can be persisted.

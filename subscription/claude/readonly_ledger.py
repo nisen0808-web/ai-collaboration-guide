@@ -127,7 +127,8 @@ class ReadOnlyClaudeLedger:
                 if (not isinstance(result, dict) or result.get("job_id", job_id) != job_id
                         or result.get("status", status) != status):
                     raise ValueError("mismatched result")
-                projected = _stored_answer(status, result, session_quality)
+                projected = _stored_answer(status, result, session_quality,
+                                           usage_job_id=job_id if error in (None, "") else None)
                 # Only a boolean explicitly written in this result can be
                 # projected. Older files must not acquire inferred evidence.
                 local_exit = result.get("local_exit_confirmed")

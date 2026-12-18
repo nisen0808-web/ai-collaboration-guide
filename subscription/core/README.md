@@ -55,7 +55,7 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.8.6
+## Tool behavior in MCP 0.9.0
 
 On a fresh independent pair, optional `collect_seconds` waits up to 30 seconds
 for the first completion signal. Reading a result still uses the original member key
@@ -65,7 +65,17 @@ no review decision. See [discussion](../DISCUSSION.md) for the explicit two-roun
 
 Use `collab_status` with only `performance_only=true` for per-process aggregate
 method durations and task byte counts. These counters exclude host approval time
-and do not estimate billing. No prompts or request IDs are retained in counters.
+and do not estimate billing. No prompts or request IDs are retained in process counters.
+
+Add `history_days` (1–30) to read stored aggregates. The local timing table
+uses a task digest to avoid counting replayed results twice. Only report explicit
+counter fields from a bound successful job. No inferred totals or costs.
+Use `work_kind` with a scoped status probe to prioritize equivalent checks.
+Use `review_pack` alone for a local preview. A host must verify the accepted
+baseline and authorize the selected units before sending anything.
+Run `python -I -B benchmark_offline.py --runs 7` in the parent directory to
+measure synthetic mailbox calls. The offline suite also checks deterministic
+limits on submissions, reads and prompt bytes.
 
 A pair member can be accepted only with a current review reference. If a
 successful receipt includes an exit code, it must be the integer zero. A

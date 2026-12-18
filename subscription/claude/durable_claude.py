@@ -22,12 +22,12 @@ import uuid
 
 if __package__:
     from .claude_adapter import (ClaudeAdapter, PRELAUNCH_ERRORS, child_environment, _absolute,
-                                 _stored_answer, _stored_model_quality, _stored_session_quality, _unambiguous_json, _valid_task)
+                                 _stored_answer, _stored_model_quality, _stored_session_quality, _unambiguous_json, _usage_fields, _valid_task)
 else:
     # Detached execution uses this file as a script; Python then adds its
     # containing directory rather than the package parent to sys.path.
     from claude_adapter import (ClaudeAdapter, PRELAUNCH_ERRORS, child_environment, _absolute,
-                                _stored_answer, _stored_model_quality, _stored_session_quality, _unambiguous_json, _valid_task)
+                                _stored_answer, _stored_model_quality, _stored_session_quality, _unambiguous_json, _usage_fields, _valid_task)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 if __package__ and "." in __package__:
@@ -538,7 +538,8 @@ class DurableClaudeAdapter:
                 if (not isinstance(result, dict) or result.get("job_id", job_id) != job_id
                         or result.get("status", status) != status):
                     raise ValueError("mismatched result")
-                safe = _stored_answer(status, result, session_quality)
+                safe = _stored_answer(status, result, session_quality,
+                                      usage_job_id=job_id if error in (None, "") else None)
                 local_exit = _stored_local_exit(result, error)
                 if local_exit is not None:
                     safe["local_exit_confirmed"] = local_exit
@@ -715,6 +716,7 @@ def _run_worker(state_dir: str, job_id: str, *, raw=None, claimed_callback=None,
                     if status == "succeeded":
                         saved["quality_verification"] = _stored_model_quality(
                             result.get("quality_verification"), message["model"])
+                        saved.update(_usage_fields(job_id, result, saved["quality_verification"]))
                         if result.get("content_status") in ("incomplete", "refused"):
                             saved["content_status"] = result["content_status"]
                     else:

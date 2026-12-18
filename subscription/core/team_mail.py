@@ -272,9 +272,15 @@ def _current_history(port, con, rows, history):
     return observations
 
 
-def _report(port, row, reply, item, history):
+def _report(port, row, item, replayed, history):
     """Recheck this call's observations in the final transaction. Never mint old tickets."""
     turn, thread = row["turn"], row["thread"]
+    # A refreshed or replayed turn can already have an outstanding ticket.
+    # Commit its revocation before a fallible history poll, as before.
+    reply = None
+    if row["binding"] or (history is None and turn > 1):
+        with _tx(port) as con:
+            reply = _collect(port, row, item, replayed, con)
     if turn == 1:
         history = {}
     elif history is None:
@@ -284,8 +290,12 @@ def _report(port, row, reply, item, history):
     # Polling history may have taken long enough to advance the thread,
     # replace a read or consume a ticket. Take the snapshot only now.
     with _tx(port) as con:
+        # On a newly reserved turn no extra history poll is needed. Issue
+        # the first ticket and verify the report on this single snapshot.
+        if reply is None:
+            reply = _collect(port, row, item, replayed, con)
         rows = _prefix(con, thread, turn)
-        if not rows or rows[-1]["client_key"] != row["client_key"]:
+        if len(rows) != turn or rows[-1]["client_key"] != row["client_key"]:
             raise Invalid("mail_stale")
         selection, questions = _plan(con, thread)
         head = _get(con, thread, None)
@@ -323,8 +333,7 @@ def _receive(port, row, wait, replayed, history=None):
     # database read fails, keep the original lookup coordinates available.
     try:
         item = {} if row["busy"] else _poll(port, row, wait)
-        reply = _collect(port, row, item, replayed)
-        return _report(port, row, reply, item, history)
+        return _report(port, row, item, replayed, history)
     except Invalid:
         raise
     except Exception:
@@ -332,44 +341,43 @@ def _receive(port, row, wait, replayed, history=None):
                     replayed=replayed, status="submission_uncertain", mailbox_verified=False)
 
 
-def _collect(port, row, item, replayed):
+def _collect(port, row, item, replayed, con):
     thread, turn = row["thread"], row["turn"]
     reply = dict(request_key=thread, turn=turn, provider=row["provider"],
                  replayed=replayed, status="submission_uncertain")
     if row["busy"]:
         return dict(reply, status="not_submitted", reason="provider_busy")
-    with _tx(port) as con:
-        latest = _get(con, thread, turn)
-        if not latest or latest["client_key"] != row["client_key"]:
-            raise Invalid("mail_stale")
-        if latest["busy"]:
-            return dict(reply, status="not_submitted", reason="provider_busy")
-        # A poll may have finished before a newer observation but reached
-        # this lock later. Never revive a ticket from that obsolete read.
-        if (item.get("mailbox_verified") is True
-                and not port.current(row["provider"], row["client_key"], item, con)):
-            return reply
-        binding = _binding(item)
-        if latest["binding"] and binding != latest["binding"] and item.get("error") != "mail_secret":
-            item = {"status": "submission_uncertain"}
-        elif binding and not latest["binding"]:
-            con.execute("UPDATE mail_turns SET binding=? WHERE client_key=?", (binding, row["client_key"]))
-        for field in ("status", "error", "reason", "quality_verification", "task_id", "job_id",
-                      "goal_id", "local_exit_confirmed", "truncated", "mailbox_verified"):
-            if field in item:
-                reply[field] = item[field]
-        if reply["status"] == "not_found":
-            reply["status"] = "submission_uncertain"
-        body = item.get("output")
-        if isinstance(body, str):
-            reply["output"] = body
-        proof = _proof(latest, item) if not _get(con, thread, turn + 1) else None
-        review = None
-        if proof:
-            review = latest["review"] if latest["proof"] == proof else secrets.token_hex(32)
-            reply.update(review_ref=review, next_recipient=latest["peer"])
-        con.execute("UPDATE mail_turns SET proof=?, review=? WHERE client_key=?",
-                    (proof, review, row["client_key"]))
+    latest = _get(con, thread, turn)
+    if not latest or latest["client_key"] != row["client_key"]:
+        raise Invalid("mail_stale")
+    if latest["busy"]:
+        return dict(reply, status="not_submitted", reason="provider_busy")
+    # A poll may have finished before a newer observation but reached
+    # this lock later. Never revive a ticket from that obsolete read.
+    if (item.get("mailbox_verified") is True
+            and not port.current(row["provider"], row["client_key"], item, con)):
+        return reply
+    binding = _binding(item)
+    if latest["binding"] and binding != latest["binding"] and item.get("error") != "mail_secret":
+        item = {"status": "submission_uncertain"}
+    elif binding and not latest["binding"]:
+        con.execute("UPDATE mail_turns SET binding=? WHERE client_key=?", (binding, row["client_key"]))
+    for field in ("status", "error", "reason", "quality_verification", "task_id", "job_id",
+                  "goal_id", "local_exit_confirmed", "truncated", "mailbox_verified"):
+        if field in item:
+            reply[field] = item[field]
+    if reply["status"] == "not_found":
+        reply["status"] = "submission_uncertain"
+    body = item.get("output")
+    if isinstance(body, str):
+        reply["output"] = body
+    proof = _proof(latest, item) if not _get(con, thread, turn + 1) else None
+    review = None
+    if proof:
+        review = latest["review"] if latest["proof"] == proof else secrets.token_hex(32)
+        reply.update(review_ref=review, next_recipient=latest["peer"])
+    con.execute("UPDATE mail_turns SET proof=?, review=? WHERE client_key=?",
+                (proof, review, row["client_key"]))
     return reply
 
 

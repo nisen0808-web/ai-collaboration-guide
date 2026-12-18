@@ -20,9 +20,10 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
-    from . import continuation, discussion, discussion_route, lanes, resource_roles, team_mail
+    from . import collab_perf, continuation, discussion, discussion_route, lanes, resource_roles, team_mail
     from .routing import _INDEPENDENT, file_roles, preview_plan, resource_plan
 else:
+    import collab_perf
     import continuation
     import discussion
     import discussion_route
@@ -71,7 +72,7 @@ class _Performance:
             row[3] += int(not ok)
             if isinstance(result, dict):
                 self.collected += int(bool(result.get("early_results")))
-                self.stopped += int(result.get("stop_reason") == "identical_arguments")
+                self.stopped += int(result.get("stop_reason") in ("identical_arguments", "reviewed_equivalence"))
                 self.timeouts += int(result.get("timed_out") is True or
                                      result.get("collection") == "timed_out")
 
@@ -862,11 +863,14 @@ class Coordinator:
     def get(self, request_key: str) -> dict:
         validate_request_key(request_key)
         with self._read_db(timeout=10) as conn:
-            row = conn.execute("SELECT task_id, provider, status, job_id, reason FROM requests WHERE request_key = ?", (request_key,)).fetchone()
-            if row is None:
-                return {"status": "not_found"}
-            result = {**dict(row), **self._assignment(conn, request_key)}
-            self._attach_mode(conn, result)
+            return self._get_from(conn, request_key)
+
+    def _get_from(self, conn, request_key):
+        row = conn.execute("SELECT task_id, provider, status, job_id, reason FROM requests WHERE request_key = ?", (request_key,)).fetchone()
+        if row is None:
+            return {"status": "not_found"}
+        result = {**dict(row), **self._assignment(conn, request_key)}
+        self._attach_mode(conn, result)
         if result.get("status") == "incomplete" and result.get("reason") == "truncated_output":
             result.update(execution_status="succeeded", truncated=True)
         # 'dispatching' could be a live dispatch or a dead process. Either way,
@@ -974,6 +978,7 @@ class Coordinator:
                              (request_key, _canonical(assignment), after_key))
             conn.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'dispatching', NULL, NULL)",
                          (request_key, digest, task_id, provider))
+            collab_perf.mark(conn, provider, task_id, "start", task=task)
         receipt = self._dispatch(provider, task, request_key, task_id)
         if assignment is not None:
             receipt["assignment"] = assignment
@@ -1021,6 +1026,8 @@ class Coordinator:
             written = conn.execute("UPDATE requests SET status = ?, job_id = ?, reason = ? WHERE request_key = ? "
                                    "AND task_id = ? AND provider = ? AND status = 'dispatching'",
                                    (status, job_id, reason, request_key, task_id, provider)).rowcount
+            if written and status == "not_submitted":
+                collab_perf.mark(conn, provider, task_id, "finish", outcome=collab_perf.outcome(status, reason))
             if not written:
                 # A definite rejection contradicts an already recovered success.
                 # A missing receipt (uncertain, no job ID) does not.
@@ -1279,6 +1286,9 @@ class Coordinator:
         key = request_key
         if "require_exchange" in extra and (stage != "exchange" or extra["require_exchange"] is not True):
             raise InputError("invalid exchange preference", code="invalid_discussion")
+        if "equivalent_after_review" in extra and (stage != "exchange" or extra["equivalent_after_review"] is not True):
+            raise InputError("invalid review flag", code="invalid_discussion")
+        equivalent = extra.pop("equivalent_after_review", False)
         require_exchange = extra.pop("require_exchange", False)
         legacy = None
         try:
@@ -1308,12 +1318,12 @@ class Coordinator:
             raise InputError("invalid discussion", code="invalid_discussion") from None
         step = (request_key, hashlib.sha256(topic.encode()).hexdigest(), extra)
         result = self._pair(left, right, key, True, slots, assignment, discussion_step=step,
-                            legacy=legacy, require_exchange=require_exchange)
+                            legacy=legacy, require_exchange=require_exchange, equivalent=equivalent)
         if result.get("stop_reason"):
             return {**result, "request_key": request_key, "stage": "stopped", "tier": 4}
         return {**result, "request_key": key, "stage": stage, "tier": 4}
 
-    def _accept_opening(self, conn, assignment, opening_key, topic_digest, approval, require_exchange):
+    def _accept_opening(self, conn, assignment, opening_key, topic_digest, approval, require_exchange, equivalent):
         """Check and consume both references under the successor's reservation lock."""
         state, members = self._batch_rows(conn, opening_key)
         if (state != "pair_registered" or not conn.execute("""
@@ -1341,9 +1351,14 @@ class Coordinator:
         reason = discussion.stop_reason(approval["codex_view"], approval["claude_point"],
                                         approval["grok_point"], approval.get("claude_evidence"),
                                         approval.get("grok_evidence"))
+        if not reason and equivalent:
+            reason = discussion.reviewed_agreement(
+                approval["codex_view"], approval["claude_point"], approval["grok_point"],
+                approval.get("claude_evidence"), approval.get("grok_evidence"))
         if reason and not require_exchange:
             return reason
         for member in members.values():
+            collab_perf.mark(conn, member["provider"], member["task_id"], "review")
             conn.execute("UPDATE pair_members SET decision='accepted' WHERE request_key=?", (member["request_key"],))
         conn.execute("UPDATE requests SET status='completed' WHERE request_key=?", (opening_key,))
 
@@ -1360,7 +1375,7 @@ class Coordinator:
                           {"claude": claude_path, "grok": grok_path})
 
     def _pair(self, claude_task, grok_task, request_key, independent, slots, assignment, paths=None, *,
-              discussion_step=None, legacy=None, require_exchange=False):
+              discussion_step=None, legacy=None, require_exchange=False, equivalent=False):
         """Commit both reservations together. Only the creator may start either leg."""
         if independent is not True:
             raise InputError("independent tasks required")
@@ -1404,7 +1419,7 @@ class Coordinator:
                 # The parent occupies the ordinary request namespace too. A
                 # previous single-submit client cannot spend the same key again.
                 if after_key is not None:
-                    reason = self._accept_opening(conn, assignment, after_key, topic_digest, approval, require_exchange)
+                    reason = self._accept_opening(conn, assignment, after_key, topic_digest, approval, require_exchange, equivalent)
                     if reason:
                         return {"stop_reason": reason, "dispatched": False, "review_required": True}
                 batch = uuid.uuid4().hex
@@ -1434,6 +1449,7 @@ class Coordinator:
                     if paths:
                         conn.execute("INSERT INTO development_files(task_id,relative_path) VALUES (?,?)",
                                      (ident, paths[p]))
+                    collab_perf.mark(conn, p, ident, "start", task=tasks[p])
                     jobs[p] = (key, ident)
         if jobs:
             self._start_pair(tasks, jobs, self._pair_slots if slots is None else slots)
@@ -1451,6 +1467,8 @@ class Coordinator:
                         conn.execute("UPDATE requests SET status='not_submitted', reason=? "
                                      "WHERE request_key=? AND task_id=? AND status='dispatching'",
                                      (reason, key, ident))
+                        collab_perf.mark(conn, provider, ident, "finish",
+                                         outcome=collab_perf.outcome("not_submitted", reason))
                     return
                 self._dispatch(provider, tasks[provider], key, ident)
             except Exception:
@@ -1478,6 +1496,9 @@ class Coordinator:
             with self._db() as conn:
                 conn.executemany("UPDATE requests SET status='not_submitted', reason='provider_busy' "
                                  "WHERE request_key=? AND task_id=? AND status='dispatching'", busy)
+                for p, job in jobs.items():
+                    if job in busy:
+                        collab_perf.mark(conn, p, job[1], "finish", outcome="limited")
         # Leave time for the stdio server to flush a partial receipt at EOF.
         # A slow adapter retains its own slot and is not cancelled.
         deadline = time.monotonic() + 0.5
@@ -1657,6 +1678,7 @@ class Coordinator:
                     raise InputError("unexpected result reference", code="review_ref_invalid")
             if state == "pair_registered":
                 for p, (decision, _) in reviews.items():
+                    collab_perf.mark(conn, p, members[p]["task_id"], "review")
                     conn.execute("UPDATE pair_members SET decision=? WHERE request_key=?",
                                  (decision, members[p]["request_key"]))
                 conn.execute("UPDATE requests SET status='completed' WHERE request_key=?", (request_key,))
@@ -1674,7 +1696,27 @@ class Coordinator:
         """
         if provider not in ("claude", "grok"):
             raise InputError("unsupported provider")
-        current = self.get(request_key)
+        token = uuid.uuid4().hex
+
+        def register_read(conn):
+            conn.execute("INSERT OR REPLACE INTO result_reads VALUES (?, ?)", (request_key, token))
+            conn.execute("DELETE FROM mailbox_checks WHERE request_key=?", (request_key,))
+            return _owns_job(conn, request_key, provider, current)
+
+        bound = None
+        if _mailbox and not _recover_only:
+            # Revalidate every prior message, but look up its binding and claim
+            # the observation together. Never keep this lock during a poll.
+            validate_request_key(request_key)
+            with self._db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                current = self._get_from(conn, request_key)
+                if (current.get("provider") == provider and current.get("job_id")
+                        and current.get("status") != "not_submitted"
+                        and current.get("reason") != _RECEIPT_CONFLICT):
+                    bound = register_read(conn)
+        else:
+            current = self.get(request_key)
         if current.get("status") == "not_found":
             return current
         if current.get("provider") != provider:
@@ -1716,21 +1758,19 @@ class Coordinator:
         # Register before polling. A new read replaces a crashed reader too.
         # Claim the token in the same transaction as recording the result or
         # invalidating a receipt, so late responses can do neither.
-        token = uuid.uuid4().hex
-        with self._db() as conn:
-            if _recover_only:
-                # An inspection must not replace a live read, rotate a review
-                # already obtained by the host or read behind an existing child.
-                conn.execute("BEGIN IMMEDIATE")
-                if not conn.execute("""SELECT 1 FROM requests WHERE request_key=?
-                        AND status IN ('queued','running','submission_uncertain')
-                        AND NOT EXISTS (SELECT 1 FROM result_reads WHERE request_key=?)
-                        AND NOT EXISTS (SELECT 1 FROM work_assignments WHERE after_key=?)""",
-                        (request_key, request_key, request_key)).fetchone():
-                    return current
-            conn.execute("INSERT OR REPLACE INTO result_reads VALUES (?, ?)", (request_key, token))
-            conn.execute("DELETE FROM mailbox_checks WHERE request_key=?", (request_key,))
-            bound = _owns_job(conn, request_key, provider, current)
+        if bound is None:
+            with self._db() as conn:
+                if _recover_only:
+                    # An inspection must not replace a live read, rotate a review
+                    # already obtained by the host or read behind an existing child.
+                    conn.execute("BEGIN IMMEDIATE")
+                    if not conn.execute("""SELECT 1 FROM requests WHERE request_key=?
+                            AND status IN ('queued','running','submission_uncertain')
+                            AND NOT EXISTS (SELECT 1 FROM result_reads WHERE request_key=?)
+                            AND NOT EXISTS (SELECT 1 FROM work_assignments WHERE after_key=?)""",
+                            (request_key, request_key, request_key)).fetchone():
+                        return current
+                bound = register_read(conn)
 
         def claim_read(conn):
             return conn.execute("DELETE FROM result_reads WHERE request_key=? AND token=?",
@@ -1832,6 +1872,16 @@ class Coordinator:
                           observed == "succeeded", request_key, provider, current["task_id"], current["job_id"]))
             persisted = conn.execute("SELECT status, reason FROM requests WHERE request_key = ?", (request_key,)).fetchone()
             actual = persisted["status"]
+            usage = {}
+            if actual == observed and actual in terminals:
+                if (actual == "succeeded" and response.get("job_id") == current["job_id"]
+                        and response.get("local_exit_confirmed") is True
+                        and response.get("error") in (None, "")
+                        and response.get("release_basis") != "operator_confirmed"):
+                    usage = collab_perf.clean_usage(response.get("token_usage"))
+                if current.get("status") != actual or usage:
+                    collab_perf.mark(conn, provider, current["task_id"], "finish",
+                                     outcome=collab_perf.outcome(observed, response.get("error")), usage=usage)
             current["reason"] = persisted["reason"]
             was_truncated = actual == "incomplete" and persisted["reason"] == "truncated_output"
             # Only a fresh complete result can mint a content-review reference.
@@ -1892,6 +1942,8 @@ class Coordinator:
                 return _result_unavailable({**current, "status": actual, "execution_status": "succeeded", "truncated": True}, "provider_state_inconsistent")
             return {**current, "status": actual, "poll_error": "provider_state_inconsistent"}
         result = {**current, "status": actual}
+        if usage:
+            result["token_usage"] = usage
         if mail_ready:
             result["_mail_token"] = token
         if handoff_issue:
