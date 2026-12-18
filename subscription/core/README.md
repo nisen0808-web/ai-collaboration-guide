@@ -55,7 +55,17 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.9.1
+## Tool behavior in MCP 0.9.2
+
+For new pairs, `first_ready=true` requires positive `collect_seconds`. A verified candidate
+can end result collection early. Review every required response before closing the pair.
+For 1–3 ordinary independent requests at one provider use `request_keys` instead of
+`request_key` on `collab_result`. Validate the whole set before reading. Follow only the
+original IDs on partial results. For repeated ledger snapshots start with `since=""`, then
+supply the previous cursor on the same lookup. An unchanged view requires its base.
+No cursor applies to expired approvals. History includes observed read counts and fixed
+regression flags. The cost planner compares bytes before transmission only when called
+locally. Neither estimates nor cursors grant permission.
 
 For a new self-contained offline check, `provider="auto"` requires explicit eligibility of both members.
 No automatic fallback, attached materials, named roles or existing handoff may be supplied.

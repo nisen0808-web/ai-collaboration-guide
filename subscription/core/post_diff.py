@@ -2,6 +2,7 @@
 
 import re
 
+import cost_review
 from recent_posts import LIMIT, TARGET
 
 
@@ -25,6 +26,12 @@ POST_DIFF_SCHEMA = _object({
     "prior": _object({**_SCOPE, "rows": _ROWS}),
     "current": {**_ROWS, "minItems": TARGET},
 })
+POST_DIFF_SCHEMA["properties"]["cost_hint"] = {
+    "type": "object", "additionalProperties": False, "required": ["item_bytes", "overhead_bytes"],
+    "properties": {"item_bytes": {"type": "integer", "minimum": 1, "maximum": 1000000000},
+                   "overhead_bytes": {"type": "integer", "minimum": 0, "maximum": 1000000000}},
+    "description": "Estimated bytes per detail and total extra bytes including manifest. Advice only.",
+}
 POST_DIFF_SCHEMA["description"] = (
     "仅比较同一授权范围的公开帖子。scope 填匿名范围编号，author 不带 @，cutoff_ms 为截止时间。"
     "先独立核对本次完整时间线。current 和 prior.rows 都按新到旧列 [十进制ID字符串,全文UTF8的SHA256小写]，"
@@ -59,7 +66,8 @@ def _batches(ids):
 def post_diff(plan):
     """Compare independently supplied manifests, never infer freshness from matching IDs."""
     blocked = {"state": "unavailable", "reading_verified": False, "latest_verified": False}
-    if not (isinstance(plan, dict) and plan.keys() == POST_DIFF_SCHEMA["properties"].keys()
+    if not (isinstance(plan, dict) and plan.keys() - {"cost_hint"} == set(POST_DIFF_SCHEMA["required"])
+            and ("cost_hint" not in plan or cost_review.valid_hint(plan["cost_hint"]))
             and plan["same_scope_authorized"] is True and plan["timeline_verified"] is True):
         return blocked
     prior = plan["prior"]
@@ -79,7 +87,10 @@ def post_diff(plan):
             reusable.append(ident)
         else:
             missing.append(ident)
-    return {**blocked, "state": "preview", "reusable_ids": reusable,
-            "detail_ids": missing, "detail_batches": _batches(missing),
-            # Once details are resolved, every post still requires a fresh reading.
-            "reading_batches": _batches(list(current)) if not missing else []}
+    result = {**blocked, "state": "preview", "reusable_ids": reusable,
+              "detail_ids": missing, "detail_batches": _batches(missing),
+              # Once details are resolved, every post still requires a fresh reading.
+              "reading_batches": _batches(list(current)) if not missing else []}
+    if "cost_hint" in plan:
+        result["cost_hint"] = cost_review.timeline_cost(plan["cost_hint"], len(reusable), len(missing))
+    return result

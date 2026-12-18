@@ -49,3 +49,47 @@ def choose(providers, schedule):
             if type(n) is int and type(maximum) is int and 0 <= n < maximum:
                 return provider
     return None
+
+
+CURSOR = {"type": "string", "maxLength": 1600,
+          "description": "Optional. Empty to start. Reuse only on the same read; never an approval or receipt."}
+
+
+def valid_cursor(value):
+    return isinstance(value, str) and (not value or
+        len(value) <= CURSOR["maxLength"] and re.fullmatch(r"d1(?:\.[0-9a-f]{24}){2,52}", value) is not None)
+
+
+def _digest(value):
+    import hashlib
+    data = json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(data.encode("ascii")).hexdigest()[:24]
+
+
+def delta(reply, since, scope):
+    """Presentation only, after authorization and verification. Never changes the stored state."""
+    if since is None:
+        return reply
+    if not valid_cursor(since):
+        raise ValueError("invalid cursor")
+    rows = reply.get("tasks")
+    if not isinstance(rows, list):
+        token = "d1." + _digest(scope) + "." + _digest(reply)
+        if token == since:
+            return {"cursor": token, "unchanged": True}
+        return dict(reply, cursor=token, unchanged=False)
+    if reply.get("truncated") or "x_window" in reply or len(rows) > 50:
+        return dict(reply, cursor="", full_snapshot=True)
+    # Rebuild the whole view on any membership/order or goal/material change.
+    # Changes to status and result contents are sent as whole rows, never snippets.
+    base = _digest([scope, reply.get("goal"), reply.get("materials"), [r.get("id") for r in rows]])
+    head = {k: v for k, v in reply.items() if k not in ("tasks", "materials", "goal")}
+    parts = ["d1", base, _digest(head)] + [_digest(r) for r in rows]
+    token = ".".join(parts)
+    old = since.split(".")
+    if len(parts) != len(old) or parts[1] != old[1]:
+        return dict(reply, cursor=token, full_snapshot=True, unchanged=False)
+    changed = [r for i, r in enumerate(rows, 3) if parts[i] != old[i]]
+    head["message"] = ("无变化，沿用此前记录。" if since == token else
+                       "仅包含变化的任务，保留此前完整记录。")
+    return dict(head, tasks=changed, cursor=token, full_snapshot=False, unchanged=since == token)

@@ -1,6 +1,7 @@
 """Local timing and review helpers. Never route, approve, store text or contact a client."""
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import json
 import re
@@ -58,6 +59,9 @@ def kind(text):
 _OBSERVATIONS = """CREATE TABLE IF NOT EXISTS collab_observed_v1(
     stamp TEXT PRIMARY KEY, dispatched INTEGER, queued INTEGER, running INTEGER,
     context_bytes INTEGER, material_bytes INTEGER, output_bytes INTEGER, fetch_ms INTEGER)"""
+_READS = """CREATE TABLE IF NOT EXISTS collab_reads_v1(
+    stamp TEXT PRIMARY KEY, reads INTEGER, flags INTEGER NOT NULL DEFAULT 0)"""
+_FLAGS = ("slowdown", "excessive_reads", "token_regression")
 _PHASES = ("dispatch", "queue", "to_running", "after_running", "to_result", "review")
 _BYTES = ("task", "context", "material", "task_with_context", "output")
 
@@ -97,8 +101,19 @@ def mark(db, provider, task_id, stage, *, task=None, outcome=None, usage=None,
             db.execute(_SCHEMA)
             db.execute("CREATE INDEX IF NOT EXISTS collab_started_v1 ON collab_timing_v1(started)")
             db.execute(_OBSERVATIONS)
+            db.execute(_READS)
+            # Index the two top-N wait paths separately. Limit per category
+            # without walking newer work from other providers or categories.
+            db.execute("""CREATE INDEX IF NOT EXISTS collab_returned_v1 ON collab_timing_v1(provider, started)
+                          WHERE outcome='returned'""")
+            db.execute("""CREATE INDEX IF NOT EXISTS collab_kind_v1 ON collab_timing_v1(provider, kind, started)
+                          WHERE outcome='returned'""")
+            db.execute("""CREATE INDEX IF NOT EXISTS collab_resolved_v1 ON collab_timing_v1(provider, kind, started)
+                          WHERE outcome IN ('returned','limited','failed')""")
             cutoff = now - 30*DAY
             db.execute("""DELETE FROM collab_observed_v1 WHERE stamp IN
+                          (SELECT stamp FROM collab_timing_v1 WHERE started<?)""", (cutoff,))
+            db.execute("""DELETE FROM collab_reads_v1 WHERE stamp IN
                           (SELECT stamp FROM collab_timing_v1 WHERE started<?)""", (cutoff,))
             db.execute("DELETE FROM collab_timing_v1 WHERE started<?", (cutoff,))
             size = len(task.encode("utf-8"))
@@ -112,6 +127,12 @@ def mark(db, provider, task_id, stage, *, task=None, outcome=None, usage=None,
                               VALUES(?,?,?)""", (stamp, context_size, material_bytes))
         elif stage in ("dispatched", "queued", "running"):
             _observe(db, stamp, stage, now)
+        elif stage == "read":
+            # Count an actual provider read, never a replay of a stored result.
+            db.execute("""INSERT INTO collab_reads_v1(stamp,reads)
+                          SELECT stamp,1 FROM collab_timing_v1
+                          WHERE stamp=? AND started<=? AND finished IS NULL
+                          ON CONFLICT(stamp) DO UPDATE SET reads=reads+1""", (stamp, now))
         elif stage == "review":
             db.execute("""UPDATE collab_timing_v1 SET reviewed=?
                           WHERE stamp=? AND reviewed IS NULL AND finished<=?""", (now, stamp, now))
@@ -120,18 +141,24 @@ def mark(db, provider, task_id, stage, *, task=None, outcome=None, usage=None,
             first = db.execute("""UPDATE collab_timing_v1 SET finished=?, outcome=?
                                   WHERE stamp=? AND finished IS NULL AND started<=?""",
                                (now, outcome, stamp, now)).rowcount
+            updated = 0
             values = clean_usage(usage)
             if outcome == "returned" and values:
                 # A later verified job read may supply previously absent usage.
                 clauses = ", ".join(k + "=?" for k in FIELDS)
                 checks = " AND ".join(k + " IS NULL" for k in FIELDS)
-                db.execute(f"UPDATE collab_timing_v1 SET {clauses} WHERE stamp=? AND outcome='returned' AND {checks}",
-                           [values.get(k) for k in FIELDS] + [stamp])
+                updated = db.execute(f"UPDATE collab_timing_v1 SET {clauses} WHERE stamp=? AND outcome='returned' AND {checks}",
+                           [values.get(k) for k in FIELDS] + [stamp]).rowcount
             if first and outcome == "returned" and output is not None:
                 elapsed = fetch_ms if type(fetch_ms) is int and 0 <= fetch_ms <= _LIMIT else None
                 db.execute("UPDATE collab_observed_v1 SET output_bytes=?,fetch_ms=? WHERE stamp=?",
                            (_byte_size(output), elapsed, stamp))
-    except (sqlite3.Error, ValueError, TypeError, AttributeError):
+            if outcome == "returned" and (first or updated):
+                flags = _regressions(db, stamp)
+                if flags:
+                    db.execute("""INSERT INTO collab_reads_v1(stamp, flags) VALUES (?,?)
+                                  ON CONFLICT(stamp) DO UPDATE SET flags=flags | excluded.flags""", (stamp, flags))
+    except (sqlite3.Error, ValueError, TypeError, AttributeError, OverflowError):
         # Legacy ledger or unsupported statistics table. Never change receipt semantics.
         return
 
@@ -146,61 +173,148 @@ def outcome(status, code=None):
     return "returned" if status in ("succeeded", "awaiting_review") else "failed"
 
 
+def _valid(n):
+    return type(n) is int and 0 <= n <= _LIMIT
+
+
+def _regressions(db, stamp):
+    """Compare bounded, completed, non-overlapping observations. Do not infer missing usage."""
+    fields = "finished-started,reads,total_tokens,input_tokens,output_tokens,task_bytes,context_bytes"
+    tables = """collab_timing_v1 AS t LEFT JOIN collab_observed_v1 USING(stamp)
+                LEFT JOIN collab_reads_v1 USING(stamp)"""
+    current = db.execute(f"""SELECT {fields}, provider,kind,started,t.rowid FROM {tables}
+                             WHERE stamp=? AND outcome='returned'""", (stamp,)).fetchone()
+    if not current:
+        return 0
+    # An unknown payload size cannot establish a like-for-like comparison.
+    if not _valid(current[5]) or not _valid(current[6]):
+        return 0
+    provider, category, start, rowid = current[7:]
+    prior = db.execute(f"""SELECT {fields} FROM {tables}
+        WHERE provider=? AND kind=? AND outcome='returned' AND started BETWEEN ? AND ?
+        AND finished BETWEEN started AND ? AND t.rowid < ?
+        ORDER BY started DESC, t.rowid DESC LIMIT 20""",
+                       (provider, category, start - 7*DAY, start, start, rowid))
+    # Material bytes are already included in the task and context.
+    size = current[5] + current[6]
+    samples = [row for row in prior if _valid(row[5]) and _valid(row[6])
+               and abs(row[5] + row[6] - size) <= max(64, size // 4)]
+
+    def higher(index, factor, margin):
+        value = current[index]
+        valid = [row[index] for row in samples if _valid(row[index])]
+        if not _valid(value) or len(valid) < 3:
+            return False
+        baseline = statistics.median(valid)
+        return value >= max(factor * baseline, baseline + margin)
+
+    # Some clients only report components. Compare like fields individually,
+    # never add them or present a component as a verified total.
+    token_fields = (2,) if _valid(current[2]) else (3, 4)
+    flags = (higher(0, 2, 1000), higher(1, 2, 4), any(higher(index, 1.5, 128) for index in token_fields))
+    return sum(1 << i for i, triggered in enumerate(flags) if triggered)
+
+
+def _names(flags):
+    return [name for i, name in enumerate(_FLAGS) if flags & (1 << i)]
+
+
+def warnings(db, provider, task_id):
+    """Fixed codes only. Old databases and unavailable diagnostics cannot affect a receipt."""
+    if provider in PROVIDERS:
+        try:
+            row = db.execute("SELECT flags FROM collab_reads_v1 WHERE stamp=?",
+                             (_stamp(provider, task_id),)).fetchone()
+            if row and _valid(row[0]):
+                return _names(row[0])
+        except (sqlite3.Error, AttributeError, TypeError, ValueError):
+            pass
+    return []
+
+
 def _summary(samples):
     if not samples:
         return {"samples": 0, "median_ms": None, "p95_ms": None}
     samples.sort()
-    # Nearest rank. For small sets p95 may just be the maximum.
-    return {"samples": len(samples), "median_ms": statistics.median(samples),
-            "p95_ms": samples[(95 * len(samples) - 1) // 100]}
+    n = len(samples)
+    middle = samples[n // 2] if n % 2 else (samples[n // 2 - 1] + samples[n // 2]) / 2
+    return {"samples": n, "median_ms": middle, "p95_ms": samples[(95 * n - 1) // 100]}
 
 
-def _details(rows, now):
-    phases = {k: [] for k in _PHASES}
-    reads = []
-    totals = dict.fromkeys(_BYTES, 0)
-    coverage = dict.fromkeys(_BYTES, 0)
+_OUTCOMES = ("returned", "limited", "failed", "not_submitted")
+_MEASURES = (*FIELDS, "task_bytes", "context_bytes", "material_bytes",
+             "task_bytes+context_bytes", "output_bytes")
 
-    def count(field, size):
-        if type(size) is int and 0 <= size <= _LIMIT:
-            totals[field] += size
-            coverage[field] += 1
 
-    def duration(field, a, b):
-        if type(a) is int and type(b) is int and started <= a <= b <= now:
-            phases[field].append(b - a)
+@lru_cache(maxsize=4)
+def _aggregates(observed, reads):
+    # Keep each sum below SQLite's signed 64-bit limit, even for maximal
+    # validated counters. Only the exact percentile samples leave SQL.
+    columns = ["provider", "count(*)", "sum(outcome IS NULL)"]
+    columns.extend(f"sum(outcome='{label}')" for label in _OUTCOMES)
+    for field in _MEASURES:
+        condition = f"typeof({field})='integer' AND {field} BETWEEN 0 AND {_LIMIT}"
+        if field == "output_bytes":
+            condition += " AND outcome='returned'"
+        elif field == "task_bytes+context_bytes":
+            condition += " AND task_bytes>=0 AND context_bytes>=0"
+        columns.extend((f"sum({field}) FILTER (WHERE {condition})", f"count(*) FILTER (WHERE {condition})"))
+    for first, last in (("started", "dispatched"), ("queued", "running"), ("started", "running"),
+                        ("running", "finished"), ("started", "finished"), ("finished", "reviewed")):
+        extra = " AND outcome='returned'" if last == "finished" else ""
+        columns.append(f"""group_concat({last}-{first}) FILTER (WHERE {first}>=started
+                        AND {last} BETWEEN {first} AND :now AND typeof({first})='integer'
+                        AND typeof({last})='integer'{extra})""")
+    columns.extend(f"""group_concat({key}) FILTER (WHERE outcome='returned'
+                    AND typeof({key})='integer' AND {key} BETWEEN 0 AND {_LIMIT})""" for key in ("fetch_ms", "reads"))
+    columns.extend(f"max(flags & {1 << i})" for i in range(len(_FLAGS)))
+    join = ("LEFT JOIN collab_observed_v1 USING(stamp)" if observed else
+            """CROSS JOIN (SELECT NULL AS dispatched,NULL AS queued,NULL AS running,NULL AS context_bytes,
+                           NULL AS material_bytes,NULL AS output_bytes,NULL AS fetch_ms)""")
+    counters = ("LEFT JOIN collab_reads_v1 USING(stamp)" if reads else
+                "CROSS JOIN (SELECT NULL AS reads,0 AS flags)")
+    return f"""SELECT {", ".join(columns)} FROM collab_timing_v1 AS t {join} {counters}
+               WHERE started BETWEEN :since AND :now AND provider IN ('claude','grok')
+               GROUP BY provider, (t.rowid >> 9)"""
 
-    for row in rows:
-        outcome, started, finished, reviewed, size = row[2:7]
-        dispatched, queued, running, context, materials, output, fetch = row[-7:]
-        count("task", size)
-        count("context", context)
-        count("material", materials)
-        if type(context) is int and context >= 0:
-            count("task_with_context", size + context)
-        if outcome == "returned":
-            count("output", output)
-            if type(fetch) is int and 0 <= fetch <= _LIMIT:
-                reads.append(fetch)
-            duration("to_result", started, finished)
-            duration("after_running", running, finished)
-        duration("dispatch", started, dispatched)
-        duration("queue", queued, running)
-        duration("to_running", started, running)
-        duration("review", finished, reviewed)
 
-    summaries = {k: _summary(v) for k, v in phases.items()}
-    # Compare observed stages only. Never report overlapping end-to-end
-    # totals or classify an unobserved stage as zero latency.
+def _details(chunks):
+    totals = [0] * (2 + len(_OUTCOMES) + 2 * len(_MEASURES))
+    values = {k: [] for k in (*_PHASES, "fetch", "reads")}
+    flags = 0
+    for row in chunks:
+        for i, value in enumerate(row[1:len(totals)+1]):
+            totals[i] += value or 0
+        for field, sample in zip(values, row[len(totals)+1:]):
+            if sample:
+                values[field].extend(map(int, sample.split(",")))
+        for mask in row[-len(_FLAGS):]:
+            flags |= mask or 0
+    start = 2 + len(_OUTCOMES)
+    coverage = dict(zip((*FIELDS, *_BYTES), totals[start+1::2]))
+    counts = {key: value if coverage[key] else None
+              for key, value in zip(coverage, totals[start::2])}
+    summaries = {k: _summary(values[k]) for k in _PHASES}
     comparable = {k: summaries[k]["median_ms"] for k in ("dispatch", "queue", "after_running", "review")
                   if summaries[k]["samples"] >= 3}
     slowest = None
-    if len(comparable) >= 2:
-        top = max(comparable.values())
-        if list(comparable.values()).count(top) == 1:
-            slowest = max(comparable, key=comparable.get)
-    return {"byte_totals": {k: n if coverage[k] else None for k, n in totals.items()},
-            "byte_samples": coverage, "fetch": _summary(reads), "phases": summaries, "slowest_observed_phase": slowest}
+    if len(comparable) >= 2 and list(comparable.values()).count(max(comparable.values())) == 1:
+        slowest = max(comparable, key=comparable.get)
+    times, reads = values["to_result"], values["reads"]
+    summary = _summary(reads)
+    return {
+        "reservations": totals[0], "task_bytes": counts["task"], "unresolved": totals[1],
+        "outcomes": dict(zip(_OUTCOMES, totals[2:start])),
+        "median_observed_ms": summaries["to_result"]["median_ms"],
+        "mean_observed_ms": round(sum(times)/len(times), 2) if times else None,
+        "median_to_review_ms": summaries["review"]["median_ms"],
+        "byte_totals": {k: counts[k] for k in _BYTES}, "byte_samples": {k: coverage[k] for k in _BYTES},
+        "reported_tokens": {k: counts[k] for k in FIELDS}, "reported_samples": {k: coverage[k] for k in FIELDS},
+        "fetch": _summary(values["fetch"]), "phases": summaries, "slowest_observed_phase": slowest,
+        "reads": {"total": sum(reads) if reads else None, "samples": len(reads),
+                  "median": summary["median_ms"], "p95": summary["p95_ms"]},
+        "warnings": _names(flags),
+    }
 
 
 def history(db, days):
@@ -208,37 +322,17 @@ def history(db, days):
         raise ValueError("invalid history window")
     now = _ms()
     report = {"days": days, "providers": {}}
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collab_timing_v1'").fetchone():
+    tables = {row[0] for row in db.execute("""SELECT name FROM sqlite_master WHERE type='table'
+              AND name IN ('collab_timing_v1','collab_observed_v1','collab_reads_v1')""")}
+    if "collab_timing_v1" not in tables:
         return report
-    observed = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collab_observed_v1'").fetchone()
-    fields = ("dispatched,queued,running,context_bytes,material_bytes,output_bytes,fetch_ms" if observed
-              else "NULL,NULL,NULL,NULL,NULL,NULL,NULL")
-    join = "LEFT JOIN collab_observed_v1 USING(stamp)" if observed else ""
-    data = db.execute(f"""SELECT provider,kind,outcome,started,finished,reviewed,task_bytes,{_FIELDS},{fields}
-                          FROM collab_timing_v1 {join} WHERE started BETWEEN ? AND ? ORDER BY started""",
-                      (now-days*DAY, now)).fetchall()
-    for p in PROVIDERS:
-        rows = [r for r in data if r[0] == p]
-        if not rows:
-            continue
-        times = [r[4]-r[3] for r in rows if r[2] == "returned" and r[3] <= r[4] <= now]
-        reviews = [r[5]-r[4] for r in rows if r[5] is not None and r[4] <= r[5] <= now]
-        totals, coverage = {}, {}
-        for index, key in enumerate(FIELDS, start=7):
-            counts = [r[index] for r in rows if type(r[index]) is int and 0 <= r[index] <= _LIMIT]
-            totals[key] = sum(counts) if counts else None
-            coverage[key] = len(counts)
-        report["providers"][p] = {
-            "reservations": len(rows), "task_bytes": sum(r[6] for r in rows),
-            "outcomes": {label: sum(r[2] == label for r in rows) for label in
-                         ("returned", "limited", "failed", "not_submitted")},
-            "unresolved": sum(r[2] is None for r in rows),
-            "median_observed_ms": statistics.median(times) if times else None,
-            "mean_observed_ms": round(sum(times)/len(times), 2) if times else None,
-            "median_to_review_ms": statistics.median(reviews) if reviews else None,
-            **_details(rows, now),
-            "reported_tokens": totals, "reported_samples": coverage,
-        }
+    sql = _aggregates("collab_observed_v1" in tables, "collab_reads_v1" in tables)
+    chunks = {p: [] for p in PROVIDERS}
+    for row in db.execute(sql, {"since": now-days*DAY, "now": now}):
+        chunks[row[0]].append(row)
+    for provider, rows in chunks.items():
+        if rows:
+            report["providers"][provider] = _details(rows)
     return report
 
 
@@ -247,21 +341,52 @@ def _recent(db, provider, category, now):
     args = (provider, category) if category else (provider,)
     rows = db.execute(f"""SELECT finished-started FROM collab_timing_v1
         WHERE provider=? {condition} AND started BETWEEN ? AND ? AND outcome='returned'
-        AND finished BETWEEN started AND ? ORDER BY started DESC LIMIT 20""",
+        AND finished BETWEEN started AND ? ORDER BY started DESC,rowid DESC LIMIT 20""",
                       (*args, now-7*DAY, now, now)).fetchall()
     if len(rows) >= 3:
         return statistics.median([r[0] for r in rows])
     return None
 
 
+def estimate(db, provider, category):
+    """One indexed top-N lookup, in milliseconds, usable on a read-only connection."""
+    if provider not in PROVIDERS or (category is not None and category not in KINDS):
+        return None
+    try:
+        return _recent(db, provider, category, _ms())
+    except (sqlite3.Error, AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+
+class _Timings(dict):
+    """Keep the public provider-to-median map. Penalties are local scheduling inputs only."""
+    def __init__(self):
+        super().__init__()
+        self.penalties = {}
+
+
 def timings(db, category):
     """Use only recent observations. No timestamp, ID or raw row leaves this function."""
     if category not in KINDS:
         raise ValueError("unknown kind")
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='collab_timing_v1'").fetchone():
-        return {}
+    result = _Timings()
     now = _ms()
-    return {p: median for p in PROVIDERS if (median := _recent(db, p, category, now)) is not None}
+    try:
+        for provider in PROVIDERS:
+            median = _recent(db, provider, category, now)
+            if median is not None:
+                result[provider] = median
+            count, failures = db.execute("""SELECT count(*),sum(outcome!='returned') FROM (
+                SELECT outcome FROM collab_timing_v1 WHERE provider=? AND kind=?
+                AND outcome IN ('returned','limited','failed') AND started BETWEEN ? AND ?
+                AND finished BETWEEN started AND ? ORDER BY started DESC,rowid DESC LIMIT 20)""",
+                (provider, category, now-7*DAY, now, now)).fetchone()
+            if count >= 3:
+                # With three clean observations as prior, cap the extra cost below 100%.
+                result.penalties[provider] = failures / (count + 3)
+    except sqlite3.Error:
+        return {}
+    return result
 
 
 def poll_delay(db, provider, category, elapsed_seconds, default_seconds):
@@ -295,27 +420,53 @@ def cadence(remaining, default_seconds):
     return min(2.0, max(0.1, remaining - 0.2, 0.1 - remaining))
 
 
+def _capacity(info):
+    """Use the most restrictive observed headroom. Unknown capacity never becomes a slot."""
+    load = info.get("local_active", info.get("local_active_jobs", info.get("inflight_count", 0)))
+    slots = []
+    for key in ("available_slots", "local_available_slots"):
+        if key in info and info[key] is not None:
+            slots.append(info[key] if type(info[key]) is int else 0)
+    for active, limit in (("local_active", "local_limit"), ("local_active_jobs", "local_max_concurrency"),
+                          ("inflight_count", "max_concurrency")):
+        if active in info and limit in info:
+            n, maximum = info[active], info[limit]
+            slots.append(maximum - n if type(n) is int and type(maximum) is int and n >= 0 else 0)
+    return (load if type(load) is int and load >= 0 else 0), min(slots, default=None)
+
+
 def schedule(providers, category, recent):
     """Rank only within a pre-approved equivalence class, never change an assignment."""
-    available, blocked = [], []
+    available, blocked, capacity = [], [], {}
     for p, info in providers.items():
         if p not in PROVIDERS:
             continue
-        slots = info.get("available_slots", info.get("local_available_slots"))
+        capacity[p] = _capacity(info)
+        slots = capacity[p][1]
         unavailable = (info.get("configured") is False or info.get("ready") is False
                        or info.get("ok") is False or info.get("loggedIn") is False
                        or info.get("probe_failed") or info.get("setup_issue") or info.get("error")
-                       or slots == 0 or any(type(info.get(a)) is int and type(info.get(b)) is int
-                           and info[a] >= info[b] for a, b in (("local_active", "local_limit"),
-                                                              ("local_active_jobs", "local_max_concurrency"))))
+                       or slots is not None and slots <= 0)
         (blocked if unavailable else available).append(p)
     comparable = len(available) == 2 and all(p in recent for p in available)
+    known = all(capacity[p][1] is not None for p in available)
+    penalties = getattr(recent, "penalties", {})
+    reliable = len(available) == 2 and all(p in penalties for p in available)
+
     def rank(p):
-        info = providers[p]
-        load = info.get("local_active", info.get("local_active_jobs", info.get("inflight_count", 0)))
-        return (load if type(load) is int else 0, recent[p] if comparable else 0)
+        load, slots = capacity[p]
+        # Unknown headroom preserves the old load-first fallback. A free
+        # slot never grants eligibility and extra slots have diminishing weight.
+        price = max(1, recent[p]) if comparable else 1
+        if reliable:
+            price *= 1 + penalties[p]
+        if known:
+            if not comparable and not reliable:
+                return (0, load / (load + slots))
+            return (0, price * (1 + 0.25 * load / (load + slots) + 0.15 / slots))
+        return (load, price)
     return {"kind": category, "check_order": sorted(available, key=rank), "blocked": blocked,
-            "used_history": comparable, "advisory_only": True, "dispatched": False}
+            "used_history": comparable or reliable, "advisory_only": True, "dispatched": False}
 
 
 REVIEW_SCHEMA = {

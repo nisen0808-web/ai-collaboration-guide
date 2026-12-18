@@ -701,6 +701,7 @@ class Coordinator:
                               if name in ("claude", "grok") and isinstance(code, str) and code in SETUP_ISSUES}
         self._probe_lock = threading.Lock()
         self._probes = {}
+        self._probe_starts = {}
         self._pair_slots = {name: threading.BoundedSemaphore(2) for name in PAIR_PROVIDERS}
         self._initialise()
 
@@ -790,14 +791,21 @@ class Coordinator:
                 sha256 TEXT, review_ref TEXT
             )""")
 
-    def _probe(self, name):
-        # Join a simultaneous local check without denying another batch a slot.
-        # Never reuse a finished observation or block on an adapter under the lock.
+    def _probe(self, name, *, routing_only=False):
+        # Explicit checks always refresh. Only a one-shot load comparison may
+        # reuse a recent observation. The adapter must still authorize submission.
         with self._probe_lock:
             prior = self._probes.get(name)
             if prior is not None and not prior.done():
                 return prior
+            now = time.monotonic()
+            started = self._probe_starts.pop(name, None)
+            if routing_only and started is not None and 0 <= now - started <= 1 and prior is not None:
+                if not prior.cancelled() and prior.done() and not prior.result().get("probe_failed"):
+                    return prior
             pending = self._probes[name] = Future()
+            if not routing_only:
+                self._probe_starts[name] = now
 
         def run():
             safe = {"probe_failed": True}
@@ -818,7 +826,7 @@ class Coordinator:
             pending.set_result({"probe_failed": True})
         return pending
 
-    def status(self, scope="team") -> dict:
+    def status(self, scope="team", *, routing_only=False) -> dict:
         if scope not in ("claude", "grok", "team"):
             raise InputError("invalid scope")
         selected = PAIR_PROVIDERS if scope == "team" else (scope,)
@@ -831,7 +839,7 @@ class Coordinator:
         for name, code in self._setup_issues.items():
             if name in values:
                 values[name]["setup_issue"] = code
-        probes = {name: self._probe(name) for name in selected if name in self.adapters}
+        probes = {name: self._probe(name, routing_only=routing_only) for name in selected if name in self.adapters}
         deadline = time.monotonic() + self.status_timeout
         for name, pending in probes.items():
             try:
@@ -985,6 +993,8 @@ class Coordinator:
         return receipt
 
     def _dispatch(self, provider: str, task: str, request_key: str, task_id: str) -> dict:
+        with self._probe_lock:
+            self._probe_starts.clear()
         adapter = self.adapters.get(provider)
         conflict = False
         if adapter is None:
@@ -1877,6 +1887,7 @@ class Coordinator:
                           observed == "succeeded", request_key, provider, current["task_id"], current["job_id"]))
             persisted = conn.execute("SELECT status, reason FROM requests WHERE request_key = ?", (request_key,)).fetchone()
             actual = persisted["status"]
+            collab_perf.mark(conn, provider, current["task_id"], "read")
             if actual == observed and actual in ("queued", "running"):
                 collab_perf.mark(conn, provider, current["task_id"], actual)
             usage = {}
@@ -1891,6 +1902,8 @@ class Coordinator:
                                      outcome=collab_perf.outcome(observed, response.get("error")), usage=usage,
                                      output=response.get("output") if actual == "succeeded" else None,
                                      fetch_ms=read_ms if actual == "succeeded" else None)
+            flags = (collab_perf.warnings(conn, provider, current["task_id"])
+                     if actual == observed == "succeeded" else [])
             current["reason"] = persisted["reason"]
             was_truncated = actual == "incomplete" and persisted["reason"] == "truncated_output"
             # Only a fresh complete result can mint a content-review reference.
@@ -1951,6 +1964,8 @@ class Coordinator:
                 return _result_unavailable({**current, "status": actual, "execution_status": "succeeded", "truncated": True}, "provider_state_inconsistent")
             return {**current, "status": actual, "poll_error": "provider_state_inconsistent"}
         result = {**current, "status": actual}
+        if flags:
+            result["performance_warnings"] = flags
         if usage:
             result["token_usage"] = usage
         if mail_ready:
@@ -2163,7 +2178,7 @@ class Coordinator:
                             if not row:
                                 break
                             age = (collab_perf._ms() - row[1]) / 1000
-                            estimate = collab_perf.timings(db, row[0]).get(p)
+                            estimate = collab_perf.estimate(db, p, row[0])
                             if not estimate or age < 0:
                                 break
                             estimates.append(estimate / 1000 - age)

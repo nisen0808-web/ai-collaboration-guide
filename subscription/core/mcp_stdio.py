@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import collab_perf
+import cost_review
 import work_options
 import post_diff
 import queue
@@ -22,7 +23,7 @@ import continuation
 import resource_roles
 import team_mail
 
-from coordinator import (_PERF, MAX_REQUEST_KEY_CHARS, MAX_TASK_UTF8_BYTES, PAIR_PROVIDERS,
+from coordinator import (_PERF, _owns_job, MAX_REQUEST_KEY_CHARS, MAX_TASK_UTF8_BYTES, PAIR_PROVIDERS,
                          Coordinator, InputError, plan_work, task_size, validate_request_key)
 
 
@@ -181,7 +182,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "history_days": {"type":"integer", "minimum":1, "maximum":30},
          "post_diff": post_diff.POST_DIFF_SCHEMA,
-         "review_pack": collab_perf.REVIEW_SCHEMA,
+         "review_pack": cost_review.REVIEW_SCHEMA,
          "work_kind": {"type":"string", "enum":list(collab_perf.KINDS)},
          "performance_only": {"type": "boolean", "const": True,
                               "description": "Use alone for process counters, or with history_days for stored aggregates. Neither probes clients."},
@@ -211,6 +212,8 @@ TOOLS = [
          "claude_task": _PAIR_TASK, "grok_task": _PAIR_TASK, "request_key": _PAIR_KEY, "assignment": _ASSIGNMENT,
          "collect_seconds": {"type": "integer", "minimum": 0, "maximum": 30,
                              "description": "Optional first completion wait and inline original results on fresh pairs only."},
+         "first_ready": {"type": "boolean", "default": False,
+                         "description": "With positive collect_seconds, return as soon as an inline final answer has matched client evidence. Other jobs continue."},
          "independent": {"type": "boolean", "const": True}},
          "required": ["claude_task", "grok_task", "request_key", "independent"], "additionalProperties": False}},
     {"name": "collab_snapshot",
@@ -218,21 +221,25 @@ TOOLS = [
                      "after_expiry=true with the original single, pair, chain or discussion key. "
                      "Check successor if present. No output, dispatch or approval. Status may be stale."),
      "annotations": {"readOnlyHint": True, "openWorldHint": False},
-     "inputSchema": {"type": "object", "properties": {"request_key": _KEY, "after_expiry": _EXPIRY},
+     "inputSchema": {"type": "object", "properties": {"request_key": _KEY, "after_expiry": _EXPIRY, "since": work_options.CURSOR},
                      "required": ["request_key"], "additionalProperties": False}},
     {"name": "collab_check",
      "description": ("Read a stored local receipt, including job identifiers, without polling adapters. "
                      "Status may be stale. Keep identifiers private."),
      "annotations": {"readOnlyHint": True, "openWorldHint": False},
-     "inputSchema": {"type": "object", "properties": {"request_key": _KEY},
+     "inputSchema": {"type": "object", "properties": {"request_key": _KEY, "since": work_options.CURSOR},
                      "required": ["request_key"], "additionalProperties": False}},
     {"name": "collab_result",
      "description": ("Poll an existing job through its adapter without resubmitting. Returns available "
                      "output and updates local status. A development result may stage a private file. "
-                     "A new read can replace or invalidate a review_ref."),
+                     "A new read can replace or invalidate a review_ref. Use request_keys only for 1-3 "
+                     "ordinary standalone jobs of one provider. Results are indexed by the original keys."),
      "annotations": {"readOnlyHint": False, "idempotentHint": False, "openWorldHint": True},
      "inputSchema": {"type": "object", "properties": {"provider": {"type": "string", "enum": ["claude", "grok"]},
-         "request_key": _KEY}, "required": ["provider", "request_key"], "additionalProperties": False}},
+         "request_key": _KEY, "request_keys": {"type": "array", "minItems": 1, "maxItems": 3,
+                                               "uniqueItems": True, "items": _KEY}},
+         "required": ["provider"], "oneOf": [{"required": ["request_key"]}, {"required": ["request_keys"]}],
+         "additionalProperties": False}},
     {"name": "collab_review_and_finish",
      "description": ("Finish a settled pair by recording both content decisions locally. At least one "
                      "member must be accepted. For each acceptance, supply the review_ref from the latest "
@@ -285,47 +292,123 @@ _INPUT_MESSAGES = {
 
 _READ_SLOTS = {name: threading.BoundedSemaphore(2) for name in PAIR_PROVIDERS}
 _READ_BUDGET = 0.5
+_READING = set()
+_READING_LOCK = threading.Lock()
 
 
-def _parallel_results(core, members, ready):
-    """Bound slow reads independently. No further dispatch or automatic review."""
+def _ready_answer(reply):
+    """A review receipt alone does not prove the requested model and effort."""
+    quality = reply.get("quality_verification")
+    return (reply.get("status") == "succeeded" and reply.get("output_kind") == "final"
+            and isinstance(reply.get("output"), str) and bool(reply["output"].strip())
+            and reply.get("truncated") is not True and not reply.get("error")
+            and reply.get("local_exit_confirmed") is True and bool(reply.get("review_ref"))
+            and isinstance(quality, dict) and quality.get("client_evidence_status") == "matched"
+            and quality.get("client_model_matches_requested") is True
+            and quality.get("client_effort_matches_requested") is True)
+
+
+def _parallel_results(core, members, ready, *, first_ready=False):
+    """One shared deadline and bounded readers per provider, even for a batch."""
     received = queue.Queue()
     deadline = time.monotonic() + _READ_BUDGET
+    pending = {}
+    for key, row in members.items():
+        if key in ready and row.get("task_id") and row.get("provider") in PAIR_PROVIDERS:
+            if row["provider"] not in pending:
+                pending[row["provider"]] = queue.Queue()
+            pending[row["provider"]].put(key)
 
-    def fetch(p, row):
-        valid = None
+    def fetch(p, jobs):
         try:
-            reply = core.result(p, row["request_key"])
-            if (reply.get("job_id") and (not row.get("job_id") or reply["job_id"] == row["job_id"])
-                    and all(reply.get(k) == row.get(k) for k in ("task_id", "provider"))):
-                valid = reply
-        except Exception:
-            pass  # Caller keeps the original receipt, including any missing peer.
+            while time.monotonic() < deadline:
+                try:
+                    key = jobs.get_nowait()
+                except queue.Empty:
+                    break
+                row = members[key]
+                identity = (id(core), p, row["request_key"])
+                with _READING_LOCK:
+                    if identity in _READING:
+                        continue
+                    _READING.add(identity)
+                try:
+                    reply = core.result(p, row["request_key"])
+                    if (isinstance(reply.get("status"), str) and reply.get("job_id")
+                            and (not row.get("job_id") or reply["job_id"] == row["job_id"])
+                            and all(reply.get(k) == row.get(k) for k in ("task_id", "provider"))):
+                        received.put((key, reply))
+                except Exception:
+                    pass  # Keep the original receipt, including any missing peer.
+                finally:
+                    with _READING_LOCK:
+                        _READING.discard(identity)
         finally:
             _READ_SLOTS[p].release()
-            received.put((p, valid))
+            received.put(None)
 
     count = 0
-    for p in PAIR_PROVIDERS:
-        if p not in ready or not members[p].get("task_id") or not _READ_SLOTS[p].acquire(False):
-            continue
-        try:
-            threading.Thread(target=fetch, args=(p, members[p]), daemon=True).start()
-            count += 1
-        except RuntimeError:
-            _READ_SLOTS[p].release()
+    for p, jobs in pending.items():
+        for _ in range(jobs.qsize()):
+            if not _READ_SLOTS[p].acquire(False):
+                break
+            try:
+                threading.Thread(target=fetch, args=(p, jobs), daemon=True).start()
+                count += 1
+            except RuntimeError:
+                _READ_SLOTS[p].release()
     found = {}
-    for _ in range(count):
+    while count:
         try:
-            p, valid = received.get(timeout=max(0, deadline - time.monotonic()))
+            answer = received.get(timeout=max(0, deadline - time.monotonic()))
         except queue.Empty:
             break
-        if valid is not None:
-            found[p] = valid
-    return {p: found[p] for p in PAIR_PROVIDERS if p in found}
+        if answer is None:
+            count -= 1
+            continue
+        key, reply = answer
+        found[key] = reply
+        if first_ready and _ready_answer(reply):
+            break
+    return {key: found[key] for key in members if key in found}
 
 
-def _collect_first(core, key, receipt, seconds):
+def _batch_results(core, provider, request_keys):
+    """Check all bindings in one snapshot before any poll can change a receipt."""
+    if provider not in PAIR_PROVIDERS or not isinstance(request_keys, list) or not 1 <= len(request_keys) <= 3:
+        raise InputError("invalid batch")
+    for key in request_keys:
+        validate_request_key(key)
+    if len(set(request_keys)) != len(request_keys):
+        raise InputError("duplicate request")
+    members, ready = {}, set()
+    with core._read_db(timeout=_READ_BUDGET) as db:
+        mail = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mail_turns'").fetchone()
+        for key in request_keys:
+            row = core._get_from(db, key)
+            if row.get("status") == "not_found":
+                raise InputError("missing request", code="request_not_found")
+            if row["provider"] != provider:
+                raise InputError("wrong provider", code="provider_mismatch")
+            if (row.get("assignment", {}).get("sequence", "single") != "single"
+                    or db.execute("SELECT 1 FROM pair_members WHERE request_key=?", (key,)).fetchone()
+                    or (mail and db.execute("SELECT 1 FROM mail_turns WHERE client_key=?", (key,)).fetchone())
+                    or row["status"] == "not_submitted" or not _owns_job(db, key, provider, row)):
+                raise InputError("use original workflow", code="invalid_assignment")
+            members[key] = dict(row, request_key=key)
+            if not db.execute("SELECT 1 FROM result_reads WHERE request_key=?", (key,)).fetchone():
+                ready.add(key)
+    found = _parallel_results(core, members, ready)
+    results = {k: {**r, **continuation.guidance(r)} for k, r in found.items()}
+    # result_reads is an outstanding reader claim, not a saved answer. A
+    # successful read deletes the claim. Never take over a stale claim here.
+    return {"provider": provider, "results": results, "resubmit": False,
+            "pending_reads": [k for k in request_keys if k not in ready],
+            "follow_original_only": [k for k in request_keys if k not in found or found[k]["status"] in
+                                     ("queued", "running", "submission_uncertain", "result_unavailable")]}
+
+
+def _collect_first(core, key, receipt, seconds, *, first_ready=False):
     """Return original results named by completion events. No polling loop or retry."""
     if not seconds or receipt.get("replayed") is not False:
         return receipt
@@ -340,7 +423,7 @@ def _collect_first(core, key, receipt, seconds):
         _PERF.waited(started)
     events = notice.get("events") or notice.get("partial_events", [])
     ready = {event["provider"] for event in events}
-    results = _parallel_results(core, receipt["members"], ready)
+    results = _parallel_results(core, receipt["members"], ready, first_ready=first_ready)
     state = "received" if results else ("timed_out" if notice.get("timed_out") else "unavailable")
     if blocked and not results:
         state = "peer_unavailable"
@@ -359,7 +442,7 @@ def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=No
         try:
             if len(arguments) != 1:
                 raise ValueError
-            return {"review": collab_perf.review_pack(arguments["review_pack"])}
+            return {"review": cost_review.preview(arguments["review_pack"])}
         except (ValueError, TypeError):
             raise InputError("invalid review preview") from None
     if name == "collab_status" and isinstance(arguments, dict) and "performance_only" in arguments:
@@ -387,6 +470,16 @@ def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=No
         _PERF.observe(name, started, reply)
 
 
+def _load_plan(core, category, reply):
+    try:
+        with core._read_db(timeout=0.1) as db:
+            recent = collab_perf.timings(db, category)
+    except (OSError, sqlite3.Error):
+        recent = {}
+    reply["schedule"] = collab_perf.schedule(reply["providers"], category, recent)
+    return reply
+
+
 def _invoke(core: Coordinator, name: str, arguments: dict, *, submit_slots=None) -> dict:
     if not isinstance(arguments, dict):
         raise InputError("arguments must be an object")
@@ -409,14 +502,7 @@ def _invoke(core: Coordinator, name: str, arguments: dict, *, submit_slots=None)
         category = arguments["work_kind"]
         if category not in collab_perf.KINDS:
             raise InputError("invalid work kind")
-        reply = core.status(scope=arguments.get("scope", "team"))
-        try:
-            with core._read_db(timeout=0.1) as db:
-                recent = collab_perf.timings(db, category)
-        except (OSError, sqlite3.Error):
-            recent = {}
-        reply["schedule"] = collab_perf.schedule(reply["providers"], category, recent)
-        return reply
+        return _load_plan(core, category, core.status(scope=arguments.get("scope", "team")))
     if name in ("collab_submit", "collab_submit_pair", "collab_develop", "collab_discuss") and "assignment" in arguments:
         if not isinstance(arguments["assignment"], dict):
             raise InputError("invalid assignment", code="invalid_assignment")
@@ -426,7 +512,7 @@ def _invoke(core: Coordinator, name: str, arguments: dict, *, submit_slots=None)
         prior = core.get(arguments["request_key"])
         selected = prior.get("provider")
         if prior.get("status") == "not_found":
-            status = _invoke(core, "collab_status", {"work_kind": collab_perf.kind(arguments["task"])})
+            status = _load_plan(core, collab_perf.kind(arguments["task"]), core.status(routing_only=True))
             selected = work_options.choose(status["providers"], status["schedule"])
         if selected not in PAIR_PROVIDERS:
             raise InputError("no eligible member or unconfirmed original binding")
@@ -453,7 +539,7 @@ def _invoke(core: Coordinator, name: str, arguments: dict, *, submit_slots=None)
         return core.develop(**arguments, slots=submit_slots)
     if name in ("collab_submit_pair", "collab_snapshot", "collab_review_and_finish"):
         validate_request_key(arguments.get("request_key"))
-    if name == "collab_submit_pair" and arguments.keys() - {"assignment", "collect_seconds"} == {
+    if name == "collab_submit_pair" and arguments.keys() - {"assignment", "collect_seconds", "first_ready"} == {
             "claude_task", "grok_task", "request_key", "independent"}:
         if arguments["independent"] is not True:
             raise InputError("pair tasks must be independent")
@@ -461,10 +547,19 @@ def _invoke(core: Coordinator, name: str, arguments: dict, *, submit_slots=None)
             task_size(arguments[f"{provider}_task"])
         options = arguments.copy()
         seconds = options.pop("collect_seconds", 0)
+        first = options.pop("first_ready", False)
         if type(seconds) is not int or not 0 <= seconds <= 30:
             raise InputError("invalid collection time")
+        if type(first) is not bool or (first and not seconds):
+            raise InputError("first_ready requires a positive collection time")
         receipt = core.submit_pair(**options, slots=submit_slots)
-        return _collect_first(core, options["request_key"], receipt, seconds)
+        return _collect_first(core, options["request_key"], receipt, seconds, first_ready=first)
+    if name in ("collab_snapshot", "collab_check") and set(arguments) == {"request_key", "since"}:
+        if not work_options.valid_cursor(arguments["since"]):
+            raise InputError("invalid cursor")
+        key = arguments["request_key"]
+        receipt = core.snapshot(key) if name == "collab_snapshot" else core.get(key)
+        return work_options.delta(receipt, arguments["since"], [name, key])
     if name == "collab_snapshot" and set(arguments) == {"request_key"}:
         return core.snapshot(**arguments)
     if (name == "collab_snapshot" and arguments.keys() == {"request_key", "after_expiry"}
@@ -492,6 +587,8 @@ def _invoke(core: Coordinator, name: str, arguments: dict, *, submit_slots=None)
         return core.get(**arguments)
     if name == "collab_result" and set(arguments) == {"provider", "request_key"}:
         return core.result(**arguments)
+    if name == "collab_result" and set(arguments) == {"provider", "request_keys"}:
+        return _batch_results(core, **arguments)
     raise InputError("unknown tool or invalid arguments")
 
 
@@ -517,7 +614,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}, "logging": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.9.1"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.9.2"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Use resource_plan in addition to roles. Consult only relevant local references "
@@ -544,7 +641,10 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "after checking collab_result, matched client evidence, complete source coverage, "
                           "same topic and permission for the full Claude task. Never infer acceptance. "
                           "After dispatch, do independent work immediately. Only when otherwise idle and authorized "
-                          "to read replies use collect_seconds on a new ordinary pair. Check early_results against "
+                          "to read replies use positive collect_seconds and first_ready=true on a new ordinary pair. "
+                          "Use request_keys for up to three independent ordinary reads for one provider. "
+                          "For repeated checks keep the original view, start with since='' and reuse its cursor. "
+                          "For eligible review packs use optimize=true. Check early_results against "
                           "original receipts. Use verified parts now and retain pending jobs without resubmission. "
                           "On stage=stopped review the opening; no exchange was sent. When both rounds are "
                           "required set require_exchange=true on the approved exchange. "
@@ -598,8 +698,9 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             result = {"tools": TOOLS}
         elif method == "tools/call":
             output = _tool_call(core, params.get("name"), params.get("arguments", {}), submit_slots=submit_slots)
-            if not output.get("after_expiry") and params.get("name") in ("collab_submit", "collab_check", "collab_result",
-                                      "collab_resume", "collab_chain"):
+            if (not output.get("after_expiry") and not output.get("unchanged") and "results" not in output
+                    and params.get("name") in ("collab_submit", "collab_check", "collab_result",
+                                               "collab_resume", "collab_chain")):
                 output = {**output, **continuation.guidance(output)}
             result = {"content": [{"type": "text", "text": json.dumps(output, ensure_ascii=True)}],
                       "structuredContent": output, "isError": False}
