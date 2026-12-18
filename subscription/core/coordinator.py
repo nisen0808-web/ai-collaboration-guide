@@ -20,15 +20,16 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
-    from . import continuation, discussion, discussion_route, lanes, resource_roles
-    from .routing import file_roles, preview_plan, resource_plan
+    from . import continuation, discussion, discussion_route, lanes, resource_roles, team_mail
+    from .routing import _INDEPENDENT, file_roles, preview_plan, resource_plan
 else:
     import continuation
     import discussion
     import discussion_route
     import lanes
     import resource_roles
-    from routing import file_roles, preview_plan, resource_plan
+    import team_mail
+    from routing import _INDEPENDENT, file_roles, preview_plan, resource_plan
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -472,6 +473,102 @@ def _resume_digest(key, first, ref, response):
                              response["output"], safe["observed_model"], safe["observed_effort"]])
 
 
+def _mail_eligible(provider, adapter, response):
+    """Check the raw poll before redaction can turn a contradiction into missing evidence."""
+    exit_code = response.get("exit_code", 0)  # Claude's durable reader reports a boolean exit.
+    if (type(exit_code) is not int or exit_code != 0 or _handoff_issue(response)
+            or response.get("truncated", provider == "grok") is not False
+            or discussion_route.restriction(response["output"], "team")):
+        return False
+    quality = response.get("quality_verification", {})
+    if any(quality.get(key, False) is not False for key in
+           ("verified", "server_effort_verified", "effort_verified")):
+        return False
+    if quality.get("model_usage_matches_requested") is True:
+        model = quality.get("recorded_model")
+        if (provider != "claude" or quality.get("evidence_source") != "cli_result_model_usage"
+                or not isinstance(model, str) or not re.fullmatch(r"claude-[A-Za-z0-9][A-Za-z0-9._-]{0,89}", model)
+                or _TOKEN_IN_MODEL.search(model)):
+            return False
+    if quality.get("client_evidence_status") != "matched":
+        # Optional evidence can be unavailable. A positive observation cannot
+        # coexist with an unavailable record.
+        return (getattr(adapter, "session_evidence", False) is not True
+                and quality.get("client_record_verified", False) is False
+                and all(quality.get(k) is None for k in ("observed_model", "observed_effort",
+                         "client_model_matches_requested", "client_effort_matches_requested")))
+    if quality.get("client_record_verified", True) is not True:
+        return False
+    if provider == "claude":
+        return quality.get("session_cleanup") == "deletion_requested"
+    return _grok_client_quality_projection(
+        quality, complete_success=response.get("truncated") is False)["client_record_verified"]
+
+
+class _MailPort:
+    """Bridge host-reviewed turns to the existing single-job ledger."""
+
+    def __init__(self, core, slots):
+        self.core = core
+        self.slots = slots
+        self.db = core._db
+        self.latest = None
+
+    @staticmethod
+    def validate(text, recipients):
+        # Apply team restrictions even when only the initial recipient is named.
+        _recipient(text, "team")
+        try:
+            discussion.validate_text(text, MAX_TASK_UTF8_BYTES)
+        except discussion.Invalid:
+            raise team_mail.Invalid("mail_blocked") from None
+        issue = discussion_route.protected_topic(text)
+        if issue or _protected_chain(text):
+            raise InputError("protected workflow", code=issue or "writing")
+        plain = " ".join(discussion_route.detection_text(text).casefold().split())
+        if _INDEPENDENT.search(plain) or resource_roles._STRICT.search(plain):
+            raise team_mail.Invalid("mail_blocked")
+
+    def send(self, provider, key, prompt):
+        slot = self.slots[provider]
+        if not slot.acquire(blocking=False):
+            return dict(provider=provider, status="not_submitted", reason="provider_busy")
+        try:
+            return self.core.submit(provider, prompt, key)
+        finally:
+            slot.release()
+
+    def read(self, provider, key):
+        item = self.core.result(provider, key, _mailbox=True)
+        self.latest = item.pop("_mail_token", None)
+        item.setdefault("provider", provider)
+        job = item.get("job_id")
+        if job is not None and (not re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", job)
+                                or discussion._SECRET.search(job)):
+            return dict(provider=provider, status="submission_uncertain", mailbox_verified=False)
+        if "output" in item and discussion._SECRET.search(discussion_route.detection_text(item["output"])):
+            item.pop("output")
+            item.update(status="blocked", error="mail_secret", mailbox_verified=False)
+            return item
+        item["mailbox_verified"] = self.latest is not None
+        if item["mailbox_verified"]:
+            # The durable Claude reader sets truncated only for cut answers.
+            item["truncated"] = False
+        return item
+
+    def current(self, provider, key, item, conn):
+        # Both ticket issuance and the host-approved successor reservation
+        # must be backed by the most recent, uncontested observation.
+        return (item.get("mailbox_verified") is True and item.get("status") == "succeeded"
+                and item.get("provider") == provider and _owns_job(conn, key, provider, item)
+                and conn.execute("""SELECT 1 FROM mailbox_checks JOIN requests USING(request_key)
+                    WHERE request_key=? AND token=? AND status='succeeded'
+                    AND NOT EXISTS (SELECT 1 FROM result_reads WHERE request_key=?)""",
+                    (key, self.latest, key)).fetchone() is not None)
+
+    accept = current
+
+
 class Coordinator:
     """At-most-once dispatch, with conservative recovery from unknown outcomes.
 
@@ -568,6 +665,10 @@ class Coordinator:
             # Multiple hosts may read one job concurrently. Keep only the most
             # recent poll in flight, never a lock across an adapter call.
             conn.execute("""CREATE TABLE IF NOT EXISTS result_reads (
+                request_key TEXT PRIMARY KEY, token TEXT NOT NULL
+            )""")
+            # Last eligible mailbox read. Neither messages nor answers are stored.
+            conn.execute("""CREATE TABLE IF NOT EXISTS mailbox_checks (
                 request_key TEXT PRIMARY KEY, token TEXT NOT NULL
             )""")
             conn.execute("""CREATE TABLE IF NOT EXISTS execution_modes (
@@ -957,6 +1058,13 @@ class Coordinator:
                                after_ref=ref, resume_digest=digest)
         return {**receipt, "request_key": key, "first_key": request_key, "state": "second_exists"}
 
+    def mailbox(self, *, slots=None, **arguments):
+        """One explicit send, read or host-approved forward, never an automatic exchange."""
+        try:
+            return team_mail.run(_MailPort(self, slots or self._pair_slots), **arguments)
+        except team_mail.Invalid as exc:
+            raise InputError("invalid mailbox request", code=exc.code) from None
+
     def chain(self, *, request_key, topic, next_task, first_provider, stage, assignment=None, **extra):
         """One ordered pair. The host checks the result before approving a bounded handoff."""
         validate_request_key(request_key)
@@ -1309,7 +1417,7 @@ class Coordinator:
         return {"status": "completed", "replayed": state == "completed", "scope": "content_only",
                 "decisions": {p: decision for p, (decision, _) in reviews.items()}}
 
-    def result(self, provider: str, request_key: str, *, _recover_only=False) -> dict:
+    def result(self, provider: str, request_key: str, *, _recover_only=False, _mailbox=False) -> dict:
         """Query the original job without resubmitting and return available text.
 
         Provider adapters must retain output and never dispatch from poll(job_id).
@@ -1373,6 +1481,7 @@ class Coordinator:
                         (request_key, request_key, request_key)).fetchone():
                     return current
             conn.execute("INSERT OR REPLACE INTO result_reads VALUES (?, ?)", (request_key, token))
+            conn.execute("DELETE FROM mailbox_checks WHERE request_key=?", (request_key,))
             bound = _owns_job(conn, request_key, provider, current)
 
         def claim_read(conn):
@@ -1455,6 +1564,9 @@ class Coordinator:
         except Exception:
             # Never expose exception text (which might contain credentials).
             return unavailable(reason)
+        # Policy scans can inspect the complete response. Never keep a write
+        # transaction open while scanning or consulting adapter configuration.
+        mail_candidate = _mailbox and observed == "succeeded" and _mail_eligible(provider, adapter, response)
         terminals = REVIEWABLE
         with self._db() as conn:
             if not claim_read(conn):
@@ -1478,10 +1590,14 @@ class Coordinator:
             review_ref = None
             point_available = None
             handoff_issue = None
+            mail_ready = False
             if (actual == observed == "succeeded" and response["output"].strip()
                     and response.get("local_exit_confirmed") is True
                     and response.get("error") in (None, "") and response.get("release_basis") != "operator_confirmed"):
                 ticket = uuid.uuid4().hex
+                if mail_candidate:
+                    conn.execute("INSERT INTO mailbox_checks VALUES (?,?)", (request_key, token))
+                    mail_ready = True
                 if conn.execute("UPDATE pair_members SET review_ref=? WHERE request_key=? AND decision IS NULL",
                                 (ticket, request_key)).rowcount:
                     review_ref = ticket
@@ -1527,6 +1643,8 @@ class Coordinator:
                 return _result_unavailable({**current, "status": actual, "execution_status": "succeeded", "truncated": True}, "provider_state_inconsistent")
             return {**current, "status": actual, "poll_error": "provider_state_inconsistent"}
         result = {**current, "status": actual}
+        if mail_ready:
+            result["_mail_token"] = token
         if handoff_issue:
             result["handoff_issue"] = handoff_issue
         if review_ref is not None:

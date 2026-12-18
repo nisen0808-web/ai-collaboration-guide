@@ -1,11 +1,13 @@
-# Codex + Claude + Grok 本机协作 · 0.7.3 测试版
+# Codex + Claude + Grok 本机协作 · 0.8.0 测试版
 
 [![客户端离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/subscription-offline.yml)
 [![API 示例离线测试](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/nisen0808-web/ai-collaboration-guide/actions/workflows/ci.yml)
 
-**[下载 0.7.3 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.7.3.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.7.3/subscription/CODEX_SETUP.md) · [版本源码](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.7.3) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.7.3/subscription/EVIDENCE.md)
+**[下载 0.8.0 测试版源码 ZIP](https://github.com/nisen0808-web/ai-collaboration-guide/archive/refs/tags/v0.8.0.zip)** · [同版安装指南](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.8.0/subscription/CODEX_SETUP.md) · [版本源码](https://github.com/nisen0808-web/ai-collaboration-guide/tree/v0.8.0) · [验证范围](https://github.com/nisen0808-web/ai-collaboration-guide/blob/v0.8.0/subscription/EVIDENCE.md)
 
-**0.7.3 新增[一家受限时继续工作](subscription/README.md#协作者受限时如何继续)。** Claude 或 Grok 忙碌、超时或回答不完整时，Codex 跳过受影响的步骤，继续核对另一家的结果。两家都不可用时，Codex 根据已有授权和能独立核实的资料完成可做的部分。无需仅因协作者缺席再次确认。
+**0.8.0 新增[协作信箱](subscription/MAILBOX.md)。** 你可以在当前 Codex 聊天里先问一家，再根据回复决定是否让另一家接着答。Codex 每次只发给一家，核对原回答和授权后，只转交必要的原句和新问题。沿用原连接和账号，无需另装服务。
+
+**[一家受限时继续工作](subscription/README.md#协作者受限时如何继续)。** Claude 或 Grok 忙碌、超时或回答不完整时，Codex 跳过受影响的步骤，继续核对另一家的结果。两家都不可用时，Codex 根据已有授权和能独立核实的资料完成可做的部分。无需仅因协作者缺席再次确认。
 
 **[断线自动续接](subscription/RESUME.md)**。 如果原任务安排 Grok 先读、Claude 后写，原聊天恢复执行后，Codex 会按原请求键找回结果。核验内容和授权后，缺少第二步才继续。Claude 已有回执就直接查原单，提交不明不重发。需要加载本版协作规则。离线期间不会自行启动聊天。
 
@@ -21,9 +23,9 @@
 
 [三套可选资源的安装与实测](subscription/RESOURCES.md) · [5 秒动画示例](examples/media-demo/) · [并行开发、独立后台与通知](subscription/README.md#并行开发和完成通知)
 
-**验证范围**。本版在 Windows 上运行 845 项离线测试，819 项通过，26 项按环境跳过。另用临时账本和模拟客户端测试四种可用情况，重启测试进程、重放同一批次后，新增派单均为零。未对真实账号制造故障。详见[本版记录](subscription/EVIDENCE.md)。自动分工预览不派单。真实接力会使用两个账号的额度，两步接力最多两笔，完整两轮讨论最多四笔。
+**验证范围**。Windows 离线测试 870 项，844 项通过，26 项按环境跳过。信箱已用模拟客户端跨进程测试，真实客户端通过原连接分段验证。尚未验证全新安装后从信箱入口直接跑完两家真实客户端。详见[本版记录](subscription/EVIDENCE.md)。自动分工预览不派单。真实发送会使用对应账号的额度。信箱默认最多发两次，完整两轮讨论最多四次。
 
-复现本版请使用上面的 ZIP 或检出 `v0.7.3`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
+复现本版请使用上面的 ZIP 或检出 `v0.8.0`。上方徽章跟踪 `main`，后续提交可能与测试版不同。
 
 把仓库链接和下面的[配置说明](#直接交给你的-codex)发给你电脑上的 Codex。配置完成后，你只需说明想拿到什么结果。**按任务选组长、自动分工。** 小事直接答，需要一项专长就找一家，复杂项目再让三家配合。
 
@@ -41,7 +43,7 @@
 请在这台电脑上帮我配置 Codex、Claude 和 Grok 协作。
 仓库 https://github.com/nisen0808-web/ai-collaboration-guide
 
-请使用固定标签 v0.7.3 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
+请使用固定标签 v0.8.0 的完整源码和同版指南，先读仓库的 AGENTS.md 和 subscription/CODEX_SETUP.md，按官方客户端路线操作。
 先检查已有协作服务、在途任务和规则。如已有服务，先核对版本，不要重复注册。
 将完整源码放在我同意长期保留的目录，不要覆盖正在使用的版本。
 缺少软件时，请从官方渠道指导我安装。
@@ -53,6 +55,7 @@
 让我分别选择是否启用独立后台、Windows 静默提醒。并行开发只生成预览，未经许可不要应用或运行生成的代码。
 派单前分别核对允许 Claude 和 Grok 看到的内容。高风险任务不扩大授权，范围不清的资料先留在本机。
 保留原设置。经我确认后配置连接，合并新版通用规则，启用动态领队、四级分工和受限时继续工作。
+确认原连接里有 collab_mailbox。信箱只用于获准的短消息往来，不额外注册服务，不改审批设置，不为检查安装而发信。
 若一家受限，继续其他已授权且能独立完成的部分。保留前置核验要求，交付时说明实际参与者和缺口。
 先用“评估大型项目架构方案的取舍”预览第四级。实际讨论时只接力获准分享的观点，最多两轮。
 先只预览几种任务的分工，不发送给供应商。我同意真实测试后，再在新聊天里用同一道合成题各测一次。
@@ -166,6 +169,14 @@ python ai_team.py install --grok-model "<Grok 模型 ID>"
 
 ## 日常用法
 
+### 让两家通过信箱接着聊
+
+> 用协作信箱问 Claude，5 盒铅笔，每盒 12 支，一共多少支？允许你核对后把数量原句转给 Grok，请它算平分给 4 组，每组能分几支。最多发两次，最后在这里告诉我结果。
+
+如果 Claude 在回复首行写了 `TO: grok`，Codex 会先核对答复、执行记录和分享范围。符合条件才把数量原句和新问题交给 Grok。没有有效的收件人建议就停止转发，Codex 仍可自行算完并说明谁实际参与。例题的结果是 60 支，每组 15 支。
+
+信箱适合短消息往来。需要独立复核、按原文写稿或两轮讨论时，仍用相应流程。[查看信箱示例、次数上限和中断恢复](subscription/MAILBOX.md)
+
 ### 直接说明你想要的结果
 
 | 你可以这样说 | 预期分工与工具 |
@@ -250,6 +261,8 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 | --- | --- |
 | `collab_plan` | 只在本地生成组长、参与者、职责和顺序。 |
 | `collab_status` | 按范围检查一家或两家的配置、可用状态和本机占用。 |
+| `collab_mailbox` | 在同一段对话里发信、收信和转交已核准的原句。每次最多联系一家。 |
+| `collab_chain` | 两步文字任务已确定顺序和问题时，先发第一项，核对后再按原计划交接。 |
 | `collab_discuss` | 第四级用同一请求键开启讨论，再按需核验接力。每轮各派两家一次，不叠加普通双家派单。 |
 | `collab_submit_pair` | 两项独立任务带上同一份分工并行提交。各自只收到自己的职责和任务，每份含职责最多 100,000 个 UTF-8 字节。 |
 | `collab_develop` | 并行生成两个独立文本文件。该调用已经派单，同批不用再调 `collab_submit_pair`。 |
@@ -281,7 +294,7 @@ Claude 保存答案前会核对进程归属。Grok 启动前会核对新任务�
 
 - **从 0.4.x 或 0.5.x 升级**。等任务结束，保留原服务名和数据目录，把原启动命令指向新版 `subscription/ai_team.py`。如需新增资源，在原 `serve` 参数中增加 `--resources-dir` 和目录绝对路径，合并[通用规则](subscription/CODEX_GLOBAL_RULES.md)并重新加载。用 `collab_plan` 查看 `resource_plan`。不要重新派发旧任务，也不要为此再注册一套服务。
 
-- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.7.3`，工具列表应包含 `collab_resume`、`collab_chain`、`collab_discuss`、`collab_develop`、`collab_workspace` 和 `collab_wait`。在原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，保留自己的设置。旧请求继续按原标识查询，不必重新注册或重发。
+- **确认版本**。连接初始化回执中的 `serverInfo.version` 应显示 `0.8.0`。本服务列出 15 个工具，包括 `collab_mailbox`、`collab_resume`、`collab_chain` 和 `collab_discuss`。在原先选择的范围内合并[新版规则](subscription/CODEX_GLOBAL_RULES.md)，保留自己的设置。旧请求继续按原标识查询，不必重新注册或重发。
 - **升级前**，先在独立目录检查新版。等在途任务安全结束，备份现有配置，核对服务指向的代码、模型参数、数据目录与规则，再更新原连接并重载。保留原账本，避免两套服务同时派单。
 - **停用前**，等在途任务结束。只移除自己选择添加的协作规则，再在 Codex 中停用对应的 MCP 连接。保留其他服务和指令。注册仍指向源码目录时不要直接删除目录。[Codex MCP 管理](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 

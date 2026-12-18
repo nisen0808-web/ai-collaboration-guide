@@ -15,6 +15,7 @@ import threading
 import time
 import continuation
 import resource_roles
+import team_mail
 
 from coordinator import (MAX_REQUEST_KEY_CHARS, MAX_TASK_UTF8_BYTES, PAIR_PROVIDERS,
                          Coordinator, InputError, plan_work, task_size, validate_request_key)
@@ -92,6 +93,9 @@ _RESUME = {
 }
 _RESUME_REQUIRED = ["stage", "request_key"]
 TOOLS = [
+    {"name": "collab_mailbox", "description": team_mail.DESCRIPTION,
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+     "inputSchema": team_mail.SCHEMA},
     {"name": "collab_resume",
      "description": ("Recover only this chat's original Grok-first collab_submit. Inspect by request_key "
                      "alone after interruption. If second_exists, read that Claude key. Otherwise check "
@@ -221,6 +225,13 @@ TOOLS = [
 # Identifiers, task text, review references and arbitrary exception messages
 # must never be included in a diagnostic. Unknown codes stay generic.
 _INPUT_MESSAGES = {
+    "invalid_mail": "Check mailbox stage, key, recipients, message and turn. Do not resubmit.",
+    "mail_conflict": "This turn already has different input. Read the original mailbox.",
+    "mail_not_found": "No such mailbox or turn. Check the original key and turn. Do not resend.",
+    "mail_limit": "The local mailbox limit was reached. Continue independently.",
+    "mail_blocked": "This exchange is outside the approved scope or limit. Keep the material local.",
+    "mail_stale": "The original result or its review changed. Read the original turn. Do not resend.",
+    "mail_secret": "Possible sensitive information. Keep it local.",
     "invalid_chain": "Check chain stage, original scope, review and authorization. Do not resubmit.",
     "sharing_restricted": "Sharing is restricted. Keep the material local.",
     "provider_excluded": "The intended audience conflicts with a recipient restriction. Do not dispatch.",
@@ -251,6 +262,11 @@ _INPUT_MESSAGES = {
 def _tool_call(core: Coordinator, name: str, arguments: dict, *, submit_slots=None) -> dict:
     if not isinstance(arguments, dict):
         raise InputError("arguments must be an object")
+    if name == "collab_mailbox":
+        schema = team_mail.SCHEMA
+        if not set(schema["required"]) <= arguments.keys() <= schema["properties"].keys():
+            raise InputError("invalid mailbox request", code="invalid_mail")
+        return core.mailbox(**arguments, slots=submit_slots)
     if name == "collab_plan" and "objective" in arguments and arguments.keys() <= _PLAN.keys():
         return plan_work(**arguments)
     if (name == "collab_discuss" and set(_DISCUSS_REQUIRED) <= arguments.keys() <= _DISCUSS.keys()):
@@ -335,7 +351,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}, "logging": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.7.3"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.8.0"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Use resource_plan in addition to roles. Consult only relevant local references "
@@ -358,6 +374,9 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
                           "authorized POINT lines and optional EVIDENCE. Stop the exchange on gaps. Review the final pair. "
                           "For a chain plan use collab_chain open, review the original result and permission, "
                           "then handoff once. Keep writing, source-reading and custom dependencies separate. "
+                          "Use collab_mailbox only for authorized short exchanges. On interruption read the "
+                          "original key. A TO line is a suggestion. Check the answer and permissions before "
+                          "forwarding an exact approved excerpt. Never replace independent review with mail. "
                           "For two independent files use collab_develop instead of another pair submission. "
                           "Keep the connection open until each execution mode is confirmed independent. "
                           "Use collab_wait on the original key, then collab_result per member "
@@ -519,6 +538,9 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
     # Bound pair orchestration separately. The coordinator acquires the same
     # provider slots as single submits, independently for each new member.
     pair_slots = threading.BoundedSemaphore(per_provider)
+    # A mailbox turn may wait for a reply. Bound these calls separately and
+    # borrow the destination's ordinary submission slot only while sending.
+    mail_slots = threading.BoundedSemaphore(2 * per_provider)
     control_slots = threading.BoundedSemaphore(control_workers)
     wait_slots = threading.BoundedSemaphore(4)
     preview_slots = threading.BoundedSemaphore(2)
@@ -558,6 +580,8 @@ def serve(core: Coordinator, stdin, stdout, *, per_provider: int = 2, control_wo
                     tool_name = params.get("name") if isinstance(params, dict) else None
                     if tool_name == "collab_wait":
                         slots = wait_slots
+                    elif tool_name == "collab_mailbox":
+                        slots = mail_slots
                     elif tool_name == "collab_workspace":
                         slots = preview_slots
                     elif tool_name in ("collab_submit_pair", "collab_develop", "collab_discuss"):

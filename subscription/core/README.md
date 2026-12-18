@@ -55,7 +55,18 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.7.3
+## Tool behavior in MCP 0.8.0
+
+For short, authorized exchanges, use [`collab_mailbox`](../MAILBOX.md).
+The current Codex chat hosts the conversation. `send` contacts the first
+recipient only. Use `read` with the original key after an interruption.
+The first line of a reply may suggest a recipient. Only the host can authorize
+`forward` after checking the previous turn, exit, execution evidence and
+permission to share an exact one-line excerpt and a new message.
+The limit includes the first send (default 2, maximum 8). Each ledger allows
+60 mailbox reservations per provider in a rolling 24 hours. Failed and
+uncertain reservations count. Keep mandatory independent reviews and
+ordered workflows separate.
 
 On affected responses, `continuation.host_action=continue_independent` directs the host to keep working from authorized, independently checked inputs. `skip` maps affected members to fixed codes. `track_original` and `review` identify original jobs to track or inspect. An uncertain submission stays tracked even if its dependent step is skipped. These hints grant no permissions and never accept results. Only status reports can suggest `remaining` participants for a fresh, independent plan.
 
