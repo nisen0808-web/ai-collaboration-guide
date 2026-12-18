@@ -31,6 +31,16 @@ class APITests(unittest.TestCase):
         self.assertNotIn(key, repr(result))
         self.assertIn("[REDACTED]", result["output"])
 
+    def test_nul_in_task_is_rejected_by_reader_and_direct_callers(self):
+        with mock.patch.object(mod.Path, "open", return_value=io.BytesIO("task".encode("utf-16le"))), \
+             self.assertRaises(ValueError):
+            mod.read_task("ignored", False)
+        with mock.patch.object(mod, "_request_provider") as send:
+            for provider in ("claude", "grok"):
+                self.assertEqual(mod.run_provider(provider, "text\x00more", "model", "fake-key", 5, 10),
+                                 {"status": "not_submitted", "reason": "invalid_task"})
+            send.assert_not_called()
+
     def test_library_invalid_limit_never_contacts_a_provider(self):
         with mock.patch.object(mod, "request_json") as send:
             for provider in ("claude", "grok"):
@@ -106,6 +116,53 @@ class APITests(unittest.TestCase):
                                  {"status": "invalid_response", "reason": "conflicting_status", "output": "partial"})
                 with self.assertRaises(ValueError):
                     mod.parse_response("grok", body)
+
+    def test_malformed_text_keeps_only_usable_partial_reply(self):
+        for provider, kind in (("claude", "text"), ("grok", "output_text")):
+            for bad in (None, {}, {"type": kind}, {"type": kind, "text": 123}, {"type": kind, "text": " "},
+                        {"type": "input_text", "text": "private"}, {"type": kind, "role": "user", "text": "private"},
+                        {"type": kind, "text": "\ud800"}, {"type": kind, "text": "bad\x00text"}):
+                parts = [dict(type=kind, text="first"), bad, dict(type=kind, text="last")]
+                if provider == "claude":
+                    body = dict(stop_reason="end_turn", role="assistant", content=parts)
+                else:
+                    body = dict(status="completed", output=[dict(type="message", role="assistant", content=parts)])
+                with self.subTest(provider=provider, bad=bad):
+                    result = mod.classify_response(provider, body)
+                    self.assertEqual((result["status"], result["output"]), ("invalid_response", "first\nlast"))
+                    with self.assertRaises(ValueError):
+                        mod.parse_response(provider, body)
+
+    def test_non_assistant_messages_never_expose_input_or_count_as_success(self):
+        good = dict(type="message", role="assistant", content=[dict(type="output_text", text="usable")])
+        for role in ("user", "system", "tool", None, ["assistant"]):
+            message = dict(type="message", role=role, content=[
+                dict(type="output_text", text="private"), dict(type="refusal", refusal="private")])
+            for provider, body, expected in (
+                    ("claude", dict(stop_reason="end_turn", role=role, content=[dict(type="text", text="private")]), None),
+                    ("grok", dict(status="completed", output=[message]), None),
+                    ("grok", dict(status="completed", output=[message, good]), "usable")):
+                with self.subTest(provider=provider, role=role, mixed=bool(expected)):
+                    result = mod.classify_response(provider, body)
+                    self.assertEqual((result["status"], result.get("output")), ("invalid_response", expected))
+                    self.assertNotIn("private", repr(result))
+
+    def test_valid_non_text_blocks_and_legacy_omitted_role(self):
+        for role in ({}, {"role": "assistant"}):
+            claude = dict(stop_reason="end_turn", content=[
+                dict(type="thinking", thinking="private"), dict(type="text", text="answer")], **role)
+            message = dict(type="message", content=[dict(type="output_text", text="answer")], **role)
+            grok = dict(status="completed", output=[dict(type="reasoning", summary=[]), message])
+            self.assertEqual(mod.parse_response("claude", claude), "answer")
+            self.assertEqual(mod.parse_response("grok", grok), "answer")
+            for bad in (None, dict(type="message"), dict(type="message", content="private"),
+                        dict(type="output_text", text="misplaced"),
+                        dict(type="message", content=[dict(type="refusal", refusal=123)])):
+                result = mod.classify_response("grok", dict(status="completed", output=[message, bad]))
+                self.assertEqual((result["status"], result["output"]), ("invalid_response", "answer"))
+        refusal = dict(type="message", role="assistant", content=[dict(type="refusal")])
+        self.assertEqual(mod.classify_response("grok", dict(status="completed", output=[refusal]))["status"], "refused")
+        self.assertEqual(mod.classify_response("claude", dict(stop_reason="refusal", content=[]))["status"], "refused")
 
     def test_incomplete_grok_message_cannot_produce_success_exit_code(self):
         env = {"CLAUDE_MODEL": "model-a", "GROK_MODEL": "model-b",

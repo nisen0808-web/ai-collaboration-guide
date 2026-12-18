@@ -10,6 +10,7 @@ import argparse
 import json
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -360,7 +361,7 @@ def handle(core: Coordinator, message: object, *, submit_slots=None) -> dict | N
             supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             result = {"protocolVersion": requested if requested in supported else "2025-03-26",
                       "capabilities": {"tools": {}, "logging": {}},
-                      "serverInfo": {"name": "local-collaboration", "version": "0.8.3"},
+                      "serverInfo": {"name": "local-collaboration", "version": "0.8.4"},
                       "instructions": ("Answer simple requests directly without collaboration calls. For collaboration use "
                           "collab_plan with a sanitized objective. Respect explicit requests and permissions. "
                           "Use resource_plan in addition to roles. Consult only relevant local references "
@@ -514,13 +515,28 @@ class _Notices:
         except Exception:
             self.capacity.release()
 
+    @staticmethod
+    def _locked(error):
+        code = getattr(error, "sqlite_errorcode", None)
+        if code is not None:
+            return (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+        return str(error).partition(":")[0] in (
+            "database is locked", "database is busy", "database table is locked", "database schema is locked")
+
     def _watch(self, ids, nonce):
         deadline = time.monotonic() + 1200
         try:
             while ids and time.monotonic() < deadline and not self.stop.wait(1):
                 # Each member may finish before the other one has a receipt.
                 for provider, key in list(ids.items()):
-                    batch = self.core.wait(key)
+                    try:
+                        batch = self.core.wait(key)
+                    except sqlite3.OperationalError as error:
+                        # Retry only this read on the next bounded watch tick.
+                        # A fresh wait rechecks ownership before any push.
+                        if not self._locked(error):
+                            del ids[provider]
+                        continue
                     if batch.get("error") == "not_submitted":
                         del ids[provider]
                         continue

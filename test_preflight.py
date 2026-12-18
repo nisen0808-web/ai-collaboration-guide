@@ -165,6 +165,25 @@ class PreflightChecks(unittest.TestCase):
             with self.assertRaises(UnicodeError):
                 m.read_task("ignored", False)
 
+    def test_nul_rejected_before_configuration_or_network(self):
+        for source in ("file", "pipe", "text", "terminal"):
+            raw = "private".encode("utf-16le")  # BOM-less and also decodable as UTF-8.
+            stdin = io.StringIO("private\x00task\n")
+            if source == "pipe":
+                stdin.buffer = io.BytesIO(raw)
+            args = ["--task-file", "ignored"] if source == "file" else ["--stdin-utf8"]
+            with self.subTest(source=source), mock.patch.object(sys, "stdin", stdin), \
+                 mock.patch.object(stdin, "isatty", return_value=source == "terminal"), \
+                 mock.patch.object(m.Path, "open", return_value=io.BytesIO(raw)), \
+                 mock.patch.object(sys, "stderr", io.StringIO()) as err, \
+                 mock.patch.object(m.os, "getenv") as getenv, mock.patch.object(m, "ask_keys") as ask, \
+                 mock.patch.object(m, "request_json") as send:
+                self.assertEqual(m.main(["--confirm-paid", "--ask-keys", *args]), 2)
+                getenv.assert_not_called()
+                ask.assert_not_called()
+                send.assert_not_called()
+                self.assertNotIn("private", err.getvalue())
+
     def test_key_format(self):
         for key in ("", None, "a b", "a\nb", "中文"):
             self.assertFalse(m.valid_key(key))

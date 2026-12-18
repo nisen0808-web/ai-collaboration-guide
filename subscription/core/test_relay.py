@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -60,6 +61,7 @@ class RelayTests(unittest.TestCase):
         key = self.open["request_key"]
         before = self.call("snapshot", request_key=key, after_expiry=True)
         self.assertNotIn("successor", before)
+        self.assertEqual(before["continuation"]["review"], ["grok"])
         self.assertNotIn(approved["first_ref"], str(before))
         accepted = self.call("chain", **approved)
         for adapter in self.adapters.values():
@@ -210,20 +212,68 @@ class RelayTests(unittest.TestCase):
         self.adapters["claude"].submit.assert_not_called()
 
     def test_new_read_and_changed_original_invalidate_handoff(self):
-        args = self.first()
-        latest = self.core.result("grok","flow-1")
-        self.assertEqual(self.call("chain",**args)["error"],"review_ref_stale")
-        args["first_ref"] = latest["review_ref"]
-        old = self.adapters["grok"].poll.return_value
-        for changes in [dict(output="POINT: another"), dict(job_id="other"),dict(truncated=True),
-                        dict(quality_verification={"client_evidence_status":"mismatch"})]:
-            self.adapters["grok"].poll.return_value = {**old, **changes}
-            self.assertEqual(self.call("chain", **args)["error"], "review_ref_stale")
+        poll = self.adapters["grok"].poll
+        for index, changes in enumerate([
+                dict(output="POINT: another"), dict(job_id="other"), dict(truncated=True),
+                dict(content_status="refused"), dict(output_kind="partial"),
+                dict(exit_code=1), dict(exit_code=False),
+                dict(quality_verification={"client_evidence_status": "mismatch"})]):
+            with self.subTest(changes=changes):
+                key = f"changed-{index}"
+                args = self.first(request_key=key)
+                latest = self.core.result("grok", key)
+                self.assertEqual(self.call("chain", **args).get("error"), "review_ref_stale")
+                args["first_ref"] = latest["review_ref"]
+                with patch.dict(poll.return_value, changes):
+                    self.assertEqual(self.call("chain", **args).get("error"), "review_ref_stale")
+                # A matching answer later must not restore the revoked ticket.
+                count = poll.call_count
+                self.assertEqual(self.call("chain", **args).get("error"), "review_ref_stale")
+                saved = self.core.snapshot(key, after_expiry=True)
+                self.assertTrue(saved["needs_fresh_read"])
+                self.assertEqual(saved["continuation"]["review"], [])
+                self.assertEqual(poll.call_count, count)
         self.adapters["claude"].submit.assert_not_called()
+
+    def test_contradictory_handoff_revokes_only_its_own_ticket(self):
+        for slow_mismatch in (False, True):
+            key = "overlap-" + str(slow_mismatch)
+            args = self.first(request_key=key)
+            entered, release = threading.Event(), threading.Event()
+            good = self.adapters["grok"].poll.return_value
+            bad = dict(good, quality_verification={"client_evidence_status": "mismatch"})
+
+            def delayed(job):
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError()
+                return bad if slow_mismatch else good
+
+            slow = Mock()
+            slow.poll.side_effect = delayed
+            other = Coordinator(self.path, dict(self.adapters, grok=slow))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(other.chain, **args)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    if slow_mismatch:
+                        fresh = self.core.result("grok", key)["review_ref"]
+                    else:
+                        with patch.object(self.adapters["grok"], "poll", return_value=bad):
+                            self.assertEqual(self.call("chain", **args)["error"], "review_ref_stale")
+                finally:
+                    release.set()
+                with self.assertRaises(InputError):
+                    pending.result(timeout=10)
+            self.adapters["claude"].submit.assert_not_called()
+            if slow_mismatch:
+                args["first_ref"] = fresh
+                self.assertEqual(self.core.chain(**args)["status"], "queued")
+        self.adapters["claude"].submit.assert_called_once()
 
     def test_incomplete_or_mismatched_opening_does_not_unlock_handoff(self):
         for n,changes in enumerate([dict(truncated=True),dict(status="submission_uncertain"),
-                        dict(output="POINT: a\nPoint: b"),dict(local_exit_confirmed=False),
+                        dict(output="POINT: a\nPoint: b"),dict(local_exit_confirmed=False),dict(exit_code=1),
                         dict(quality_verification={"client_effort_matches_requested":False})]):
             key = f"invalid-{n}"
             self.call("chain",stage="open", **{**self.open,"request_key":key})

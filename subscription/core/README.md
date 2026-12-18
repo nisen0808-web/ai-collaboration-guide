@@ -55,7 +55,7 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.8.3
+## Tool behavior in MCP 0.8.4
 
 On explicit host approval expiry, use the original key and `after_expiry=true`
 with `collab_snapshot` (single, pair, chain or discussion), `collab_resume`

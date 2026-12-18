@@ -192,6 +192,38 @@ class PairTests(unittest.TestCase):
         for adapter in self.adapters.values():
             adapter.submit.assert_called_once()
 
+    def test_pending_read_blocks_new_acceptance_but_not_completed_replay(self):
+        self.send(wait_for_receipts=True)
+        self.read("grok")
+        ref = self.read("claude")["review_ref"]
+        poll = self.adapters["claude"].poll
+        for completed in (False, True):
+            entered, release = threading.Event(), threading.Event()
+
+            def delayed(job):
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError()
+                return poll.return_value
+
+            poll.side_effect = delayed
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(self.read, "claude")
+                try:
+                    self.assertTrue(entered.wait(5))
+                    if completed:
+                        self.assertTrue(self.finish(ref)["replayed"])
+                    else:
+                        with self.assertRaises(InputError):
+                            self.finish(ref)
+                        self.assertEqual(self.c.snapshot("batch")["status"], "pair_registered")
+                finally:
+                    release.set()
+                result = pending.result(timeout=10)
+            if not completed:
+                ref = result["review_ref"]
+                self.assertFalse(self.finish(ref)["replayed"])
+
     def test_failed_or_inconsistent_read_invalidates_previous_reference(self):
         self.send(wait_for_receipts=True)
         self.read("grok")

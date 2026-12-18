@@ -7,6 +7,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
+import team_mail
 from coordinator import Coordinator, _MailPort
 from mcp_stdio import handle, serve
 from test_mcp_stdio import OutputQueue
@@ -124,9 +125,15 @@ class MailPortTests(unittest.TestCase):
     def test_negative_salutation_cannot_select_or_relay_to_excluded_party(self):
         for msg in ("claude请勿参与，请核对数字", "Grok, please do not participate",
                     "Claude 不得接收此消息", "Grok，請勿參與",
-                    "**Claude**，请不要参与", "Grok, don’t join"):
-            for change in (dict(message=msg), dict(relay_messages=[msg])):
-                self.assertEqual(self.invoke(self.planned(**change), error=True)["error"], "mail_blocked")
+                    "**Claude**，请不要参与", "Grok, don’t join",
+                    "请 Claude 先别参与，请核对数字", "Claude 暂不参与，帮我总结。",
+                    "请跳过 Claude，请整理资料", "Grok should be excluded. Check the figures.",
+                    "請跳過 **Ｃｌａｕｄｅ**", "ＧＲＯＫ 這輪請暫時別參與",
+                    "Please skip @Grok.", "Leave Claude out.", "Grok must be skipped."):
+            for change in (dict(message=msg), dict(message=msg, auto_select=False),
+                           dict(max_hops=3, relay_messages=["Check the estimate.", msg])):
+                with self.subTest(change=change):
+                    self.assertEqual(self.invoke(self.planned(**change), error=True)["error"], "mail_blocked")
         for adapter in self.adapters.values():
             adapter.submit.assert_not_called()
 
@@ -135,13 +142,16 @@ class MailPortTests(unittest.TestCase):
         result = self.invoke(self.planned())
         self.assertEqual(result["summary"]["final_reply"]["excerpt"], "Answer to: Q1 is 42")
 
-    def test_planned_third_turn_rechecks_prior_digest_and_never_sends_after_change(self):
-        args = self.planned(max_hops=3, relay_messages=["Check the estimate.", "Compute total."])
+    def planned_third(self, *extra):
+        args = self.planned(max_hops=3 + len(extra),
+                            relay_messages=["Check the estimate.", "Compute total.", *extra])
         first = self.invoke(args)
         second = self.invoke(approve(first))
         self.assertEqual(second["handoff"]["turn"], 2)
-        later = {**second["handoff"], "approved": True,
-                 "message": "Compute total.", "excerpt": "Sample size 24"}
+        return dict(**second["handoff"], approved=True, message="Compute total.", excerpt="Sample size 24")
+
+    def test_planned_third_turn_rechecks_prior_digest_and_never_sends_after_change(self):
+        later = self.planned_third()
         self.grok.poll.return_value["output"] = "TO: claude\nChanged answer."
         read = self.invoke(dict(stage="read", request_key="mail"))
         self.assertEqual(read["summary"]["missing_turns"], [1])
@@ -149,6 +159,77 @@ class MailPortTests(unittest.TestCase):
         self.assertNotIn("handoff", read)
         self.assertNotIn("review_ref", read)
         self.assertEqual(self.invoke(later, error=True)["error"], "mail_stale")
+        self.grok.submit.assert_called_once()
+
+    def test_history_replaced_while_source_is_polled_blocks_reservation(self):
+        third = self.planned_third()
+        changed = []
+
+        def replace_history(job):
+            self.grok.poll.return_value["output"] = "TO: claude\nChanged answer."
+            changed.append(self.invoke(dict(stage="read", request_key="mail", turn=1))["output"])
+            return self.claude.poll.return_value
+
+        self.claude.poll.side_effect = replace_history
+        self.assertEqual(self.invoke(third, error=True)["error"], "mail_stale")
+        self.assertEqual(changed, ["TO: claude\nChanged answer."])
+        self.grok.submit.assert_called_once()
+
+    def test_pending_read_of_first_turn_blocks_fourth_even_with_matching_digest(self):
+        third = self.invoke(self.planned_third("Confirm."))
+        self.assertEqual(third["progress"]["verified_count"], 3)
+        fourth = dict(**third["handoff"], approved=True, message="Confirm.", excerpt="Sample size 24")
+        third_job = self.grok.submit.call_args.kwargs["task_id"]
+
+        def start_read(job):
+            if job == third_job:
+                with self.core._db() as con:
+                    con.execute("""INSERT INTO result_reads SELECT client_key,'pending'
+                                   FROM mail_turns WHERE turn=1""")
+            return self.grok.poll.return_value
+
+        self.grok.poll.side_effect = start_read
+        self.assertEqual(self.invoke(fourth, error=True)["error"], "mail_stale")
+        self.claude.submit.assert_called_once()
+        with self.core._db() as con:
+            self.assertEqual(con.execute("SELECT MAX(turn) FROM mail_turns").fetchone()[0], 3)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM result_reads").fetchone()[0], 1)
+
+    def test_history_poll_cannot_offer_consumed_ticket_or_false_current_progress(self):
+        third = self.planned_third()
+        history = team_mail._history
+        advanced = []
+
+        def advance(*args):
+            with patch.object(team_mail, "_history", history):
+                advanced.append(self.invoke(third)["progress"]["state"])
+            return history(*args)
+
+        with patch.object(team_mail, "_history", advance):
+            old = self.invoke(dict(stage="read", request_key="mail"))
+        self.assertEqual(advanced, ["returned"])
+        self.assertEqual(old["progress"]["thread_turn"], 3)
+        self.assertEqual(old["progress"]["state"], "historical")
+        self.assertIsNone(old["summary"]["final_reply"])
+        self.assertFalse({"review_ref", "handoff", "next_recipient"} & old.keys())
+        self.assertTrue(self.invoke(third)["replayed"])
+        self.assertEqual((self.grok.submit.call_count, self.claude.submit.call_count), (2, 1))
+
+    def test_history_poll_rechecks_selected_turn_even_without_a_new_successor(self):
+        self.planned_third()
+        with self.core._db() as con:
+            key = con.execute("SELECT client_key FROM mail_turns WHERE turn=2").fetchone()[0]
+
+        def invalidate_source(job):
+            with patch.dict(self.claude.poll.return_value, local_exit_confirmed=False):
+                self.core.result("claude", key)
+            return self.grok.poll.return_value
+
+        self.grok.poll.side_effect = invalidate_source
+        old = self.invoke(dict(stage="read", request_key="mail"))
+        self.assertEqual(old["progress"]["state"], "incomplete")
+        self.assertEqual(old["summary"]["missing_turns"], [2])
+        self.assertFalse({"review_ref", "handoff", "next_recipient", "output"} & old.keys())
         self.grok.submit.assert_called_once()
 
     def test_host_relay_uses_exact_question_sequence_and_stops_at_limit(self):

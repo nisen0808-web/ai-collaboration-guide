@@ -284,6 +284,10 @@ def _bundle(ticket, point, evidence):
 def _handoff_issue(response):
     # Evidence is optional in public deployments. Never promote an explicit
     # mismatch or forward a point while client evidence is still pending.
+    exit_code = response.get("exit_code", 0)  # Claude's durable reader reports a boolean exit.
+    if (type(exit_code) is not int or exit_code != 0 or response.get("content_status") is not None
+            or response.get("output_kind", "final") != "final"):
+        return "evidence_mismatch"
     quality = response.get("quality_verification", {})
     fields = ("client_model_matches_requested", "client_effort_matches_requested")
     if (not isinstance(quality, dict)
@@ -475,8 +479,7 @@ def _resume_digest(key, first, ref, response):
 
 def _mail_eligible(provider, adapter, response):
     """Check the raw poll before redaction can turn a contradiction into missing evidence."""
-    exit_code = response.get("exit_code", 0)  # Claude's durable reader reports a boolean exit.
-    if (type(exit_code) is not int or exit_code != 0 or _handoff_issue(response)
+    if (_handoff_issue(response)
             or response.get("truncated", provider == "grok") is not False
             or discussion_route.restriction(response["output"], "team")):
         return False
@@ -535,7 +538,9 @@ class _MailPort:
         self.slots = slots
         self.db = core._db
         self.read_db = core._read_db
-        self.latest = None
+        # A single host request can recheck several distinct turns. Keep
+        # each observation tied to the exact item returned by this read.
+        self.observations = {}
 
     @staticmethod
     def snapshot(provider, key, conn):
@@ -567,7 +572,8 @@ class _MailPort:
 
     def read(self, provider, key):
         item = self.core.result(provider, key, _mailbox=True)
-        self.latest = item.pop("_mail_token", None)
+        token = item.pop("_mail_token", None)
+        self.observations[key] = (item, token)
         item.setdefault("provider", provider)
         job = item.get("job_id")
         if job is not None and (not re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", job)
@@ -577,7 +583,7 @@ class _MailPort:
             item.pop("output")
             item.update(status="blocked", error="mail_secret", mailbox_verified=False)
             return item
-        item["mailbox_verified"] = self.latest is not None
+        item["mailbox_verified"] = token is not None
         if item["mailbox_verified"]:
             # The durable Claude reader sets truncated only for cut answers.
             item["truncated"] = False
@@ -586,12 +592,14 @@ class _MailPort:
     def current(self, provider, key, item, conn):
         # Both ticket issuance and the host-approved successor reservation
         # must be backed by the most recent, uncontested observation.
-        return (item.get("mailbox_verified") is True and item.get("status") == "succeeded"
+        observed, token = self.observations.get(key, (None, None))
+        return (observed is item and token is not None
+                and item.get("mailbox_verified") is True and item.get("status") == "succeeded"
                 and item.get("provider") == provider and _owns_job(conn, key, provider, item)
                 and conn.execute("""SELECT 1 FROM mailbox_checks JOIN requests USING(request_key)
                     WHERE request_key=? AND token=? AND status='succeeded'
                     AND NOT EXISTS (SELECT 1 FROM result_reads WHERE request_key=?)""",
-                    (key, self.latest, key)).fetchone() is not None)
+                    (key, token, key)).fetchone() is not None)
 
     accept = current
 
@@ -1153,7 +1161,7 @@ class Coordinator:
             try:
                 result = self.adapters[first_provider].poll(row["job_id"])
                 valid = (isinstance(result, dict) and result.get("status") == "succeeded"
-                         and result.get("local_exit_confirmed") is True and not result.get("error")
+                         and result.get("local_exit_confirmed") is True and result.get("error") in (None, "")
                          and result.get("truncated", False) is False
                          and result.get("release_basis") != "operator_confirmed"
                          and _matches_request(result, first_provider, row["task_id"], request_key)
@@ -1163,6 +1171,15 @@ class Coordinator:
             except Exception:
                 valid = False
             if not valid:
+                # A concurrent verifier may still return success for this same
+                # ticket. Revoke its binding atomically, leaving a newer read
+                # or an already consumed handoff untouched.
+                with self._db() as conn:
+                    if conn.execute("""UPDATE work_assignments SET review_ref=NULL
+                            WHERE request_key=? AND review_ref=? AND EXISTS
+                            (SELECT 1 FROM relay_receipts WHERE request_key=? AND chain_plan=? AND original=?)""",
+                            (request_key, ref, request_key, plan, row["original"])).rowcount:
+                        conn.execute("UPDATE relay_receipts SET original=NULL WHERE request_key=?", (request_key,))
                 raise InputError("result not confirmed", code="review_ref_stale")
             point = discussion.point(result["output"])
             facts = discussion.evidence(result["output"])
@@ -1392,7 +1409,7 @@ class Coordinator:
         return parent["status"], members
 
     @staticmethod
-    def _expiry_stage(conn, row):
+    def _expiry_stage(conn, row, *, ordered_first=False):
         """Expose only original request keys and receipt state, never bodies or review references."""
         key, provider = row["request_key"], row["provider"]
 
@@ -1404,6 +1421,16 @@ class Coordinator:
 
         if provider in PAIR_PROVIDERS:
             reply = member(provider, key)
+            if ordered_first and reply["status"] == "succeeded" and not reply["read_pending"]:
+                # A successful process receipt can outlive the evidence used
+                # for a handoff. Do not expose tickets, digests or answer text.
+                ready = bool(row["review_ref"])
+                if row["chain_plan"] is not None:
+                    ready = ready and bool(row["original"])
+                elif provider == "grok":
+                    ready = ready and bool(row["reviewed_digest"])
+                if row["recipient_ok"] == 0 or not ready:
+                    reply.update(state="blocked", needs_fresh_read=row["recipient_ok"] != 0)
         elif provider == "pair" and row["status"] in ("pair_registered", "completed"):
             batch = row["task_id"]
             members = {}
@@ -1430,9 +1457,11 @@ class Coordinator:
         with self._read_db(timeout=2) as conn:
             def record(original):
                 return conn.execute("""SELECT r.request_key,r.provider,r.task_id,r.status,
-                        w.assignment,w.after_key,t.chain_plan
+                        w.assignment,w.after_key,w.review_ref,t.chain_plan,t.original,
+                        g.recipient_ok,g.reviewed_digest
                     FROM requests r LEFT JOIN work_assignments w USING(request_key)
                     LEFT JOIN relay_receipts t USING(request_key)
+                    LEFT JOIN resume_guards g USING(request_key)
                     WHERE r.request_key=?""", (original,)).fetchone()
 
             root = record(key)
@@ -1452,8 +1481,10 @@ class Coordinator:
                             or root["provider"] != "grok" or root["after_key"] is not None
                             or root["chain_plan"] is not None):
                 raise InputError("not an ordinary ordered root", code="invalid_assignment")
-            reply = self._expiry_stage(conn, root)
             link = conn.execute("SELECT request_key FROM work_assignments WHERE after_key=?", (key,)).fetchone()
+            first = (not link and root["after_key"] is None and assignment is not None
+                     and assignment["sequence"] == root["provider"] + "_first")
+            reply = self._expiry_stage(conn, root, ordered_first=first)
             if not link:
                 return reply
             # A later stage exists only by a durable link. Do not guess its
@@ -1520,6 +1551,9 @@ class Coordinator:
                         raise InputError("member did not succeed", code="review_ineligible")
                     if not isinstance(ref, str) or not ref:
                         raise InputError("missing result reference", code="review_ref_invalid")
+                    if state != "completed" and conn.execute(
+                            "SELECT 1 FROM result_reads WHERE request_key=?", (item["request_key"],)).fetchone():
+                        raise InputError("pending result read", code="review_ref_stale")
                     if ref != item["review_ref"] or not _owns_job(
                             conn, item["request_key"], provider, completed_replay=state == "completed"):
                         raise InputError("stale result reference", code="review_ref_stale")

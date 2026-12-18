@@ -1,11 +1,12 @@
 """Temporary ledgers only. Waiting must never call a provider."""
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 from coordinator import Coordinator, InputError, completion
-from mcp_stdio import handle
+from mcp_stdio import _Notices, handle
 
 
 class PartialWait(unittest.TestCase):
@@ -111,3 +112,65 @@ class PartialWait(unittest.TestCase):
             dict(seq=1, provider="claude", status="succeeded")], cursor=1, timed_out=False))
         self.receipt("claude", None, "not_submitted")
         self.assertEqual(self.core.wait(self.key), dict(self.pending(), error="not_submitted"))
+
+    def watch(self, write, ticks=2):
+        notices = _Notices(self.core, write)
+        self.assertTrue(notices.capacity.acquire(blocking=False))
+        with patch.object(notices.stop, "wait", side_effect=[False] * ticks + [True]):
+            notices._watch(dict(self.keys), "token")
+
+    def test_push_retries_only_locked_member_and_rechecks_ownership(self):
+        for provider in self.keys:
+            self.receipt(provider, provider)
+            self.notice(provider, provider, "succeeded")
+        first, peer = self.keys
+        lookup = self.core._event_jobs
+        for fail_at in (1, 2):  # Lock on the initial read or the post-event binding check.
+            attempts, notices = [], []
+
+            def locked_once(key):
+                attempts.append(key)
+                if len(attempts) == fail_at:
+                    raise sqlite3.OperationalError("database is locked")
+                return lookup(key)
+
+            with self.subTest(fail_at=fail_at), patch.object(self.core, "_event_jobs", side_effect=locked_once):
+                self.watch(notices.append)
+                self.assertEqual(attempts, [self.keys[first]] * fail_at + [self.keys[peer]] * 2 + [self.keys[first]] * 2)
+                self.assertEqual([n["params"]["data"] for n in notices],
+                                 [dict(provider=p, status="succeeded", notice_id="token") for p in (peer, first)])
+
+    def test_push_stops_on_shutdown_and_does_not_retry_permanent_read_errors(self):
+        first, peer = self.keys
+        busy = sqlite3.OperationalError("busy")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY_SNAPSHOT
+        calls = []
+
+        def blocked(key):
+            calls.append(key)
+            if key == self.keys[first]:
+                raise sqlite3.OperationalError("no such table")
+            raise busy
+
+        with patch.object(self.core, "wait", side_effect=blocked):
+            write = Mock()
+            self.watch(write)
+            self.assertEqual(calls, [self.keys[first], self.keys[peer], self.keys[peer]])
+            write.assert_not_called()
+
+    def test_push_does_not_retry_a_broken_pipe(self):
+        for provider in self.keys:
+            self.receipt(provider, provider)
+            self.notice(provider, provider, "failed")
+        write = Mock(side_effect=BrokenPipeError())
+        self.watch(write)
+        write.assert_called_once()
+
+    def test_push_contention_does_not_extend_original_deadline(self):
+        locked = sqlite3.OperationalError("database table is locked: requests")
+        with patch("mcp_stdio.time") as clock, patch.object(self.core, "wait", side_effect=locked) as read:
+            clock.monotonic.side_effect = [0, 1, 1200]
+            write = Mock()
+            self.watch(write)
+            self.assertEqual([c.args[0] for c in read.call_args_list], list(self.keys.values()))
+            write.assert_not_called()

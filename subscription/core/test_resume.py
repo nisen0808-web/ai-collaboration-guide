@@ -73,6 +73,7 @@ class ResumeTests(unittest.TestCase):
         self.grok.poll.assert_not_called()
         approved = self.approved()
         saved = self.core.resume(**args)
+        self.assertEqual(saved["continuation"]["review"], ["grok"])
         self.assertNotIn(approved["first_ref"], str(saved))
         self.assertNotIn("successor", saved)
         self.assertFalse(saved["resubmit"])
@@ -85,6 +86,29 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(restored["successor"]["continuation"]["track_original"], ["claude"])
         self.assertNotIn(ANSWER, str(restored))
         self.claude.submit.assert_called_once()
+
+    def test_expired_ordered_inspection_preserves_blocked_evidence_after_restart(self):
+        self.start()
+        for quality in (dict(QUALITY, client_evidence_status="mismatch",
+                             client_effort_matches_requested=False), {}):
+            with self.subTest(quality=quality):
+                with patch.dict(self.grok.poll.return_value, quality_verification=quality):
+                    self.core.result("grok", "first")
+                self.assertTrue(self.inspect()["needs_fresh_read"])
+                self.restart()
+                count = self.grok.poll.call_count
+                for saved in (self.core.resume(request_key="first", stage="inspect", after_expiry=True),
+                              self.core.snapshot("first", after_expiry=True)):
+                    self.assertEqual(saved["status"], "succeeded")
+                    self.assertEqual(saved["state"], "blocked")
+                    self.assertTrue(saved["needs_fresh_read"])
+                    self.assertFalse(saved["resubmit"])
+                    self.assertEqual(saved["continuation"]["skip"], {"grok": "handoff_blocked"})
+                    self.assertEqual(saved["continuation"]["track_original"], ["grok"])
+                    self.assertEqual(saved["continuation"]["review"], [])
+                    self.assertNotIn(ANSWER, str(saved))
+                self.assertEqual(self.grok.poll.call_count, count)
+        self.claude.submit.assert_not_called()
 
     def test_inspect_read_and_resume_across_restarts_without_retaining_content(self):
         self.assertEqual(self.inspect()["state"], "not_found")

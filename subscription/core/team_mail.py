@@ -248,31 +248,43 @@ def _prefix(con, thread, turn):
 def _history(port, rows):
     # Pre-upgrade transfers have no archived proof. Leave them unverified
     # in the digest. Their original replies remain accessible by turn.
+    return {r["turn"]: _poll(port, r, 0) for r in rows if r["accepted_digest"]}
+
+
+def _current_history(port, con, rows, history):
+    """Match each raw read to the accepted proof and the ledger in one transaction."""
     observations = {}
     for prior in rows:
-        if not prior["accepted_digest"]:
-            continue
-        item = _poll(port, prior, 0)
-        if (prior["binding"] == _binding(item)
-                and prior["accepted_digest"] == _proof(prior, item)):
+        item = history.get(prior["turn"])
+        if (item and prior["accepted_digest"] and prior["binding"] == _binding(item)
+                and prior["accepted_digest"] == _proof(prior, item)
+                and port.current(prior["provider"], prior["client_key"], item, con)):
             observations[prior["turn"]] = dict(item, request_key=prior["thread"], turn=prior["turn"])
     return observations
 
 
-def _report(port, row, reply):
+def _report(port, row, reply, item):
     """Rebuild the selected prefix from the original jobs only. Never mint old tickets."""
     turn, thread = row["turn"], row["thread"]
+    history = {}
+    if turn > 1:
+        with _tx(port) as con:
+            prior = _prefix(con, thread, turn - 1)
+        history = _history(port, prior)
+    # Polling history may have taken long enough to advance the thread,
+    # replace a read or consume a ticket. Take the snapshot only now.
     with _tx(port) as con:
         rows = _prefix(con, thread, turn)
+        if not rows or rows[-1]["client_key"] != row["client_key"]:
+            raise Invalid("mail_stale")
         selection, questions = _plan(con, thread)
         head = _get(con, thread, None)
-    if not rows or rows[-1]["client_key"] != row["client_key"]:
-        raise Invalid("mail_stale")
-    # A concurrent host may already have consumed this ticket.
+        observations = _current_history(port, con, rows[:-1], history)
+        superseded = (reply.get("mailbox_verified") is True
+                      and not port.current(row["provider"], row["client_key"], item, con))
     historical = head["turn"] != turn
-    observations = _history(port, rows[:-1])
     gap = len(observations) != turn - 1
-    if not historical and rows[-1]["review"] != reply.get("review_ref"):
+    if superseded or (not historical and rows[-1]["review"] != reply.get("review_ref")):
         reply = dict(request_key=thread, turn=turn, provider=row["provider"],
                      replayed=reply["replayed"], status="submission_uncertain", mailbox_verified=False)
     if historical:
@@ -300,8 +312,9 @@ def _receive(port, row, wait, replayed):
     # The dispatch decision was already committed. Even if a subsequent
     # database read fails, keep the original lookup coordinates available.
     try:
-        reply = _collect(port, row, wait, replayed)
-        return _report(port, row, reply)
+        item = {} if row["busy"] else _poll(port, row, wait)
+        reply = _collect(port, row, item, replayed)
+        return _report(port, row, reply, item)
     except Invalid:
         raise
     except Exception:
@@ -309,13 +322,12 @@ def _receive(port, row, wait, replayed):
                     replayed=replayed, status="submission_uncertain", mailbox_verified=False)
 
 
-def _collect(port, row, wait, replayed):
+def _collect(port, row, item, replayed):
     thread, turn = row["thread"], row["turn"]
     reply = dict(request_key=thread, turn=turn, provider=row["provider"],
                  replayed=replayed, status="submission_uncertain")
     if row["busy"]:
         return dict(reply, status="not_submitted", reason="provider_busy")
-    item = _poll(port, row, wait)
     with _tx(port) as con:
         latest = _get(con, thread, turn)
         if not latest or latest["client_key"] != row["client_key"]:
@@ -455,7 +467,8 @@ def run(port, *, stage=None, request_key=None, **data):
     port.validate(data["message"], authorized)
     if previous:
         port.validate(data["excerpt"], authorized)
-        if questions and len(_history(port, history)) != turn - 2:
+        checked = _history(port, history) if questions else {}
+        if questions and len(checked) != turn - 2:
             raise Invalid("mail_stale")
         original = _poll(port, previous, 0)
         proof = _proof(previous, original)
@@ -483,6 +496,10 @@ def run(port, *, stage=None, request_key=None, **data):
                            (provider, now - 86400)).fetchone()[0] >= MAX_DAILY:
                 raise Invalid("mail_limit")
             if previous:
+                if questions:
+                    prefix = _prefix(con, request_key, turn - 2)
+                    if len(_current_history(port, con, prefix, checked)) != turn - 2:
+                        raise Invalid("mail_stale")
                 if (_get(con, request_key, turn - 1) != previous
                         or not port.accept(peer, previous["client_key"], original, con)):
                     raise Invalid("mail_stale")

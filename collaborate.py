@@ -120,8 +120,21 @@ def valid_model(model):
             and not model.lower().startswith(tuple(KEY_PREFIXES.values())))
 
 
+def _valid_text(value):
+    # A BOM-less UTF-16 file can also decode as UTF-8 with embedded NULs.
+    # JSON escapes can introduce isolated surrogates even in valid UTF-8.
+    return isinstance(value, str) and not re.search(r"[\x00\ud800-\udfff]", value)
+
+
 def read_task(task_file, stdin_utf8):
     """Read UTF-8 strictly; Windows pipes require explicit source verification."""
+    value = _read_task_input(task_file, stdin_utf8)
+    if not _valid_text(value):
+        raise ValueError("invalid_task")
+    return value
+
+
+def _read_task_input(task_file, stdin_utf8):
     if task_file is not None:
         if task_file == "":
             raise ValueError("empty_task_file_path")
@@ -238,20 +251,35 @@ def build_request(provider, prompt, model, key, max_tokens):
     raise ValueError("unknown_provider")
 
 
+def _assistant_block(block):
+    # Older responses can omit role. An explicit role must match.
+    return (isinstance(block, dict) and block.get("role", "assistant") == "assistant"
+            and isinstance(block.get("type"), str) and bool(block["type"].strip()))
+
+
 def classify_response(provider, data):
     """Classify without discarding text from an incomplete/refusal response."""
     if provider not in ("claude", "grok"):
         raise ValueError("unknown_provider")
     if not isinstance(data, dict):
         return {"status": "invalid_response", "reason": "non_object_response"}
+    if data.get("role", "assistant") != "assistant":
+        return {"status": "invalid_response", "reason": "invalid_role"}
     texts, refusal_texts = [], []
+    malformed = False
     invalid_reason = "missing_status"
     if provider == "claude":
         stop = data.get("stop_reason")
         blocks = data.get("content", [])
         if not isinstance(blocks, list):
             return {"status": "invalid_response", "reason": "invalid_content"}
-        texts = [b.get("text") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+        for block in blocks:
+            if not _assistant_block(block):
+                malformed = True
+            elif block["type"] == "text":
+                texts.append(block.get("text"))
+            elif block["type"] in ("input_text", "output_text", "message"):
+                malformed = True
         if not isinstance(stop, str) or not stop:
             status = "invalid_response"
         elif stop == "end_turn":
@@ -269,15 +297,31 @@ def classify_response(provider, data):
             return {"status": "invalid_response", "reason": "invalid_output"}
         unfinished_message = False
         for b in blocks:
-            if not isinstance(b, dict) or b.get("type") != "message":
+            if not _assistant_block(b):
+                malformed = True
+                continue
+            if b["type"] != "message":
+                if b["type"] in ("input_text", "output_text", "text", "refusal"):
+                    malformed = True
                 continue
             if b.get("status", "completed") != "completed":
                 unfinished_message = True
-            if isinstance(b.get("content"), list):
-                texts.extend(c.get("text") for c in b["content"]
-                             if isinstance(c, dict) and c.get("type") == "output_text")
-                refusal_texts.extend(c.get("refusal") for c in b["content"]
-                                     if isinstance(c, dict) and c.get("type") == "refusal")
+            if not isinstance(b.get("content"), list) or not b["content"]:
+                malformed = True
+                continue
+            for part in b["content"]:
+                if not _assistant_block(part):
+                    malformed = True
+                elif part["type"] == "output_text":
+                    texts.append(part.get("text"))
+                elif part["type"] == "refusal":
+                    refusal = part.get("refusal")
+                    if refusal is None or _valid_text(refusal):
+                        refusal_texts.append(refusal)
+                    else:
+                        malformed = True
+                else:
+                    malformed = True
         details = data.get("incomplete_details")
         reason = details.get("reason") if isinstance(details, dict) else None
         if not isinstance(stop, str) or not stop:
@@ -295,15 +339,17 @@ def classify_response(provider, data):
             status = "failed"
         else:
             status = "incomplete"
-    texts = [t for t in texts if isinstance(t, str) and t.strip()]
-    refusal_texts = [t for t in refusal_texts if isinstance(t, str) and t.strip()]
-    if status == "complete_unreviewed" and not texts:
+    usable = [t for t in texts + refusal_texts if _valid_text(t) and t.strip()]
+    if status == "complete_unreviewed" and (malformed or len(usable) != len(texts)):
+        status = "invalid_response"
+        invalid_reason = "invalid_content" if provider == "claude" else "invalid_output"
+    elif status == "complete_unreviewed" and not usable:
         return {"status": "invalid_response", "reason": "completed_without_text"}
     result = {"status": status}
     if status == "invalid_response":
         result["reason"] = invalid_reason
-    if texts or refusal_texts:
-        result["output"] = "\n".join(texts + refusal_texts)
+    if usable:
+        result["output"] = "\n".join(usable)
     elif provider == "claude" and stop == "max_tokens":
         # Missing visible text alone does not establish how many tokens went to thinking.
         result.update(diagnostic="token_limit_reached_before_text", retry="not_attempted")
@@ -356,11 +402,7 @@ def run_provider(provider, prompt, model, key, timeout, max_tokens):
         return {"status": "not_submitted", "reason": "invalid_token_limit"}
     if type(timeout) not in (int, float) or not 1 <= timeout <= 300:
         return {"status": "not_submitted", "reason": "invalid_timeout"}
-    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_TASK_CHARS:
-        return {"status": "not_submitted", "reason": "invalid_task"}
-    try:
-        prompt.encode("utf-8", errors="strict")
-    except UnicodeError:
+    if not _valid_text(prompt) or not prompt.strip() or len(prompt) > MAX_TASK_CHARS:
         return {"status": "not_submitted", "reason": "invalid_task"}
     if not key or not model:
         return {"status": "not_submitted", "reason": "missing_credential_or_model"}
@@ -465,8 +507,6 @@ def main(argv=None):
         return 2
     try:
         task = read_task(args.task_file, args.stdin_utf8)
-        # Reject isolated surrogate characters before a network request is sent.
-        task.encode("utf-8", errors="strict")
     except TerminalInputIncomplete:
         print("Terminal input may be truncated. Use --task-file with the original UTF-8 text. "
               "No requests sent.", file=sys.stderr)
