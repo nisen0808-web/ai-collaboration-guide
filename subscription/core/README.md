@@ -55,7 +55,7 @@ for the Windows shutdown test with simulated clients.
 Never treat a configured adapter, existing login, or passing unit tests as
 proof of subscription-only billing. No uncertain request is auto-retried.
 
-## Tool behavior in MCP 0.8.0
+## Tool behavior in MCP 0.8.1
 
 For short, authorized exchanges, use [`collab_mailbox`](../MAILBOX.md).
 The current Codex chat hosts the conversation. `send` contacts the first

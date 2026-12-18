@@ -118,7 +118,16 @@ def events(data_dir: Path, jobs: dict[str, str], after: int = 0, seconds: int = 
     while True:
         try:
             found = _read(db, keys, after)
-        except (OSError, sqlite3.Error, ValueError):
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            # A worker can briefly lock the notification DB on commit. Retry
+            # only this read within the caller's wait, never the underlying job.
+            code = getattr(exc, "sqlite_errorcode", None)
+            remaining = deadline - time.monotonic()
+            if (seconds and remaining > 0 and isinstance(exc, sqlite3.OperationalError)
+                    and type(code) is int and (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+                time.sleep(min(0.1, remaining))
+                if time.monotonic() < deadline:
+                    continue
             return {"events": [], "cursor": after, "timed_out": False, "error": "notification_unavailable"}
         if found:
             return {"events": found, "cursor": found[-1]["seq"], "timed_out": False}

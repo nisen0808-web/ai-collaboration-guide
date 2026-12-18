@@ -32,6 +32,44 @@ class Completions(unittest.TestCase):
     def read(self, **options):
         return completion.events(self.root, {"claude": self.job}, **options)
 
+    def test_wait_preserves_cursor_and_recovers_after_brief_contention(self):
+        for code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED | 0x100):
+            error = sqlite3.OperationalError("synthetic lock")
+            error.sqlite_errorcode = code
+            notices = [{"seq": 8, "provider": "claude", "status": "succeeded"}]
+            with self.subTest(code=code), patch.object(completion, "_read", side_effect=[error, notices]) as read, \
+                    patch.object(completion, "time") as clock:
+                clock.monotonic.side_effect = [0, 0.1, 0.2]
+                self.assertEqual(self.read(after=7, seconds=1),
+                                 {"events": notices, "cursor": 8, "timed_out": False})
+                self.assertEqual(read.call_count, 2)
+                self.assertEqual(read.call_args_list[0], read.call_args_list[1])
+                clock.sleep.assert_called_once_with(0.1)
+
+    def test_wait_never_retries_permissions_corruption_or_zero_wait(self):
+        for seconds, code in ((1, sqlite3.SQLITE_PERM), (1, sqlite3.SQLITE_CORRUPT),
+                              (1, None), (0, sqlite3.SQLITE_BUSY)):
+            error = sqlite3.OperationalError("synthetic")
+            error.sqlite_errorcode = code
+            with self.subTest(code=code), patch.object(completion, "_read", side_effect=error) as read, \
+                    patch.object(completion, "time") as clock:
+                clock.monotonic.return_value = 0
+                self.assertEqual(self.read(seconds=seconds, after=7), {
+                    "events": [], "cursor": 7, "timed_out": False, "error": "notification_unavailable"})
+                read.assert_called_once()
+                clock.sleep.assert_not_called()
+
+    def test_lock_wait_does_not_restart_deadline(self):
+        error = sqlite3.OperationalError("synthetic")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        with patch.object(completion, "_read", side_effect=error) as read, \
+                patch.object(completion, "time") as clock:
+            clock.monotonic.side_effect = [0, 0.2, 0.3, 0.98, 1.01]
+            reply = self.read(seconds=1, after=7)
+            self.assertEqual((reply["error"], reply["cursor"]), ("notification_unavailable", 7))
+            self.assertEqual(read.call_count, 2)
+            self.assertAlmostEqual(clock.sleep.call_args.args[0], 0.02)
+
     def test_missing_and_empty_reads_leave_no_files(self):
         self.assertEqual(self.read(after=3), {"events": [], "cursor": 3, "timed_out": True})
         self.assertEqual(completion.events(self.root, {}, 0, 0)["events"], [])
